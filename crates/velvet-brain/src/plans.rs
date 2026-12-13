@@ -96,6 +96,8 @@ struct PlanRecord {
 pub(crate) struct CatchTrackHints {
     pub(crate) tv_audio_track: Option<String>,
     pub(crate) preferred_subtitle_lang: Option<String>,
+    #[serde(default)]
+    pub(crate) subtitles_off: bool,
     pub(crate) is_anime: bool,
     /// Target audio language (e.g. `"ja"` for a Japanese film in Original mode) used
     /// when selecting the initial audio track for Watch Here or unlabelled TV catches.
@@ -104,13 +106,33 @@ pub(crate) struct CatchTrackHints {
 }
 
 impl CatchTrackHints {
-    fn from_now_playing(media_id: &str, now: &velvet_proto::NowPlayingState) -> Self {
+    fn from_now_playing(
+        media_id: &str,
+        now: &velvet_proto::NowPlayingState,
+        prefs: &velvet_proto::PlaybackPrefs,
+    ) -> Self {
+        // The TV's explicit track (including Off) wins. Only a missing
+        // report falls back to the original viewer's saved preference.
+        let (preferred_subtitle_lang, subtitles_off) = match now.subtitle_track.as_deref() {
+            Some(label)
+                if matches!(
+                    label.trim().to_ascii_lowercase().as_str(),
+                    "" | "off" | "none"
+                ) =>
+            {
+                (None, true)
+            }
+            Some(label) => (lanes::track_label_lang(label), false),
+            None if prefs.subtitle_default == "off" => (None, true),
+            None => (
+                crate::subtitles::normalize_lang_code(&prefs.subtitle_lang),
+                false,
+            ),
+        };
         Self {
             tv_audio_track: now.audio_track.clone(),
-            preferred_subtitle_lang: now
-                .subtitle_track
-                .as_deref()
-                .and_then(lanes::track_label_lang),
+            preferred_subtitle_lang,
+            subtitles_off,
             is_anime: is_anime_media(media_id) || is_anime_media(&now.media_id),
             preferred_audio_lang: None,
         }
@@ -183,7 +205,34 @@ pub(crate) async fn resolve_preferred_audio_lang(
             .as_deref()
             .and_then(crate::subtitles::normalize_lang_code);
     }
-    preferred_audio_lang_for(audio_mode, &prefs.audio_lang, original.as_deref(), is_anime)
+    let inherited;
+    let mode = if is_anime && audio_mode.is_none() {
+        inherited = crate::anime::inherited_audio_mode(
+            state,
+            velvet_proto::MediaKind::Anime,
+            media_id.unwrap_or_default(),
+            work_id,
+        )
+        .await
+        .1;
+        inherited.as_deref()
+    } else {
+        audio_mode
+    };
+    if is_anime && matches!(mode, Some("dub" | "dual" | "dual_preferred")) {
+        let languages = crate::preflight::TrackLanguages {
+            audio: crate::subtitles::normalize_lang_code(&prefs.audio_lang),
+            original: original.or_else(|| Some("ja".into())),
+            subtitle: crate::subtitles::normalize_lang_code(&prefs.subtitle_lang)
+                .unwrap_or_else(|| "en".into()),
+        };
+        return Some(
+            languages
+                .target_audio(velvet_proto::MediaKind::Anime)
+                .to_owned(),
+        );
+    }
+    preferred_audio_lang_for(mode, &prefs.audio_lang, original.as_deref(), is_anime)
 }
 
 pub(crate) fn is_anime_media(media_id: &str) -> bool {
@@ -580,7 +629,7 @@ async fn plan_catch_lane(
     {
         let others: Vec<SourceRecord> = state
             .watch
-            .sources_for_unit(title_key, source.season, source.episode)
+            .sources_for_unit(&source.viewer, title_key, source.season, source.episode)
             .into_iter()
             .filter(|s| s.source_id != source.source_id)
             .collect();
@@ -749,10 +798,22 @@ async fn build_plan(
                 None => None,
             };
             let epoch = lease.as_ref().map(|p| p.epoch);
-            let source = playback_id
-                .as_deref()
-                .and_then(|pid| state.watch.source(pid))
-                .or_else(|| state.watch.source_for_media(&title_key, season, episode));
+            let owner = crate::profiles::viewer_for(&audience);
+            let source = match playback_id.as_deref() {
+                Some(pid) => state.watch.source(pid).filter(|s| {
+                    s.owner_device
+                        .as_deref()
+                        .is_none_or(|device| device == from)
+                        && (s.viewer == owner
+                            || (s.owner_device.is_none()
+                                && lease.as_ref().is_some_and(|l| {
+                                    l.playback_id == pid && l.owner_device.as_deref() == Some(from)
+                                })))
+                }),
+                None => state
+                    .watch
+                    .source_for_media(&owner, from, &title_key, season, episode),
+            };
             // A source whose upstream fails the host checks (a loopback or private address,
             // literal or resolved) is never offered: the catch stays on the TV.
             let source = match source {
@@ -765,18 +826,25 @@ async fn build_plan(
                 locality: locality(principal, headers),
             };
             let start = (np.position_secs - CATCH_REWIND_SECS).max(0.0);
-            let mut catch_tracks = CatchTrackHints::from_now_playing(&media_id, &np);
-            let playback_prefs = crate::household::load_playback_prefs(state)
-                .await
-                .unwrap_or_default();
-            catch_tracks.preferred_audio_lang = resolve_preferred_audio_lang(
-                state,
-                Some(&media_id),
-                crate::parse_work_id(&media_id),
-                catch_tracks.is_anime,
-                None,
-                None,
-                &playback_prefs,
+            let playback_prefs = velvet_db::viewer::scope(
+                crate::profiles::viewer_for(&audience),
+                crate::household::load_playback_prefs(state),
+            )
+            .await
+            .unwrap_or_default();
+            let mut catch_tracks =
+                CatchTrackHints::from_now_playing(&media_id, &np, &playback_prefs);
+            catch_tracks.preferred_audio_lang = velvet_db::viewer::scope(
+                crate::profiles::viewer_for(&audience),
+                resolve_preferred_audio_lang(
+                    state,
+                    Some(&media_id),
+                    crate::parse_work_id(&media_id),
+                    catch_tracks.is_anime,
+                    None,
+                    None,
+                    &playback_prefs,
+                ),
             )
             .await;
             let (lane, handoff_reason, truth, print, source_id) = match &source {
@@ -878,20 +946,35 @@ async fn build_plan(
             {
                 return Err(bad_request("unknown session"));
             }
+            let current = state.hub.audience(to);
+            if let Some(s) = &session
+                && (s.meta.audience.profile_id.is_some() || current.profile_id.is_some())
+                && crate::profiles::viewer_for(&s.meta.audience)
+                    != crate::profiles::viewer_for(&current)
+            {
+                return Err(conflict(
+                    "profile_changed",
+                    vec!["Select the original viewer on this TV".into()],
+                ));
+            }
             let (media_id, season, episode, title, audience) = match (&session, &request.media) {
                 (Some(s), _) => (
                     s.meta.media_id.clone(),
                     s.meta.season,
                     s.meta.episode,
                     Some(s.meta.title.clone()),
-                    s.meta.audience.clone(),
+                    if current.profile_id.is_some() {
+                        current
+                    } else {
+                        s.meta.audience.clone()
+                    },
                 ),
                 (None, Some(m)) if !m.media_id.trim().is_empty() => (
                     m.media_id.trim().to_string(),
                     m.season,
                     m.episode,
                     None,
-                    crate::playhead::audience_or_everyone(request.audience.clone()),
+                    current,
                 ),
                 _ => return Err(bad_request("this plan needs `media` or a `session`")),
             };
@@ -1062,7 +1145,9 @@ pub(crate) async fn commit_plan(
     // dispatch, never a dispatch whose result nobody stores.
     let task = tokio::spawn({
         let state = state.clone();
-        async move { commit_and_dispatch(&state, principal, sync_peer, plan_id, commit, record).await }
+        velvet_db::viewer::scope(crate::profiles::viewer_for(&record.audience), async move {
+            commit_and_dispatch(&state, principal, sync_peer, plan_id, commit, record).await
+        })
     });
     match task.await {
         Ok(reply) => reply,
@@ -1112,6 +1197,12 @@ async fn commit_and_dispatch(
         Some(device) => Some(state.hub.commit_lock(device).lock_owned().await),
         None => None,
     };
+    // A completed Throw releases the phone session. Validate liveness only
+    // for a new commit, after the database has had a chance to replay it.
+    let missing_profile = match &record.audience.profile_id {
+        Some(id) => state.db.stored_profile(id).await.ok().flatten().is_none(),
+        None => false,
+    };
     let key = match (&record.viewer_id, &record.media_id) {
         (Some(viewer), Some(media)) => Some(PlayheadKey::for_media(
             viewer,
@@ -1133,7 +1224,26 @@ async fn commit_and_dispatch(
             key.as_ref(),
             |_, epoch| {
                 let live = record.device.as_deref().and_then(|d| state.hub.device(d));
-                precondition_diff(&record, live.as_ref(), epoch)
+                let mut diff = precondition_diff(&record, live.as_ref(), epoch);
+                if missing_profile
+                    || record.audience.profile_id.as_ref().is_some_and(|id| {
+                        record.device.as_deref().is_some_and(|device| {
+                            state.hub.audience(device).profile_id.as_ref() != Some(id)
+                        })
+                    })
+                {
+                    diff.push("The viewer changed".into());
+                }
+                if let Some(sid) = record.request.session.as_deref()
+                    && state.watch.session(sid).is_none_or(|s| {
+                        s.owner_principal != principal.id
+                            || crate::profiles::viewer_for(&s.meta.audience)
+                                != crate::profiles::viewer_for(&record.audience)
+                    })
+                {
+                    diff.push("The session changed".into());
+                }
+                diff
             },
         )
         .await;
@@ -1260,6 +1370,7 @@ async fn dispatch(
                 &to,
                 &RemoteEvent::PlayMedia {
                     target_device_id: to.clone(),
+                    viewer_id: Some(crate::profiles::viewer_for(&record.audience)),
                     media_id: play_media_id,
                     season: play_season,
                     episode: play_episode,
@@ -1379,6 +1490,10 @@ async fn start_catch(
             CatchTrackHints {
                 is_anime,
                 preferred_audio_lang,
+                preferred_subtitle_lang: crate::subtitles::normalize_lang_code(
+                    &playback_prefs.subtitle_lang,
+                ),
+                subtitles_off: playback_prefs.subtitle_default == "off",
                 ..Default::default()
             }
         }
@@ -1441,9 +1556,9 @@ async fn start_catch(
         Some(facts) => source.with_facts(facts),
         None => source,
     };
-    let session = state
-        .watch
-        .create_session(NewSession {
+    let session = crate::watch::routes::admit_session(
+        state,
+        NewSession {
             source,
             plan,
             keyframes_ms: probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
@@ -1461,6 +1576,7 @@ async fn start_catch(
                 from_name: record.device_name.clone(),
                 from_playback_id: record.source_playback_id.clone(),
                 preferred_subtitle_lang: catch_tracks.preferred_subtitle_lang,
+                subtitles_off: catch_tracks.subtitles_off,
                 expected_lease: record
                     .viewer_id
                     .as_ref()
@@ -1480,8 +1596,10 @@ async fn start_catch(
             audio_channels: facts.as_ref().and_then(|facts| facts.main_audio?.channels),
             debrid_lease: None,
             addon_hold,
-        })
-        .ok()?;
+        },
+    )
+    .await
+    .ok()?;
     session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
     state.watch.prewarm_auto_embedded_subtitle(&session);
@@ -1759,20 +1877,29 @@ mod tests {
             "subtitle_track": "French #2"
         }))
         .unwrap();
-        let hints = CatchTrackHints::from_now_playing("series:1", &now);
+        let mut prefs = velvet_proto::PlaybackPrefs {
+            subtitle_lang: "de".into(),
+            ..Default::default()
+        };
+        let hints = CatchTrackHints::from_now_playing("series:1", &now, &prefs);
         assert!(hints.is_anime);
         assert_eq!(hints.tv_audio_track.as_deref(), Some("Japanese · AAC 2.0"));
         assert_eq!(hints.preferred_subtitle_lang.as_deref(), Some("fr"));
         for off in ["Off", "None", "  "] {
             now.subtitle_track = Some(off.into());
-            assert_eq!(
-                CatchTrackHints::from_now_playing("series:1", &now).preferred_subtitle_lang,
-                None
-            );
+            let hints = CatchTrackHints::from_now_playing("series:1", &now, &prefs);
+            assert!(hints.preferred_subtitle_lang.is_none());
+            assert!(hints.subtitles_off);
         }
+        now.subtitle_track = None;
+        let hints = CatchTrackHints::from_now_playing("series:1", &now, &prefs);
+        assert_eq!(hints.preferred_subtitle_lang.as_deref(), Some("de"));
+        assert!(!hints.subtitles_off);
+        prefs.subtitle_default = "off".into();
+        assert!(CatchTrackHints::from_now_playing("series:1", &now, &prefs).subtitles_off);
         now.media_id = "movie:1".into();
-        assert!(CatchTrackHints::from_now_playing("work:1", &now).is_anime);
-        assert!(!CatchTrackHints::from_now_playing("movie:1", &now).is_anime);
+        assert!(CatchTrackHints::from_now_playing("work:1", &now, &prefs).is_anime);
+        assert!(!CatchTrackHints::from_now_playing("movie:1", &now, &prefs).is_anime);
     }
 
     #[test]

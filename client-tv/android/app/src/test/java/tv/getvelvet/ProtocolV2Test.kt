@@ -119,6 +119,271 @@ class ProtocolV2Test {
     }
 
     @Test
+    fun arrivalClearSupersedesAPreparedBookmarkButRespectsNewerWrites() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        val latest = JSONObject("""{"kind":"series","progress":{"season":1,"episode":5,"position_secs":800}}""")
+        val target = PlayContext.of("series:7", latest, 2, 2)
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+        fun position() = cache.apply(target).resumeSecs()
+
+        item.put("progress", JSONObject("""{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-01T10:00:00Z"}"""))
+        home("2026-11-01T11:00:00Z")
+        val prepared = cache.apply(target)
+        assertEquals(315.0, prepared.resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(target.copy(episode = 3)).resumeSecs(), 0.0)
+        assertEquals(800.0, cache.apply(PlayContext.of("series:7", latest, null, null)).resumeSecs(), 0.0)
+
+        val local = JSONObject("""{"season":2,"episode":2,"position_secs":450,"last_played":"2026-11-01T12:00:00Z"}""")
+        cache.remember(target, local)
+        home("2026-11-01T11:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T11:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        writes.onProgressStarted("show:7", local)
+        home("2026-11-01T13:00:00Z")
+        assertEquals(450.0, position(), 0.0)
+        writes.onProgressFinished("show:7", local)
+        writes.onProgressStarted("show:7", latest.getJSONObject("progress"))
+        home("2026-11-01T14:00:00Z")
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+        cache.remember(7, 2, 2, local)
+        assertEquals(0.0, position(), 0.0)
+        assertEquals(800.0, cache.apply(PlayContext.of("series:7", latest, null, null)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun arrivalFollowsTheBoundWorkNotTheSpineIndexOrTmdbAlias() {
+        val cache = EpisodeProgress()
+        val rail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":315}},
+               {"id":"work:71","work_id":71,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":510}}]}""",
+        )
+        cache.rememberArrivals(listOf(rail), null, ProgressRemovalGate())
+        val detail = WorkDetailAdapter.toSeriesDetailJson(
+            JSONObject("""{"work_id":71,"spine":[{"work_id":71},{"work_id":72,"media_id":"al:70001"}]}"""),
+        )
+        val card = JSONObject("""{"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime"}""")
+        val base = PlayContext.of("al:70001", card, 1, 2)
+        assertEquals(0.0, cache.apply(base.copy(season = 2)).resumeSecs(), 0.0)
+        val part = cache.apply(WorkDetailAdapter.bindSpinePart(base, detail))
+        assertEquals(2, part.season)
+        assertEquals(315.0, part.resumeSecs(), 0.0)
+        assertEquals(1, part.resolveRequest("tv").getInt("season"))
+        val first = WorkDetailAdapter.bindSpinePart(base, detail, seasonIsSpineIndex = true)
+        assertEquals(510.0, cache.apply(first).resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(PlayContext.of("anime:7", null, 1, 2)).resumeSecs(), 0.0)
+        val sequel = cache.apply(base)
+        cache.forgetWork("work:71", 71L)
+        val other = WorkDetailAdapter.bindSpinePart(sequel, detail, seasonIsSpineIndex = true)
+        assertEquals(0.0, cache.apply(other).resumeSecs(), 0.0)
+        assertEquals(315.0, cache.apply(base).resumeSecs(), 0.0)
+        // A native arrival without work_id still binds after spine resolution and clears once work_id is known.
+        val unlinked = EpisodeProgress()
+        val pendingRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":315,"last_played":"2026-11-01T10:00:00Z"}}]}""",
+        )
+        unlinked.rememberArrivals(listOf(pendingRail), "2026-11-01T10:05:00Z", ProgressRemovalGate())
+        val boundPart = unlinked.apply(WorkDetailAdapter.bindSpinePart(base, detail))
+        assertEquals(315.0, boundPart.resumeSecs(), 0.0)
+        val clearedRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":null}]}""",
+        )
+        unlinked.rememberArrivals(listOf(clearedRail), "2026-11-01T11:00:00Z", ProgressRemovalGate())
+        assertEquals(0.0, unlinked.apply(boundPart).resumeSecs(), 0.0)
+        assertEquals(0.0, unlinked.apply(PlayContext.of("al:70001", null, 1, 2)).resumeSecs(), 0.0)
+        cache.clear()
+        assertEquals(0.0, cache.apply(base).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun localStopSupersedesFutureArrivalBeforeReceiptAndStillAllowsALaterClear() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val arrival = JSONObject("""{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-02T14:00:00Z"}""")
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+            .put("progress", arrival)
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+
+        home("2026-11-01T14:00:00Z")
+        val prepared = PlayContext.of("series:7", JSONObject(item.toString()), 2, 2)
+        val stop = JSONObject("""{"season":2,"episode":2,"position_secs":355,"last_played":"2026-11-01T13:59:40Z"}""")
+        cache.remember(prepared, stop, localWrite = true)
+        assertEquals(355.0, cache.apply(prepared).resumeSecs(), 0.0)
+
+        // A season response and the same Home can both carry the imported timestamp.
+        cache.remember(7L, 2, 2, arrival)
+        home("2026-11-01T14:00:00Z")
+        assertEquals(355.0, cache.apply(prepared).resumeSecs(), 0.0)
+        assertEquals("2026-11-01T13:59:40Z", stop.getString("last_played"))
+
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:01:00Z")
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun arrivalClearRetiresFutureDatedBookmarkWhileAllowingTodayRewatch() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        val latest = JSONObject("""{"kind":"series","progress":{"season":1,"episode":5,"position_secs":800}}""")
+        val target = PlayContext.of("series:7", latest, 2, 2)
+        val futureJson = """{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-02T12:00:00Z"}"""
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+
+        item.put("progress", JSONObject(futureJson))
+        home("2026-11-01T14:00:00Z")
+        val prepared = cache.apply(target)
+        assertEquals(315.0, prepared.resumeSecs(), 0.0)
+
+        // An in-flight write on S1E5 must not block clearing S2E2's future-dated bookmark.
+        writes.onProgressStarted("show:7", latest.getJSONObject("progress"))
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:00:03Z")
+        assertEquals(0.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+        assertEquals(800.0, cache.apply(PlayContext.of("series:7", latest, null, null)).resumeSecs(), 0.0)
+
+        // Cached season data and an older Home snapshot must not resurrect the retired bookmark.
+        cache.rememberAll(
+            7L,
+            JSONArray().put(JSONObject().put("season", 2).put("episode", 2).put("progress", JSONObject(futureJson))),
+        )
+        assertEquals(0.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+        item.put("progress", JSONObject(futureJson))
+        home("2026-11-01T14:00:00Z")
+        assertEquals(0.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(0.0, cache.apply(prepared).resumeSecs(), 0.0)
+
+        // A genuinely new rewatch at today's clock is accepted and protected against stale reads and retired caches.
+        val rewatch = JSONObject("""{"season":2,"episode":2,"position_secs":120,"last_played":"2026-11-01T14:05:00Z"}""")
+        cache.remember(target, rewatch)
+        assertEquals(120.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(120.0, cache.apply(prepared).resumeSecs(), 0.0)
+        cache.remember(7L, 2, 2, JSONObject(futureJson))
+        home("2026-11-01T14:02:00Z")
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:02:00Z")
+        assertEquals(120.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(120.0, cache.apply(prepared).resumeSecs(), 0.0)
+
+        // Pending write on S2E2 still shields the rewatch from a newer Home clear until finished.
+        writes.onProgressStarted("show:7", rewatch)
+        home("2026-11-01T14:06:00Z")
+        assertEquals(120.0, cache.apply(target).resumeSecs(), 0.0)
+        writes.onProgressFinished("show:7", rewatch)
+
+        // A newer Home carrying a today-clock rewatch supersedes the local echo while keeping the future receipt retired.
+        item.put("progress", JSONObject("""{"season":2,"episode":2,"position_secs":180,"last_played":"2026-11-01T14:05:30Z"}"""))
+        home("2026-11-01T14:06:30Z")
+        assertEquals(180.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(180.0, cache.apply(prepared).resumeSecs(), 0.0)
+        cache.remember(7L, 2, 2, JSONObject(futureJson))
+        assertEquals(180.0, cache.apply(target).resumeSecs(), 0.0)
+
+        // Replacing a future-dated arrival directly with a lower-dated rewatch also retires the future receipt.
+        val direct = EpisodeProgress()
+        val directItem = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+        val directRail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(directItem))
+        directItem.put("progress", JSONObject(futureJson))
+        direct.rememberArrivals(listOf(directRail), "2026-11-01T14:00:00Z", ProgressRemovalGate())
+        val directPrepared = direct.apply(target)
+        assertEquals(315.0, directPrepared.resumeSecs(), 0.0)
+        directItem.put("progress", JSONObject("""{"season":2,"episode":2,"position_secs":90,"last_played":"2026-11-01T14:00:02Z"}"""))
+        direct.rememberArrivals(listOf(directRail), "2026-11-01T14:00:05Z", ProgressRemovalGate())
+        assertEquals(90.0, direct.apply(target).resumeSecs(), 0.0)
+        assertEquals(90.0, direct.apply(directPrepared).resumeSecs(), 0.0)
+        direct.remember(7L, 2, 2, JSONObject(futureJson))
+        assertEquals(90.0, direct.apply(target).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun newerHomeRestoresOlderBookmarkAfterClearUnlikeOlderStaleHome() {
+        val cache = EpisodeProgress()
+        val writes = ProgressRemovalGate()
+        val item = JSONObject("""{"id":"series:7","kind":"series","up_next":{"season":2,"episode":2}}""")
+        val rail = JSONObject().put("id", "newly_ready_tv").put("items", JSONArray().put(item))
+        val target = PlayContext.of("series:7", JSONObject("""{"id":"series:7","kind":"series"}"""), 2, 2)
+        val oldBookmark = """{"season":2,"episode":2,"position_secs":315,"last_played":"2026-11-01T10:00:00Z"}"""
+        fun home(at: String) = cache.rememberArrivals(listOf(rail), at, writes)
+
+        // Live Home G1 clears the episode.
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:00:03Z")
+        assertEquals(0.0, cache.apply(target).resumeSecs(), 0.0)
+
+        // An older stale Home G0 carrying last_played L < G1 must stay ignored.
+        item.put("progress", JSONObject(oldBookmark))
+        home("2026-11-01T14:00:00Z")
+        assertEquals(0.0, cache.apply(target).resumeSecs(), 0.0)
+
+        // A newer Home G2 restoring the same bookmark with L < G1 (Undo or external import) must be honored.
+        home("2026-11-01T14:00:06Z")
+        val restored = cache.apply(target)
+        assertEquals(315.0, restored.resumeSecs(), 0.0)
+
+        // Older G0 snapshots and pre-clear cached season rows cannot clobber G2.
+        item.put("progress", JSONObject.NULL)
+        home("2026-11-01T14:00:00Z")
+        cache.remember(7L, 2, 2, JSONObject("""{"season":2,"episode":2,"position_secs":450,"last_played":"2026-11-01T12:00:00Z"}"""))
+        assertEquals(315.0, cache.apply(target).resumeSecs(), 0.0)
+        assertEquals(315.0, cache.apply(restored).resumeSecs(), 0.0)
+
+        // Same snapshot ordering across native work aliases before the alias link is recorded.
+        val aliasCache = EpisodeProgress()
+        val futureRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"al:70001","ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":{"season":1,"episode":2,"position_secs":315,"last_played":"2026-11-02T12:00:00Z"}}]}""",
+        )
+        val detail = WorkDetailAdapter.toSeriesDetailJson(
+            JSONObject("""{"work_id":71,"spine":[{"work_id":71},{"work_id":72,"media_id":"al:70001"}]}"""),
+        )
+        val boundPart = WorkDetailAdapter.bindSpinePart(
+            PlayContext.of("al:70001", JSONObject("""{"id":"al:70001","work_id":72,"ids":{"tmdb":7},"kind":"anime"}"""), 1, 2),
+            detail,
+        )
+        aliasCache.rememberArrivals(listOf(futureRail), "2026-11-01T14:00:00Z", ProgressRemovalGate())
+        val preparedAlias = aliasCache.apply(boundPart)
+        assertEquals(315.0, preparedAlias.resumeSecs(), 0.0)
+
+        val workClearRail = JSONObject(
+            """{"id":"newly_ready_anime","items":[
+               {"id":"work:72","work_id":72,"ids":{"tmdb":7},"kind":"anime","up_next":{"season":1,"episode":2},
+                "progress":null}]}""",
+        )
+        aliasCache.rememberArrivals(listOf(workClearRail), "2026-11-01T14:00:03Z", ProgressRemovalGate())
+        assertEquals(0.0, aliasCache.apply(boundPart).resumeSecs(), 0.0)
+        assertEquals(0.0, aliasCache.apply(preparedAlias).resumeSecs(), 0.0)
+
+        val aliasRewatch = JSONObject("""{"season":1,"episode":2,"position_secs":95,"last_played":"2026-11-01T14:05:00Z"}""")
+        aliasCache.rememberWork("al:70001", 72L, 2, aliasRewatch)
+        assertEquals(95.0, aliasCache.apply(boundPart).resumeSecs(), 0.0)
+        assertEquals(95.0, aliasCache.apply(preparedAlias).resumeSecs(), 0.0)
+        aliasCache.rememberWork(
+            "work:72",
+            72L,
+            2,
+            JSONObject("""{"season":1,"episode":2,"position_secs":315,"last_played":"2026-11-02T12:00:00Z"}"""),
+        )
+        assertEquals(95.0, aliasCache.apply(boundPart).resumeSecs(), 0.0)
+    }
+
+    @Test
     fun parsesPlaybackPlay() {
         assertEquals(EngineCommand.PlaybackPlay, parse("""{"cmd":"playback_play"}"""))
     }
@@ -457,6 +722,42 @@ class ProtocolV2Test {
         LocalHistoryCleaner.restoreLocalProgress("series:7", restoredProg, mediaIndex, browsedItems, searchArray, ep, cache)
         assertEquals(640.0, PlayContext.of("anime:7", mediaIndex["anime:7"], null, null).resumeSecs(), 0.0)
         assertEquals(640.0, ep.apply(PlayContext.of("anime:7", null, 2, 4)).resumeSecs(), 0.0)
+    }
+
+    @Test
+    fun nativeHistoryEditsKeepOtherPartsOfTheSameShowIntact() {
+        fun card(id: String, work: Long, position: Int) = JSONObject(
+            """{"id":"$id","kind":"anime","work_id":$work,"ids":{"tmdb":7},
+                "progress":{"season":1,"episode":2,"position_secs":$position,"duration_secs":1200}}""",
+        )
+        val first = card("al:12", 77, 315)
+        val same = card("work:77", 77, 315)
+        val sibling = card("al:13", 78, 500)
+        val legacy = card("anime:7", 77, 240)
+        val media = mutableMapOf("al:12" to first, "al:13" to sibling, "anime:7" to legacy)
+        val browsed = mutableMapOf("work:77" to same)
+        val search = JSONArray().put(JSONObject(sibling.toString()))
+        val progress = EpisodeProgress()
+        val cache = ResponseCache({ 0L })
+        val restored = first.getJSONObject("progress")
+
+        val target = LocalHistoryCleaner.clearLocalProgress("al:12", media, browsed, search, progress, cache)
+        assertTrue(LocalHistoryCleaner.matchesSavedItem(null, legacy, target))
+        assertFalse(LocalHistoryCleaner.matchesSavedItem(null, sibling, target))
+        assertTrue(first.isNull("progress"))
+        assertTrue(same.isNull("progress"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(240, legacy.getJSONObject("progress").getInt("position_secs"))
+        LocalHistoryCleaner.restoreLocalProgress("work:77", restored, media, browsed, search, progress, cache)
+        assertEquals(315, first.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, search.getJSONObject(0).getJSONObject("progress").getInt("position_secs"))
+        assertEquals(240, legacy.getJSONObject("progress").getInt("position_secs"))
+
+        LocalHistoryCleaner.clearLocalProgress("tv:7", media, browsed, search, progress, cache)
+        assertTrue(legacy.isNull("progress"))
+        assertEquals(315, first.getJSONObject("progress").getInt("position_secs"))
+        assertEquals(500, sibling.getJSONObject("progress").getInt("position_secs"))
     }
 
     @Test

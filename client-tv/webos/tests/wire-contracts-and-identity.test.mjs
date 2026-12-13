@@ -152,6 +152,36 @@ test("D4-02: StarfishPlayer._reportProgress sends RFC 3339 last_played string (n
   assert.ok(!Number.isNaN(Date.parse(posted[0].last_played)));
 });
 
+test("Radar sees actual LG playback time rather than the resumed position or a paused seek", () => {
+  const reports = [];
+  const handlers = {};
+  const video = { currentTime: 700, duration: 1800, paused: false, style: {},
+    addEventListener(name, cb) { handlers[name] = cb; } };
+  const player = new StarfishPlayer({ video,
+    brain: { postProgress: body => reports.push(body) } });
+  Object.assign(player, { mediaId: "movie:42", active: true, buffering: false, _lastTickPos: 700 });
+  const advance = seconds => {
+    for (let i = 0; i < seconds; i++) { video.currentTime++; handlers.timeupdate(); }
+  };
+  advance(15);
+  player._reportProgress(false, false);
+  advance(12);
+  video.paused = true;
+  handlers.pause();
+  player.seekTo(757);
+  handlers.timeupdate();
+  player._reportProgress(true, false);
+  assert.deepEqual(reports.map(r => r.watched_secs), [15, 27, 27]);
+  assert.equal(reports.at(-1).position_secs, 757);
+  video.paused = false;
+  advance(2);
+  video.currentTime += 0.875;
+  handlers.timeupdate();
+  video.currentTime += 0.1875;
+  player.stop();
+  assert.equal(reports.at(-1).watched_secs, 30.0625);
+});
+
 // ---------------- D4-04 (WS wire contracts) ----------------
 
 test("D4-04: buildDeviceStatePayload matches velvet_proto::RemoteEvent::DeviceState when idle and playing", () => {
@@ -662,7 +692,7 @@ test("Review fixes: nested sync_timing, no 404 sync probe without sync_id, searc
   // 2. app.js uses translate_foreign (not sub_translate_foreign) and Zig accepts it
   const appSource = fs.readFileSync(path.join(webosDir, "js/app.js"), "utf8");
   assert.ok(appSource.includes("patch.translate_foreign = cmd.translate_foreign"));
-  assert.ok(appSource.includes("pp.translate_foreign = ev.subtitle_translate_foreign"));
+  // The profile GET / POST and socket path are exercised in profiles-radar.test.mjs.
   assert.equal(appSource.includes("patch.sub_translate_foreign"), false);
   assert.equal(appSource.includes("pp.sub_translate_foreign"), false);
   assert.equal(host.feed(ABI.FeedKind.settings, JSON.stringify({ translate_foreign: true }), 0), 0);

@@ -37,6 +37,90 @@ const movie_home =
     \\{"id":"movie:1","kind":"movie","title":"North","overview":""},{"id":"movie:2","kind":"movie","title":"South","overview":""}]}]}
 ;
 
+test "Newly Ready detail names Resume and the requested episode is visibly focused after the season fetch" {
+    var app = core.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(std.testing.allocator, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[{"id":"household","name":"Everyone"}]}
+    );
+    try app.setHomeJson(
+        \\{"rails":[{"id":"newly_ready_tv","section":"tv","items":[{"id":"series:30","kind":"series","title":"Field Notes",
+        \\"up_next":{"season":2,"episode":8},"progress":{"season":2,"episode":8,"position_secs":400,"percent":25}}]}]}
+    );
+    for ([_]core.DpadAction{ .left, .down, .select, .right, .down, .long_select }) |key| app.onDpad(key);
+    cpu.driver.stepOne();
+    try expectEqualStrings("Resume", (try node(cpu, "detail.action.play")).label);
+    app.onDpad(.back);
+    app.onDpad(.select);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:30","kind":"series","title":"Field Notes"},"seasons":[{"season_number":1},{"season_number":2}],
+        \\"active_season":1,"episodes":[{"season":1,"episode":1}]}
+    );
+    cpu.driver.stepOne();
+    try expect(cpu.driver.semantics().publicFocusId() == null);
+    try app.setSeriesJson(
+        \\{"media_id":"series:30","season":2,"episodes":[{"season":2,"episode":1},{"season":2,"episode":2},{"season":2,"episode":3},
+        \\{"season":2,"episode":4},{"season":2,"episode":5},{"season":2,"episode":6},{"season":2,"episode":7},{"season":2,"episode":8}]}
+    );
+    cpu.driver.stepOne();
+    try expectEqualStrings("series.episode.2.8", cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+    const row = try node(cpu, "series.episode.2.8");
+    try expect(row.visible and !row.occluded and row.focused and app.episode_scroll_y.value > 0);
+}
+
+test "Watching is reachable from bare video and Cancel restores the player without a transport command" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.setReducedMotion(true);
+    try app.setHistoryActionJson(
+        \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+        \\{"id":"household","name":"Everyone"},{"id":"profile:alex","name":"Alex"}]}
+    );
+    app.setPlaybackState(true, false, 400, 7200, "North", "4K");
+    app.onDpad(.back);
+    try expect(app.transparentPlayback());
+    app.onDpad(.down); // Wake the scrub bar.
+    app.onDpad(.down); // Pause
+    for (0..4) |_| app.onDpad(.right); // Subtitles, Audio, Sources, Watching
+    try settle(cpu);
+    try expect((try node(cpu, "osd.watching")).focused);
+    app.onDpad(.select);
+    app.onDpad(.down);
+    try settle(cpu);
+    try expectModal(cpu, "household.menu", "osd.watching", "household.profiles.1");
+    app.onDpad(.select);
+    for (1..8) |i| {
+        app.setPlaybackState(true, false, @floatFromInt(400 + i), 7200, "North", "4K");
+        app.update(1); // Outlive the OSD timeout while the video continues.
+    }
+    try settle(cpu);
+    try expectEqual(.household, app.focus_zone);
+    try expect(!app.transparentPlayback());
+    try expectModal(cpu, "household.menu", "osd.watching", "household.confirm.0");
+    try expectEqualStrings("Cancel", (try node(cpu, "household.confirm.0")).label);
+    try expectEqualStrings("Stop and switch", (try node(cpu, "household.confirm.1")).label);
+    app.onDpad(.select);
+    try settle(cpu);
+    try expect(!app.household.open() and app.playback.active and !app.playback.paused);
+    try expectEqual(407, app.playback.pos_secs);
+    try expect((try node(cpu, "osd.watching")).focused);
+    while (app.popCommand()) |cmd| {
+        defer alloc.free(cmd);
+        try expect(std.mem.startsWith(u8, cmd, "{\"cmd\":\"caption_safe_rect\""));
+    }
+    app.onDpad(.select);
+    app.onDpad(.back);
+    try expectEqual(.playback_osd, app.focus_zone);
+    app.onDpad(.right);
+    try expectEqual(.stop, app.playback.osd_control);
+}
+
 test "layoutInto uses the caller's frame arena and preserves the production context" {
     const alloc = std.testing.allocator;
     var app = core.AppState.init(alloc);
@@ -354,6 +438,31 @@ fn pickerTextBounds(cpu: *CpuHarness, expected: []const u8) !clay.Clay_BoundingB
     }
     std.debug.print("missing picker text '{s}'\n", .{expected});
     return error.MissingPickerText;
+}
+
+test "a retained library copy shows the refresh warning and only plays on explicit selection" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(movie_home);
+    try app.setStreamsJson(
+        \\{"unsolicited":true,"media_id":"movie:1","title":"North","auto_fallback_indices":[],
+        \\ "candidates":[{"id":"retained","provider":"Jellyfin","raw_title":"North.mkv",
+        \\ "cached":true,"score":0,"veto":0,"veto_line":"Library refresh failed. Try this copy manually."}]}
+    );
+    try settle(cpu);
+    const row = try node(cpu, "picker.source.0");
+    try expect(row.visible and row.focused);
+    const warning = try pickerTextBounds(cpu, "Library refresh failed. Try this copy manually.");
+    try expect(warning.y >= row.bounds.y and warning.y + warning.height <= row.bounds.y + row.bounds.h);
+    try expect(app.popCommand() == null);
+    app.onDpad(.select);
+    const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
+    defer alloc.free(cmd);
+    try expect(std.mem.find(u8, cmd, "\"cmd\":\"play_stream\"") != null);
+    try expect(std.mem.find(u8, cmd, "\"stream_id\":\"retained\"") != null);
 }
 
 test "season run stays between the scroll viewport and the delayed Print with a resume cue" {

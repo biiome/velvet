@@ -18,7 +18,7 @@
 
 use velvet_proto::{HandoffReason, ScreenCaps, WatchAudioTrack, WatchLane};
 
-use crate::preflight::model::{AudioTrack, Container};
+use crate::preflight::model::{AudioTrack, Container, SubTrack};
 use crate::preflight::{AudioCodec, ContainerFacts, CuesState, HdrFormat, VideoCodec};
 use crate::subtitles::{language_display_name, normalize_lang_code};
 
@@ -46,6 +46,9 @@ pub struct SourceFacts {
     pub main_audio: Option<MainAudio>,
     /// All probed tracks, so a cached source can be selected again for another TV.
     pub audio_tracks: Vec<AudioTrack>,
+    pub sub_tracks: Vec<SubTrack>,
+    /// A successful byte probe may still have stopped partway through the tracks.
+    pub tracks_complete: bool,
     /// MP4 visual sample entry (`hvc1`, `hev1`, `avc1`, `dvh1`, ...).
     pub sample_entry: Option<[u8; 4]>,
     pub cues: CuesState,
@@ -87,6 +90,8 @@ impl SourceFacts {
             dv_profile: facts.dv_profile,
             main_audio: None,
             audio_tracks: facts.audio_tracks.clone(),
+            sub_tracks: facts.sub_tracks.clone(),
+            tracks_complete: facts.tracks_complete,
             sample_entry,
             cues: facts.cues,
             size_bytes: facts.size_bytes,
@@ -96,13 +101,24 @@ impl SourceFacts {
     }
 
     pub(crate) fn with_audio_hints(
-        mut self,
+        self,
         tv_audio_track: Option<&str>,
         is_anime: bool,
         preferred_audio_lang: Option<&str>,
     ) -> Self {
+        self.with_audio_fallback(tv_audio_track, is_anime, preferred_audio_lang, None)
+    }
+
+    pub(super) fn with_audio_fallback(
+        mut self,
+        tv_audio_track: Option<&str>,
+        is_anime: bool,
+        preferred_audio_lang: Option<&str>,
+        fallback_audio_lang: Option<&str>,
+    ) -> Self {
         let tv_lang = tv_audio_track.and_then(audio_track_label_lang);
         let pref_lang = preferred_audio_lang.and_then(audio_lang_key);
+        let fallback = fallback_audio_lang.and_then(audio_lang_key);
         let tv_label = tv_audio_track.unwrap_or_default().to_ascii_lowercase();
         let tokens = || tv_label.split(|c: char| c.is_whitespace() || c == '·');
         let tv_codec = tokens().find_map(label_codec);
@@ -120,9 +136,10 @@ impl SourceFacts {
                 let priority = match lang.as_deref() {
                     _ if matches_tv => 0,
                     _ if matches_pref => 1,
-                    Some("ja") if is_anime && pref_lang.is_none() => 1,
-                    Some("en") => 2,
-                    _ => 3,
+                    _ if fallback.is_some() && lang == fallback => 2,
+                    Some("ja") if is_anime && pref_lang.is_none() && fallback.is_none() => 2,
+                    Some("en") => 3,
+                    _ => 4,
                 };
                 let mismatches = if matches_tv {
                     u8::from(tv_codec.is_some_and(|codec| codec != track.codec))
@@ -1290,6 +1307,50 @@ mod tests {
             is_default: default,
             is_commentary: false,
         }
+    }
+
+    #[test]
+    fn byte_probe_does_not_imply_a_complete_language_inventory() {
+        use crate::preflight::{SubCodec, TrackLanguages, VerifiedLanguage};
+        use velvet_proto::MediaKind;
+        use velvet_ranker::AudioMode;
+
+        let langs = TrackLanguages {
+            audio: Some("fr".into()),
+            subtitle: "en".into(),
+            original: None,
+        };
+        let mut facts = ContainerFacts {
+            audio_tracks: vec![audio_track(Some("eng"), AudioCodec::Aac, 2, true)],
+            sub_tracks: vec![SubTrack {
+                track_idx: 2,
+                codec: SubCodec::Srt,
+                lang: None,
+                title: None,
+                is_default: false,
+                is_forced: false,
+                is_sdh: false,
+            }],
+            ..Default::default()
+        };
+        let conflicts = |facts: &ContainerFacts| {
+            let source = SourceFacts::from_container(facts, None);
+            let (tracks, target) = VerifiedLanguage::from_probe(
+                &source.audio_tracks,
+                &source.sub_tracks,
+                source.tracks_complete,
+                &langs,
+                MediaKind::Movie,
+            );
+            tracks.conflicts(&langs, AudioMode::Original, target, (true, true), false)
+        };
+        assert!(!conflicts(&facts));
+        facts.tracks_complete = true;
+        assert!(conflicts(&facts), "the subtitle cannot supply French audio");
+        facts.audio_tracks[0].lang = Some("fra".into());
+        assert!(!conflicts(&facts), "the subtitle might be English");
+        facts.sub_tracks[0].is_forced = true;
+        assert!(conflicts(&facts), "forced signs cannot supply dialogue");
     }
 
     #[test]

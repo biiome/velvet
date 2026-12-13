@@ -157,7 +157,19 @@ class VelvetBrainClient(
 
         fun onEnrollmentRequired(fingerprint: String) {}
 
+        /** A verified (re)connect or change of viewer, with the selected scope installed. */
         fun onBrainVerified() {}
+
+        /** Close the old player while its final report still belongs to its original viewer. */
+        fun onViewerLeaving() {}
+
+        fun onProfiles(json: String, viewerChanged: Boolean) {}
+
+        fun onPlaybackPolicyChanged() {}
+
+        fun onRadarSaved(mediaId: String) {}
+
+        fun onRadar(json: String) {}
 
         fun onRemoteCommand(command: RemoteCommand)
 
@@ -255,9 +267,25 @@ class VelvetBrainClient(
     private var socketRetry = Backoff()
     private var homeGeneration = 0
     private var liveHomeShown = false
+    internal var savedRevision = 0L
+        private set
+    @Volatile internal var viewer: ViewerScope? = null
+        private set
+    private var resetProfiles = false
+    private var profileRequest = 0L
+    private var selectingProfile = false
+    private var refreshAfterSelect = false
+    private var audience: RemoteCommand.DeviceAudience? = null
+    private var policy: ViewerPolicy? = null
+    internal val pendingRoomPlay = PendingRoomPlay()
+    private var radarRequest = 0L
+    private var refreshAfterRadar = false
+    private val radarChanges = ArrayDeque<EngineCommand.SetRadar>()
 
     private val retryHome = Runnable { refreshHome() }
     private val retrySocket = Runnable { prepareSession() }
+    private val retryProfiles = Runnable { refreshProfiles() }
+    private val refreshRoster = Runnable { refreshProfiles() }
     private val trustFile = AtomicFile(File(stateDir, "brain-trust.json"))
     private var verified = false
     private var bearer: String? = null
@@ -313,6 +341,10 @@ class VelvetBrainClient(
         manualPin: String? = null,
     ) {
         stop()
+        if (baseUrl.isNotEmpty() && baseUrl != brainUrl) {
+            viewer = null
+            resetProfiles = true
+        }
         baseUrl = brainUrl
         synchronized(trustLock) {
             this.allowRepin = allowRepin
@@ -328,7 +360,6 @@ class VelvetBrainClient(
         socketRetry = Backoff()
         liveHomeShown = false
         publishStatus()
-        loadCachedHome()
         prepareSession()
     }
 
@@ -339,6 +370,7 @@ class VelvetBrainClient(
         synchronized(trustLock) { epoch++ }
         main.removeCallbacks(retryHome)
         main.removeCallbacks(retrySocket)
+        cancelViewerRequests()
         socket?.close(1000, "bye")
         socket = null
         socketOpen = false
@@ -422,16 +454,14 @@ class VelvetBrainClient(
         controlPost("/api/v1/devices/register", profile.toJson(), token, publish = false) { result ->
             result.onSuccess {
                 bearer = token
-                verified = true
                 enrollment = null
                 revokeRepin()
                 reachable = true
                 lastError = null
                 publishStatus()
-                listener.onBrainVerified()
-                refreshHome()
-                fetchPairing()
-                openSocket()
+                // Never fetch personal data or display a previous Home until we know whose
+                // screen this is. An unsupported route is the only legacy fallback.
+                readProfiles(proof.fingerprint, connecting = true)
             }.onFailure {
                 if (it is BrainHttpFailure && it.status == 401) {
                     requestEnrollment(proof)
@@ -547,10 +577,216 @@ class VelvetBrainClient(
         main.postDelayed(retrySocket, socketRetry.next())
     }
 
+    // ---- Viewer selection ----------------------------------------------------------------
+
+    private fun cancelViewerRequests() {
+        main.removeCallbacks(retryProfiles)
+        main.removeCallbacks(refreshRoster)
+        profileRequest++
+        if (selectingProfile) listener.onProfiles(ViewerProfiles.failure(), false)
+        selectingProfile = false
+        refreshAfterSelect = false
+        audience = null
+        pendingRoomPlay.clear()
+        radarRequest++
+        refreshAfterRadar = false
+        for (command in radarChanges) listener.onRadar(ReleaseRadar.result(command))
+        radarChanges.clear()
+    }
+
+    internal fun onDeviceAudience(next: RemoteCommand.DeviceAudience) {
+        if (viewer?.profileId == null) return
+        val sameAudience = next == audience
+        audience = next
+        if (sameAudience) {
+            // Editing a different row broadcasts the same device audience. Coalesce those
+            // notifications, since the Brain also publishes lists for playback ticks.
+            main.removeCallbacks(refreshRoster)
+            main.postDelayed(refreshRoster, PROFILE_RETRY_MS)
+            return
+        }
+        pendingRoomPlay.announce(next.expectedViewer, viewer?.viewerId)
+        refreshProfiles()
+    }
+
+    internal fun onProfilesChanged() {
+        // A per-work preference can change even if every visible roster field is identical.
+        listener.onPlaybackPolicyChanged()
+        refreshProfiles()
+    }
+
+    private fun refreshProfiles() {
+        main.removeCallbacks(refreshRoster)
+        val current = viewer ?: return
+        if (!verified || current.profileId == null) return
+        if (selectingProfile) {
+            refreshAfterSelect = true
+            return
+        }
+        readProfiles(current.fingerprint, connecting = false)
+    }
+
+    private fun readProfiles(fingerprint: String, connecting: Boolean) {
+        val url = apiUrl("profiles")?.newBuilder()?.addQueryParameter("device_id", profile.deviceId)?.build()
+            ?: return sessionFailed(IOException("Bad Brain URL"))
+        main.removeCallbacks(retryProfiles)
+        val generation = ++profileRequest
+        val request = Request.Builder().url(url).header("X-Velvet-Device", profile.deviceId).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+            viewer?.takeIf { it.fingerprint == fingerprint }?.profileHeader?.let { header("X-Velvet-Profile", it) }
+        }.build()
+        executeRequest(api, request, toBrain = false, parse = ViewerProfiles::parse) { result ->
+            if (generation != profileRequest) return@executeRequest
+            val failure = result.exceptionOrNull()
+            if (failure != null && !isNotFound(failure)) {
+                pendingRoomPlay.cancel()
+                if (connecting) {
+                    sessionFailed(IOException("Could not load TV profiles"))
+                } else {
+                    listener.onProfiles(ViewerProfiles.failure(), false)
+                    main.postDelayed(retryProfiles, PROFILE_RETRY_MS)
+                }
+                return@executeRequest
+            }
+            activateViewer(fingerprint, result.getOrNull(), connecting)
+        }
+    }
+
+    internal fun selectProfile(command: EngineCommand.SelectProfile) {
+        val current = viewer
+        if (!verified || current?.profileId == null) {
+            listener.onProfiles(ViewerProfiles.failure(), false)
+            return
+        }
+        if (selectingProfile) return
+        if (current.profileId != command.expectedProfileId) return refreshProfiles()
+        pendingRoomPlay.announce(command.profileId, current.viewerId)
+        val url = apiUrl("profiles", "select") ?: return listener.onProfiles(ViewerProfiles.failure(), false)
+        val request = Request.Builder().url(url)
+            .post(command.requestBody(current.deviceId).toString().toRequestBody(JSON))
+            .apply { bearer?.let { header("Authorization", "Bearer $it") } }
+            .build()
+        main.removeCallbacks(retryProfiles)
+        val generation = ++profileRequest // orphan a roster read begun before this selection
+        selectingProfile = true
+        executeRequest(api, request, toBrain = false, scope = current, parse = ViewerProfiles::parse) { result ->
+            if (generation != profileRequest) return@executeRequest
+            selectingProfile = false
+            val refresh = refreshAfterSelect
+            refreshAfterSelect = false
+            result.onSuccess {
+                activateViewer(current.fingerprint, it, connecting = false)
+            }.onFailure { error ->
+                pendingRoomPlay.clear()
+                val conflict = (error as? BrainHttpFailure)?.profileConflict
+                if (conflict == "profile_changed") return@executeRequest refreshProfiles()
+                listener.onProfiles(ViewerProfiles.failure(confirmStop = conflict == "playback_active"), false)
+                // A lost response can still mean the selection took effect. Reconcile, never retry a POST.
+                if (error !is BrainHttpFailure) return@executeRequest refreshProfiles()
+            }
+            if (refresh) refreshProfiles()
+        }
+    }
+
+    private fun activateViewer(fingerprint: String, profiles: ViewerProfiles?, connecting: Boolean) {
+        val old = viewer
+        val reset = resetProfiles || old != null && (
+            old.fingerprint != fingerprint || old.deviceId != profile.deviceId ||
+                (old.profileId == null) != (profiles == null)
+            )
+        val changed = reset || old == null || old.profileId != profiles?.activeId
+        if (changed) {
+            val expected = epoch
+            if (old != null) listener.onViewerLeaving()
+            if (epoch != expected) return // stopping playback may adopt a deferred Brain
+            viewer = ViewerScope(baseUrl, fingerprint, profile.deviceId, profiles?.activeId)
+            radarRequest++
+            refreshAfterRadar = false
+            radarChanges.clear()
+            main.removeCallbacks(retryHome)
+            homeRetry.reset()
+            liveHomeShown = false
+        }
+        verified = true
+        resetProfiles = false
+        if (!changed && policy != profiles?.policy) listener.onPlaybackPolicyChanged()
+        policy = profiles?.policy
+        if (profiles != null) {
+            listener.onProfiles(profiles.engineJson(reset), changed)
+        } else if (reset) {
+            listener.onProfiles(ViewerProfiles.failure(reset = true), true)
+        }
+        if (connecting || changed) {
+            listener.onBrainVerified()
+            loadCachedHome()
+            refreshHome()
+        }
+        if (connecting) {
+            fetchPairing()
+            openSocket()
+        }
+        pendingRoomPlay.confirm(viewer)?.let(listener::onRemoteCommand)
+    }
+
+    // ---- Release Radar -------------------------------------------------------------------
+
+    internal fun refreshRadar() {
+        val scope = viewer ?: return
+        if (!verified || !scope.canMonitor) return
+        if (radarChanges.isNotEmpty()) {
+            refreshAfterRadar = true
+            return
+        }
+        refreshAfterRadar = false
+        val url = apiUrl("radar") ?: return
+        val generation = ++radarRequest
+        val request = Request.Builder().url(url).apply {
+            bearer?.let { header("Authorization", "Bearer $it") }
+        }.build()
+        executeRequest(api, request, toBrain = false, scope = scope, parse = { ReleaseRadar.parse(it) }) { result ->
+            if (generation == radarRequest) result.onSuccess(listener::onRadar)
+        }
+    }
+
+    internal fun setRadar(command: EngineCommand.SetRadar) {
+        val current = viewer
+        if (!verified || current?.canMonitor != true) {
+            listener.onRadar(ReleaseRadar.result(command))
+            return
+        }
+        // Every mutation returns the entire list. Keep writes ordered and invalidate older reads.
+        radarRequest++
+        radarChanges.addLast(command)
+        if (radarChanges.size == 1) postNextRadarChange()
+    }
+
+    private fun postNextRadarChange() {
+        val command = radarChanges.firstOrNull() ?: return
+        post(api, "/api/v1/radar", command.requestBody(), parse = { ReleaseRadar.parse(it, command) }) { result ->
+            if (radarChanges.firstOrNull() !== command) return@post
+            radarChanges.removeFirst()
+            // A stale dismissal (409) or a lost reply invalidated the previous GET without
+            // supplying its replacement. Reconcile once after all queued writes, never replay.
+            if (result.isFailure) refreshAfterRadar = true
+            if (result.isSuccess && (command.mode == "copy" || command.mode == "season")) {
+                listener.onRadarSaved(command.mediaId)
+            }
+            listener.onRadar(result.getOrElse { ReleaseRadar.result(command) })
+            if (radarChanges.isEmpty() && refreshAfterRadar) refreshRadar() else postNextRadarChange()
+        }
+    }
+
     // ---- Home ---------------------------------------------------------------------------
 
     fun refreshHome() {
+        refreshRadar()
+        requestHome()
+    }
+
+    private fun requestHome() {
+        val scope = viewer ?: return
         if (!verified) return
+        val saved = savedRevision
         main.removeCallbacks(retryHome)
         val generation = ++homeGeneration
         val url = BrainUrls.resolve(baseUrl, "/api/v1/home") ?: return
@@ -563,88 +799,78 @@ class VelvetBrainClient(
             },
         ) { result ->
             if (generation != homeGeneration) return@execute // a newer refresh superseded this
+            if (saved != savedRevision) return@execute requestHome()
             result
                 .onSuccess { payload ->
                     homeRetry.reset()
                     liveHomeShown = true
                     listener.onHome(payload.raw, payload.json, payload.artPlan, false)
-                    saveCachedHome(payload.raw)
+                    saveCachedHome(scope, payload.raw)
                 }
                 .onFailure { main.postDelayed(retryHome, homeRetry.next()) }
         }
     }
 
-    // One file per brain, so switching brains never shows another brain's library.
-    private fun homeCacheFile(base: String) = File(stateDir, "home-${base.hashCode().toUInt()}.json")
+    private fun homeCacheFile(scope: ViewerScope): File? =
+        scope.cacheKey?.let { File(stateDir, "home-$it.json") }
 
-    private class PreloadedHome(
-        val brainUrl: String,
-        val raw: String,
-        val json: JSONObject,
-        val artPlan: List<ArtRequest>,
-    )
-
-    @Volatile private var preloadedHome: PreloadedHome? = null
-
-    /**
-     * Starts reading and parsing the cached home JSON on the background disk thread during
-     * `onCreate()` so view inflation overlaps disk I/O and [start] can deliver cached home faster.
-     */
-    fun preloadCachedHome(brainUrl: String) {
-        if (brainUrl.isBlank()) return
-        val file = homeCacheFile(brainUrl)
-        disk.execute {
-            val loaded = readCachedHomeFile(brainUrl, file) ?: return@execute
-            preloadedHome = loaded
-        }
+    /** Home and raw catalog requests share the same Saved revision. Writes on the single
+     * disk worker remain ordered, so a patched catalog always supersedes any earlier write. */
+    internal fun onSavedChanged(patchedHome: String?) {
+        savedRevision++
+        val scope = viewer ?: return
+        if (patchedHome != null) return saveCachedHome(scope, patchedHome)
+        val file = homeCacheFile(scope) ?: return
+        disk.execute { file.delete() }
     }
 
-    private fun readCachedHomeFile(url: String, file: File): PreloadedHome? {
-        val text = try {
-            if (file.isFile) file.readText() else return null
-        } catch (_: IOException) {
-            return null
-        }
-        val home = try {
-            JSONObject(text)
-        } catch (_: JSONException) {
-            return null
-        }
-        return PreloadedHome(url, text, home, ArtworkPlan.forHome(home))
-    }
-
-    /** Paints the last known home immediately, before the network answers. */
-    private fun loadCachedHome() {
-        val expected = epoch
-        val targetUrl = baseUrl
-        val ready = preloadedHome
-        if (ready != null && ready.brainUrl == targetUrl) {
-            preloadedHome = null
-            if (!liveHomeShown) {
-                listener.onHome(ready.raw, ready.json, ready.artPlan, true)
+    // Arrivals depend on current availability and the viewer's dismissal revision. Strip
+    // them on read too, since older caches included them. Keep raw engine JSON in sync
+    // with the parsed catalog and artwork plan without modifying a live Home response.
+    private fun cachedHome(text: String): Pair<String, JSONObject> {
+        val home = JSONObject(text)
+        val rails = home.optJSONArray("rails") ?: return text to home
+        val count = rails.length()
+        for (i in count - 1 downTo 0) {
+            if (rails.optJSONObject(i)?.optString("id")?.startsWith("newly_ready_") == true) {
+                rails.remove(i)
             }
-            return
         }
-        val file = homeCacheFile(targetUrl)
+        return (if (count == rails.length()) text else home.toString()) to home
+    }
+
+    /** Only a verified Brain and a resolved viewer may supply the cache key. */
+    private fun loadCachedHome() {
+        val scope = viewer ?: return
+        val file = homeCacheFile(scope) ?: return
+        val expected = epoch
+        val saved = savedRevision
         disk.execute {
-            val loaded = preloadedHome?.takeIf { it.brainUrl == targetUrl }?.also { preloadedHome = null }
-                ?: readCachedHomeFile(targetUrl, file)
-                ?: return@execute
+            val text = try {
+                if (file.isFile) file.readText() else return@execute
+            } catch (_: IOException) {
+                return@execute
+            }
+            val (cached, home) = try {
+                cachedHome(text)
+            } catch (_: JSONException) {
+                return@execute
+            }
+            val plan = ArtworkPlan.forHome(home)
             main.post {
-                // Never overwrite a live snapshot that beat the disk read.
-                if (expected == epoch && !liveHomeShown) {
-                    listener.onHome(loaded.raw, loaded.json, loaded.artPlan, true)
+                if (expected == epoch && scope === viewer && saved == savedRevision && !liveHomeShown) {
+                    listener.onHome(cached, home, plan, true)
                 }
             }
         }
     }
 
-    private fun saveCachedHome(text: String) {
-        val file = homeCacheFile(baseUrl)
+    private fun saveCachedHome(scope: ViewerScope, text: String) {
+        val file = homeCacheFile(scope) ?: return
         disk.execute {
             try {
                 val temp = File(file.path + ".tmp")
-                temp.writeText(text)
+                temp.writeText(if ("newly_ready_" in text) cachedHome(text).first else text)
                 if (!temp.renameTo(file)) temp.delete()
             } catch (e: IOException) {
                 Log.w(TAG, "Could not cache home: ${e.message}")
@@ -657,7 +883,7 @@ class VelvetBrainClient(
     fun fetchPairing(onFailure: ((Throwable) -> Unit)? = null) {
         val url = BrainUrls.resolve(baseUrl, "/api/v1/pairing")
             ?: return onFailure?.invoke(IOException("Bad brain URL")) ?: Unit
-        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject) { result ->
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, scope = null) { result ->
             result
                 .onSuccess { listener.onPairing(it) }
                 .onFailure { onFailure?.invoke(it) }
@@ -872,14 +1098,20 @@ class VelvetBrainClient(
      * worker thread up to `total` (capped at 20 pages / 2000 episodes). Throws [IOException] if
      * a subsequent page fails before `total` is reached so truncated slices are never published.
      */
-    private fun fetchAllWorkUnitsSync(workId: Long, token: String?, expectedTotal: Int): JSONArray {
+    private fun fetchAllWorkUnitsSync(
+        workId: Long,
+        token: String?,
+        expectedTotal: Int,
+        scope: ViewerScope,
+    ): JSONArray {
         val all = JSONArray()
         var from = 1
         val pageLimit = 100
         var pages = 0
         var total = expectedTotal
         while (pages < 20) {
-            val base = apiUrl("works", workId.toString(), "units")
+            if (scope !== viewer) throw SupersededSession()
+            val base = "${scope.baseUrl}/api/v1/works/$workId/units".toHttpUrlOrNull()
                 ?: throw IOException("Bad brain URL")
             val url = base.newBuilder()
                 .addQueryParameter("from", from.toString())
@@ -888,9 +1120,9 @@ class VelvetBrainClient(
             val req = Request.Builder().url(url).apply {
                 if (token != null) header("Authorization", "Bearer $token")
             }.build()
-            val pageJson = slow.newCall(req).execute().use { resp ->
+            val pageJson = slow.newCall(scope.bind(req)).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw BrainHttpFailure.read(resp.code, url.encodedPath, null)
+                    throw BrainHttpFailure.read(resp.code, url.encodedPath, resp.body)
                 }
                 val body = resp.body ?: throw IOException("Empty units response")
                 JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -935,6 +1167,7 @@ class VelvetBrainClient(
             return null
         }
         val token = bearer
+        val scope = viewer
         return execute(
             slow,
             Request.Builder().url(url).build(),
@@ -944,7 +1177,7 @@ class VelvetBrainClient(
                 val totalUnits = workJson.optInt("total_units", 0)
                 val inlineCount = workJson.optJSONArray("units")?.length() ?: 0
                 val fullUnits = if (activeWorkId > 0L && totalUnits > inlineCount) {
-                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits)
+                    fetchAllWorkUnitsSync(activeWorkId, token, totalUnits, scope ?: throw SupersededSession())
                 } else {
                     null
                 }
@@ -980,6 +1213,7 @@ class VelvetBrainClient(
             .addQueryParameter("limit", "100")
             .build()
         val token = bearer
+        val scope = viewer
         execute(
             slow,
             Request.Builder().url(url).build(),
@@ -995,6 +1229,7 @@ class VelvetBrainClient(
                 var from = 1 + all.length()
                 var pages = 1
                 while (all.length() < total && pages < 20) {
+                    if (scope == null || scope !== viewer) throw SupersededSession()
                     val nextUrl = base.newBuilder()
                         .addQueryParameter("from", from.toString())
                         .addQueryParameter("limit", "100")
@@ -1002,9 +1237,9 @@ class VelvetBrainClient(
                     val nextReq = Request.Builder().url(nextUrl).apply {
                         if (token != null) header("Authorization", "Bearer $token")
                     }.build()
-                    val nextPage = slow.newCall(nextReq).execute().use { resp ->
+                    val nextPage = slow.newCall(scope.bind(nextReq)).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw BrainHttpFailure.read(resp.code, nextUrl.encodedPath, null)
+                            throw BrainHttpFailure.read(resp.code, nextUrl.encodedPath, resp.body)
                         }
                         val body = resp.body ?: throw IOException("Empty units page response")
                         JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -1065,7 +1300,7 @@ class VelvetBrainClient(
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
         }.build()
-        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = EpisodeSegments::parse) { result ->
             done(result.getOrNull() ?: EpisodeSegments.EMPTY)
         }
     }
@@ -1089,7 +1324,7 @@ class VelvetBrainClient(
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
         }.build()
-        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parse) { result ->
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = EpisodeSegments::parse) { result ->
             done(result.getOrNull() ?: EpisodeSegments.EMPTY)
         }
     }
@@ -1128,7 +1363,7 @@ class VelvetBrainClient(
             .post(body.toString().toRequestBody(JSON))
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
-        executeRequest(api, request, toBrain = false, parse = EpisodeSegments::parseStrict) { result ->
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = EpisodeSegments::parseStrict) { result ->
             done(result.getOrNull())
         }
     }
@@ -1152,7 +1387,7 @@ class VelvetBrainClient(
 
     /** Reports playback outcome (`ok` / `decode_error` / `network_error`) to close the Goose v2 truth loop. */
     fun postPlaybackOutcome(body: JSONObject) {
-        if (!verified) return
+        if (!verified || viewer?.guest == true) return
         val url = BrainUrls.resolve(baseUrl, "/api/v1/playback/outcome") ?: return
         val token = bearer
         val request = Request.Builder()
@@ -1160,7 +1395,7 @@ class VelvetBrainClient(
             .post(body.toString().toRequestBody(JSON))
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
-        executeRequest(api, request, toBrain = false, parse = { it }) { result ->
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = { it }) { result ->
             result.onFailure { Log.d(TAG, "Playback outcome report ignored: ${it.message}") }
         }
     }
@@ -1212,7 +1447,7 @@ class VelvetBrainClient(
             .apply { if (token != null) header("Authorization", "Bearer $token") }
             .build()
         executeRequest(
-            slow, play, toBrain = !prefetch, prefetch = prefetch, parse = ::JSONObject,
+            slow, play, toBrain = !prefetch, scope = viewer, prefetch = prefetch, parse = ::JSONObject,
             onDiscarded = { response ->
                 // A play can finish after stop() or a Brain change. Release on
                 // the original connection, without sending its token to the new Brain.
@@ -1239,7 +1474,7 @@ class VelvetBrainClient(
         val request = Request.Builder().url(url).apply {
             if (token != null) header("Authorization", "Bearer $token")
         }.build()
-        executeRequest(api, request, toBrain = false, parse = ::JSONObject, done = done)
+        executeRequest(api, request, toBrain = false, scope = viewer, parse = ::JSONObject, done = done)
     }
 
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
@@ -1256,6 +1491,8 @@ class VelvetBrainClient(
 
     /** [done] gets the brain's verdict: a fenced report may be answered `applied: false`. */
     fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: (ProgressAck) -> Unit = {}) {
+        if (viewer?.guest == true && (progress.opt("viewer_id") != "guest" ||
+                (progress.str("playback_id") == null && progress.str("lease_id") == null))) return onFinally()
         post(api, "/api/v1/progress", progress, parse = ProgressAck::parse) { result ->
             try {
                 result.onSuccess { done(it) }
@@ -1299,6 +1536,15 @@ class VelvetBrainClient(
     fun restoreHistory(removalId: String, onResult: (Result<JSONObject>) -> Unit) {
         val body = JSONObject().put("removal_id", removalId)
         post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)
+    }
+
+    internal fun getPlaybackPrefs(done: (Result<JSONObject>) -> Unit) {
+        val url = apiUrl("playback", "prefs") ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
+    }
+
+    internal fun postPlaybackPrefs(patch: JSONObject, done: (Result<JSONObject>) -> Unit) {
+        post(api, "/api/v1/playback/prefs", patch, parse = ::JSONObject, done = done)
     }
 
     /** `GET /api/v1/household/prefs`: the household's shared prefs (Lights out) and their rev. */
@@ -1362,6 +1608,10 @@ class VelvetBrainClient(
         picker: Boolean = false,
         done: (Result<T>) -> Unit,
     ): Call? {
+        if (viewer?.guest == true && path in GUEST_WRITES) {
+            done(Result.failure(IOException("Guest changes are not saved")))
+            return null
+        }
         val url = BrainUrls.resolve(baseUrl, path)
         if (url == null) {
             done(Result.failure(IOException("Bad brain URL")))
@@ -1392,6 +1642,7 @@ class VelvetBrainClient(
         request: Request,
         parse: (String) -> T,
         prefetch: Boolean = false,
+        scope: ViewerScope? = viewer,
         done: (Result<T>) -> Unit,
     ): Call? {
         if (!verified) {
@@ -1413,6 +1664,7 @@ class VelvetBrainClient(
             client,
             authenticated,
             toBrain = toBrain && !prefetch,
+            scope = scope,
             parse = parse,
             prefetch = prefetch,
             done = done,
@@ -1428,12 +1680,13 @@ class VelvetBrainClient(
         request: Request,
         toBrain: Boolean,
         parse: (String) -> T,
+        scope: ViewerScope? = null,
         onDiscarded: (T) -> Unit = {},
         prefetch: Boolean = false,
         done: (Result<T>) -> Unit,
     ): Call {
         val expected = epoch
-        val call = client.newCall(request)
+        val call = client.newCall(scope?.bind(request) ?: request)
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 finish(Result.failure(e), networkError = if (prefetch || call.isCanceled()) null else (e.message ?: e.javaClass.simpleName))
@@ -1471,9 +1724,13 @@ class VelvetBrainClient(
 
             private fun finish(result: Result<T>, networkError: String?) {
                 main.post {
-                    if (expected != epoch) {
+                    if (expected != epoch || (scope != null && scope !== viewer)) {
                         result.onSuccess(onDiscarded)
                         return@post
+                    }
+                    val failure = result.exceptionOrNull() as? BrainHttpFailure
+                    if (scope?.profileId != null && failure?.profileConflict == "profile_changed") {
+                        refreshProfiles()
                     }
                     if (toBrain) {
                         reachable = networkError == null
@@ -1625,6 +1882,10 @@ class VelvetBrainClient(
         socket = socketClient.newWebSocket(
             request.build(),
             object : WebSocketListener() {
+                // Reader-thread only. Adjacent device_list and Play frames can both arrive
+                // before the main thread has even started the authoritative roster read.
+                private var announced: RemoteCommand.DeviceAudience? = null
+
                 private fun onMain(webSocket: WebSocket, block: () -> Unit) {
                     main.post { if (expected == epoch && socket === webSocket) block() }
                 }
@@ -1643,8 +1904,20 @@ class VelvetBrainClient(
 
                 // Parsed on OkHttp's reader thread; only the dispatch hops to main.
                 override fun onMessage(webSocket: WebSocket, text: String) {
+                    val receivedFor = viewer
                     val command = RemoteCommand.parse(text, profile.deviceId) ?: return
-                    onMain(webSocket) { listener.onRemoteCommand(command) }
+                    if (command is RemoteCommand.DeviceAudience) announced = command
+                    val hint = announced
+                    val target = hint?.expectedViewer
+                    val forAnnouncedViewer = target != null && target != receivedFor?.viewerId &&
+                        ((command is RemoteCommand.PlayMedia && command.viewerId == target) ||
+                            (command.isStop && command.matches(target)))
+                    if (!command.acceptedFor(receivedFor) && !forAnnouncedViewer) return
+                    onMain(webSocket) {
+                        if (command.acceptedFor(viewer, receivedFor) || (forAnnouncedViewer && hint === audience)) {
+                            listener.onRemoteCommand(command)
+                        }
+                    }
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -1670,6 +1943,7 @@ class VelvetBrainClient(
         verified = false
         bearer = null
         main.removeCallbacks(retryHome)
+        cancelViewerRequests()
         lastError = reason
         publishStatus()
         if (running) main.postDelayed(retrySocket, socketRetry.next())
@@ -1682,6 +1956,11 @@ class VelvetBrainClient(
     companion object {
         const val PREFETCH_HEADER = "X-Velvet-Prefetch"
         private const val TAG = "VelvetBrain"
+        private const val PROFILE_RETRY_MS = 3_000L
+        private val GUEST_WRITES = setOf(
+            "/api/v1/saved", "/api/v1/watched", "/api/v1/history/remove", "/api/v1/history/restore",
+            "/api/v1/playback/prefs",
+        )
         private const val MAX_HEALTH_BYTES = 64L * 1024
         private const val MAX_PROOF_BYTES = 16L * 1024
         private const val IDENTITY_CHANGED = "Brain identity changed. Check the configured Brain address."

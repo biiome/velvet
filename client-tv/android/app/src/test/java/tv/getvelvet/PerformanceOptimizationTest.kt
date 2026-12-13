@@ -28,6 +28,8 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.time.Duration
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
@@ -47,6 +49,7 @@ class PerformanceOptimizationTest {
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val path = request.path.orEmpty()
+                if (path.startsWith("/api/v1/profiles?")) return MockResponse().setResponseCode(404)
                 // PR #11: every session (cold start and reconnect) first verifies the P-256 key.
                 if (path == "/api/v1/identity/challenge") {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
@@ -239,14 +242,45 @@ class PerformanceOptimizationTest {
     }
 
     @Test
-    fun preloadCachedHomeDeliversPreParsedHomeImmediatelyOnStart() {
+    fun cachedHomeWaitsForTheVerifiedBrainAndItsSelectedViewer() {
         val app = RuntimeEnvironment.getApplication()
         val stateDir = java.io.File(app.filesDir, "preload-home-test-${System.nanoTime()}").apply { mkdirs() }
-        val url = "http://192.168.1.99:7420"
-        val cacheFile = java.io.File(stateDir, "home-${url.hashCode().toUInt()}.json")
-        cacheFile.writeText("""{"brain_name":"Warm","rails":[{"id":"r1","title":"Popular","items":[]}]}""")
+        val identity = TestBrainIdentity()
+        fun catalog(name: String) = """{"brain_name":"$name","rails":[
+            {"id":"newly_ready_movies","title":"Newly Ready","items":[{"id":"movie:1"}]},
+            {"id":"newly_ready_tv","title":"Newly Ready","items":[{"id":"series:2"}]},
+            {"id":"r1","title":"Popular","items":[]},
+            {"id":"newly_ready_anime","title":"Newly Ready","items":[{"id":"al:3"}]}
+        ]}"""
+        fun railIds(home: JSONObject) = home.getJSONArray("rails").objects().map { it.getString("id") }
+        val live = CountDownLatch(1)
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse = when (request.requestUrl?.encodedPath) {
+                "/api/v1/identity/challenge" -> identity.challenge(request.body.readUtf8(), requireAuth = false)
+                "/api/v1/profiles" -> MockResponse().setBody(
+                    """{"active_id":"viewer:sam","default_id":"household","profiles":[{"id":"viewer:sam","name":"Sam"}]}""",
+                )
+                "/api/v1/home" -> {
+                    live.await(15, TimeUnit.SECONDS)
+                    MockResponse().setBody(catalog("Live"))
+                }
+                "/ws/remote" -> websocketResponse()
+                else -> MockResponse().setBody("{}")
+            }
+        }
+        server.start()
+        val url = server.url("/").toString().trimEnd('/')
+        val nonce = BrainIdentity.nonce()
+        val key = BrainIdentity.verify(nonce, identity.proof(nonce, false)).fingerprint
+        val scope = ViewerScope(url, key, "tv-1", "viewer:sam")
+        java.io.File(stateDir, "home-${url.hashCode().toUInt()}.json").writeText("""{"brain_name":"Unscoped","rails":[]}""")
+        val cacheFile = java.io.File(stateDir, "home-${scope.cacheKey}.json")
+        cacheFile.writeText(catalog("Warm"))
 
         val delivered = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val engineRails = mutableListOf<List<String>>()
+        val catalogRails = mutableListOf<List<String>>()
         val profile = DeviceProfiles.resolve("AFTDCT31", "mantis", "tv-1", { CodecSupport(true, true, true, true) })
         val client = VelvetBrainClient(
             app.cacheDir,
@@ -254,6 +288,8 @@ class PerformanceOptimizationTest {
             profile,
             object : VelvetBrainClient.Listener {
                 override fun onHome(json: String, home: JSONObject, cached: Boolean) {
+                    engineRails.add(railIds(JSONObject(json)))
+                    catalogRails.add(railIds(home))
                     delivered += home.getString("brain_name") to cached
                 }
                 override fun onStatus(status: VelvetBrainClient.Status) = Unit
@@ -263,16 +299,29 @@ class PerformanceOptimizationTest {
             },
         )
         try {
-            client.preloadCachedHome(url)
-            // Wait for the background disk preload to finish, then delete the file to prove start()
-            // consumes the preloaded in-memory object without re-reading disk.
-            Thread.sleep(100)
-            assertTrue(cacheFile.delete())
-
             client.start(url)
+            assertTrue(delivered.isEmpty())
+            val deadline = System.currentTimeMillis() + 10_000
+            fun waitForHome(condition: () -> Boolean) {
+                while (!condition()) {
+                    check(System.currentTimeMillis() < deadline) { "Timed out waiting for the selected viewer's Home" }
+                    shadowOf(Looper.getMainLooper()).idle()
+                    Thread.sleep(10)
+                }
+            }
+            waitForHome { delivered.isNotEmpty() }
             assertEquals(listOf("Warm" to true), delivered.toList())
+            assertEquals(listOf("r1"), engineRails.single())
+            live.countDown()
+            waitForHome { delivered.size >= 2 && JSONObject(cacheFile.readText()).getString("brain_name") == "Live" }
+            assertEquals("Live" to false, delivered.last())
+            assertEquals(railIds(JSONObject(catalog("Live"))), engineRails.last())
+            assertEquals(engineRails, catalogRails)
+            assertEquals(listOf("r1"), railIds(JSONObject(cacheFile.readText())))
         } finally {
+            live.countDown()
             client.shutdown()
+            runCatching { server.shutdown() }
             stateDir.deleteRecursively()
         }
     }

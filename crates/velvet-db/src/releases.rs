@@ -26,6 +26,10 @@ use turso::{Connection, Row, Value};
 
 use super::VelvetDb;
 
+/// Goose's VETO_OUTCOME_FAILED starts at the second consecutive decoder
+/// failure. A network error neither adds to nor breaks the streak.
+const DECODER_VETO: i64 = 2;
+
 /// Keys bound per IN-list statement.
 const IN_CHUNK: usize = 64;
 /// Longest stored `device_model` / `last_error_code`, in characters.
@@ -129,6 +133,36 @@ static SELECT_FACTS_SQL: LazyLock<String> = LazyLock::new(|| {
         placeholders(1, IN_CHUNK)
     )
 });
+
+/// Consolidate an old base32 outcome into its hex row on the first new report.
+/// Lifetime counters are disjoint. An unambiguously newer success ends the
+/// other spelling's streak. Ties and mixed histories that might have ended
+/// with a network error cannot prove a reset. Match release_outcomes below.
+const JOIN_LEGACY_OUTCOMES: &str = "
+    INSERT INTO release_outcome
+        (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,
+         last_ttff_ms,avg_drops_pmin,last_error_code,updated_at)
+    SELECT ?1,file_idx,device_model,plays_ok,decoder_fails,network_fails,
+           last_ttff_ms,avg_drops_pmin,last_error_code,updated_at
+    FROM release_outcome WHERE info_hash=?2 AND file_idx=?3 AND device_model=?4
+    ON CONFLICT(info_hash,file_idx,device_model) DO UPDATE SET
+        plays_ok = release_outcome.plays_ok + excluded.plays_ok,
+        decoder_fails = CASE
+            WHEN excluded.updated_at > release_outcome.updated_at
+                AND excluded.plays_ok > 0 AND excluded.decoder_fails = 0
+                AND excluded.network_fails = 0 THEN 0
+            WHEN release_outcome.updated_at > excluded.updated_at
+                AND release_outcome.plays_ok > 0 AND release_outcome.decoder_fails = 0
+                AND release_outcome.network_fails = 0 THEN 0
+            ELSE release_outcome.decoder_fails + excluded.decoder_fails END,
+        network_fails = release_outcome.network_fails + excluded.network_fails,
+        last_ttff_ms = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.last_ttff_ms ELSE release_outcome.last_ttff_ms END,
+        avg_drops_pmin = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.avg_drops_pmin ELSE release_outcome.avg_drops_pmin END,
+        last_error_code = CASE WHEN excluded.updated_at > release_outcome.updated_at
+            THEN excluded.last_error_code ELSE release_outcome.last_error_code END,
+        updated_at = MAX(release_outcome.updated_at,excluded.updated_at)";
 
 /// One atomic statement: insert-or-increment, EWMA, and the post-update row via RETURNING.
 /// `excluded.plays_ok` is 1 exactly for an Ok report: it resets the decoder-failure streak and
@@ -339,6 +373,30 @@ pub struct CacheStateRow {
     pub expires_at: DateTime<Utc>,
 }
 
+/// Read the same proof as release_facts within the outcome transaction.
+/// Prefer canonical hex when the two spellings have equal probe times.
+async fn synthetic_file_size(
+    conn: &Connection,
+    hash: &str,
+    alias: Option<&str>,
+    file: i64,
+) -> Result<Option<u64>> {
+    let mut rows = conn
+        .prepare_cached(
+            "SELECT size_bytes FROM release_facts WHERE file_idx=?1 AND info_hash IN (?2,?3)
+             ORDER BY probed_at DESC, length(info_hash) DESC LIMIT 1",
+        )
+        .await?
+        .query((file, hash, alias.unwrap_or(hash)))
+        .await?;
+    let Some(row) = rows.next().await? else {
+        return Ok(None);
+    };
+    Ok(row
+        .get::<Option<i64>>(0)?
+        .and_then(|n| u64::try_from(n).ok()))
+}
+
 /// Create the byte-truth tables. Idempotent; called at the end of `VelvetDb::migrate`.
 pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
@@ -377,42 +435,59 @@ impl VelvetDb {
         &self,
         keys: &[(String, i64)],
     ) -> Result<HashMap<(String, i64), ReleaseFactsRow>> {
-        let (wanted, hashes) = normalize_keys(keys);
-        if hashes.is_empty() {
+        let lookup = EvidenceKeys::new(keys);
+        if lookup.hashes.is_empty() {
             return Ok(HashMap::new());
         }
         let rows = {
             let conn = self.lock_conn().await?;
-            query_in_chunks(&conn, &SELECT_FACTS_SQL, &[], &hashes, &[])
+            query_in_chunks(&conn, &SELECT_FACTS_SQL, &[], &lookup.hashes, &[])
                 .await
                 .context("failed to read release facts")?
         };
-        let mut out = HashMap::with_capacity(wanted.len());
+        let mut out: HashMap<FileKey, ReleaseFactsRow> =
+            HashMap::with_capacity(lookup.wanted.len());
         for row in rows {
-            let Some(key) = wanted_key(&row, &wanted, "release_facts") else {
-                continue;
-            };
-            match row_to_facts(&row) {
-                Ok(facts) => {
-                    out.insert(key, facts);
+            for key in lookup.requested(&row) {
+                match row_to_facts(&row) {
+                    Ok(facts) => {
+                        // Prefer hex on equal timestamps regardless of query order.
+                        if out.get(&key).is_none_or(|old| {
+                            (facts.probed_at, facts.info_hash.len())
+                                > (old.probed_at, old.info_hash.len())
+                        }) {
+                            out.insert(key, facts);
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping malformed release_facts row")
+                    }
                 }
-                Err(err) => tracing::warn!(
-                    info_hash = %key.0,
-                    file_idx = key.1,
-                    error = %err,
-                    "skipping malformed release_facts row"
-                ),
             }
+        }
+        for ((hash, _), row) in &mut out {
+            row.info_hash.clone_from(hash);
         }
         Ok(out)
     }
 
-    /// Fold one playback report into its `(info_hash, file_idx, device_model)` row in a single
-    /// atomic statement and return the updated row.
+    /// Fold one playback report into its `(info_hash, file_idx, device_model)` row
+    /// in a single transaction and return the updated aggregates.
     pub async fn record_release_outcome(
         &self,
         report: &OutcomeReport,
     ) -> Result<ReleaseOutcomeRow> {
+        self.record_release_outcome_with_radar(report)
+            .await
+            .map(|(row, _)| row)
+    }
+
+    /// Commit a changed decoder veto and the withdrawal of dependent Radar
+    /// results together. Some(empty) still fences a first scan in flight.
+    pub async fn record_release_outcome_with_radar(
+        &self,
+        report: &OutcomeReport,
+    ) -> Result<(ReleaseOutcomeRow, Option<Vec<crate::radar::Withdrawal>>)> {
         let info_hash = normalize_info_hash(&report.info_hash);
         if info_hash.is_empty() {
             bail!("playback outcome is missing an info hash");
@@ -429,10 +504,15 @@ impl VelvetDb {
             normalize_error_code(report.error_code.as_deref())
         };
         let drops = report.drops_per_min.filter(|d| d.is_finite() && *d >= 0.0);
+        let model = normalize_device_model(&report.device_model);
+        let (key, legacy) = match alternate_btih(&info_hash) {
+            Some(hex) if info_hash.len() == 32 => (hex, Some(info_hash.clone())),
+            alias => (info_hash.clone(), alias),
+        };
         let params: Vec<Value> = vec![
-            Value::Text(info_hash),
+            Value::Text(key.clone()),
             Value::Integer(report.file_idx),
-            Value::Text(normalize_device_model(&report.device_model)),
+            Value::Text(model.clone()),
             Value::Integer(i64::from(is_ok)),
             Value::Integer(i64::from(report.kind == PlaybackOutcomeKind::DecoderError)),
             Value::Integer(i64::from(report.kind == PlaybackOutcomeKind::NetworkError)),
@@ -441,8 +521,23 @@ impl VelvetDb {
             error_code.into(),
             Value::Text(fmt_ts(report.at)),
         ];
-        let row = {
-            let conn = self.lock_write_conn().await?;
+        self.write_tx("combining playback outcomes", async move |conn| {
+            if let Some(ref base32) = legacy {
+                let changed = conn.prepare_cached(JOIN_LEGACY_OUTCOMES).await?
+                    .execute((key.as_str(), base32.as_str(), report.file_idx, model.as_str())).await?;
+                if changed != 0 {
+                    conn.execute("DELETE FROM release_outcome WHERE info_hash=?1 AND file_idx=?2 AND device_model=?3",
+                        (base32.as_str(), report.file_idx, model.as_str())).await?;
+                }
+            }
+            // Only success discards the old streak. Read it after joining
+            // legacy BTIH spellings and under the same writer transaction.
+            let recovered = is_ok && conn.prepare_cached(
+                "SELECT 1 FROM release_outcome WHERE info_hash=?1 AND file_idx=?2
+                 AND device_model=?3 AND decoder_fails>=?4",
+            ).await?
+                .query((key.as_str(), report.file_idx, model.as_str(), DECODER_VETO))
+                .await?.next().await?.is_some();
             let mut stmt = conn.prepare_cached(RECORD_OUTCOME_SQL.as_str()).await?;
             let mut rows = stmt
                 .query(params)
@@ -454,10 +549,30 @@ impl VelvetDb {
                 .context("failed to record playback outcome")?;
             // Drain so the statement runs to completion and the write commits.
             while rows.next().await?.is_some() {}
-            first
-        };
-        let row = row.ok_or_else(|| anyhow!("playback outcome upsert returned no row"))?;
-        row_to_outcome(&row).context("stored release_outcome row is malformed")
+            drop(rows);
+            let row = first.ok_or_else(|| anyhow!("playback outcome upsert returned no row"))?;
+            let mut result = row_to_outcome(&row).context("stored release_outcome row is malformed")?;
+            result.info_hash = info_hash;
+            let vetoed = report.kind == PlaybackOutcomeKind::DecoderError
+                && result.decoder_fails == DECODER_VETO;
+            let changed = if vetoed || recovered {
+                let bytes = if report.file_idx >= 0 {
+                    // An explicit index already identifies the file.
+                    Some(0)
+                } else {
+                    synthetic_file_size(conn, &key, legacy.as_deref(), report.file_idx).await?
+                };
+                Some(if let Some(bytes) = bytes {
+                    let tag = crate::radar::decoder_tag(&model, &key, report.file_idx, bytes);
+                    crate::radar::withdraw_decoder(conn, &tag).await?
+                } else {
+                    Vec::new()
+                })
+            } else {
+                None
+            };
+            Ok((result, changed))
+        }).await
     }
 
     /// Outcome rows for one device model (normalized like reports), keyed by the normalized
@@ -467,33 +582,54 @@ impl VelvetDb {
         device_model: &str,
         keys: &[(String, i64)],
     ) -> Result<HashMap<(String, i64), ReleaseOutcomeRow>> {
-        let (wanted, hashes) = normalize_keys(keys);
-        if hashes.is_empty() {
+        let lookup = EvidenceKeys::new(keys);
+        if lookup.hashes.is_empty() {
             return Ok(HashMap::new());
         }
         let model = [Value::Text(normalize_device_model(device_model))];
         let rows = {
             let conn = self.lock_conn().await?;
-            query_in_chunks(&conn, &SELECT_OUTCOMES_SQL, &model, &hashes, &[])
+            query_in_chunks(&conn, &SELECT_OUTCOMES_SQL, &model, &lookup.hashes, &[])
                 .await
                 .context("failed to read release outcomes")?
         };
-        let mut out = HashMap::with_capacity(wanted.len());
+        let mut out: HashMap<FileKey, ReleaseOutcomeRow> =
+            HashMap::with_capacity(lookup.wanted.len());
         for row in rows {
-            let Some(key) = wanted_key(&row, &wanted, "release_outcome") else {
-                continue;
-            };
-            match row_to_outcome(&row) {
-                Ok(outcome) => {
-                    out.insert(key, outcome);
+            for key in lookup.requested(&row) {
+                let mut next = match row_to_outcome(&row) {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "skipping malformed release_outcome row");
+                        continue;
+                    }
+                };
+                if let Some(old) = out.get_mut(&key) {
+                    // Counts are disjoint. The most recent row owns gauges and
+                    // last-error metadata, which cannot be replayed from totals.
+                    if (next.updated_at, next.info_hash.len())
+                        > (old.updated_at, old.info_hash.len())
+                    {
+                        std::mem::swap(&mut next, old);
+                    }
+                    // After the swap, old is the newest row. As in
+                    // JOIN_LEGACY_OUTCOMES, check it before adding lifetime totals.
+                    let reset = old.updated_at > next.updated_at
+                        && old.plays_ok > 0
+                        && old.decoder_fails == 0
+                        && old.network_fails == 0;
+                    if !reset {
+                        old.decoder_fails = old.decoder_fails.saturating_add(next.decoder_fails);
+                    }
+                    old.plays_ok = old.plays_ok.saturating_add(next.plays_ok);
+                    old.network_fails = old.network_fails.saturating_add(next.network_fails);
+                } else {
+                    out.insert(key, next);
                 }
-                Err(err) => tracing::warn!(
-                    info_hash = %key.0,
-                    file_idx = key.1,
-                    error = %err,
-                    "skipping malformed release_outcome row"
-                ),
             }
+        }
+        for ((hash, _), row) in &mut out {
+            row.info_hash.clone_from(hash);
         }
         Ok(out)
     }
@@ -631,6 +767,16 @@ impl VelvetDb {
         Ok(())
     }
 
+    /// A supplier or account changed. Only these short-lived observations
+    /// are account-dependent, never the file facts or playback history.
+    pub async fn clear_debrid_cache_states(&self) -> Result<()> {
+        let conn = self.lock_write_conn().await?;
+        conn.execute("DELETE FROM debrid_cache_state", ())
+            .await
+            .context("failed to clear debrid cache states")?;
+        Ok(())
+    }
+
     /// Delete every expired row (`expires_at <= now`, exactly the rows
     /// [`Self::fresh_debrid_cache_states`] treats as stale) and return how many went.
     pub async fn prune_debrid_cache_states(&self, now: DateTime<Utc>) -> Result<u64> {
@@ -723,41 +869,83 @@ async fn query_in_chunks(
     Ok(out)
 }
 
-/// Normalize and deduplicate lookup keys: the exact `(hash, idx)` set wanted plus the
-/// distinct hashes (first-seen order) to bind. Blank hashes are dropped.
-fn normalize_keys(keys: &[(String, i64)]) -> (HashSet<(String, i64)>, Vec<String>) {
-    let mut wanted = HashSet::with_capacity(keys.len());
-    let mut hashes = Vec::with_capacity(keys.len());
-    let mut seen = HashSet::with_capacity(keys.len());
-    for (hash, idx) in keys {
-        let hash = normalize_info_hash(hash);
-        if hash.is_empty() {
-            continue;
-        }
-        if seen.insert(hash.clone()) {
-            hashes.push(hash.clone());
-        }
-        wanted.insert((hash, *idx));
-    }
-    (wanted, hashes)
+type FileKey = (String, i64);
+
+/// Facts and playback outcomes describe the same file even when an addon
+/// spells its BTIH differently. Query both forms in the same batch and
+/// project only the requested keys. Cache rows keep their provider spelling.
+struct EvidenceKeys {
+    hashes: Vec<String>,
+    wanted: HashSet<FileKey>,
+    aliases: HashMap<String, String>,
 }
 
-/// The row's `(info_hash, file_idx)` when it was asked for. Lookups bind whole hashes, so a
-/// release with several probed files can return rows for indexes nobody requested.
-fn wanted_key(
-    row: &Row,
-    wanted: &HashSet<(String, i64)>,
-    table: &'static str,
-) -> Option<(String, i64)> {
-    match (row.get::<String>(0), row.get::<i64>(1)) {
-        (Ok(hash), Ok(idx)) => Some((hash, idx)).filter(|key| wanted.contains(key)),
-        _ => {
-            tracing::warn!(
-                table,
-                "skipping row with a malformed info_hash/file_idx key"
-            );
-            None
+impl EvidenceKeys {
+    fn new(keys: &[FileKey]) -> Self {
+        let mut wanted = HashSet::with_capacity(keys.len());
+        let mut hashes = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
+        let mut aliases = HashMap::new();
+        for (hash, idx) in keys {
+            let hash = normalize_info_hash(hash);
+            if hash.is_empty() {
+                continue;
+            }
+            if seen.insert(hash.clone()) {
+                hashes.push(hash.clone());
+                if let Some(other) = alternate_btih(&hash) {
+                    hashes.push(other.clone());
+                    seen.insert(other.clone());
+                    aliases.insert(hash.clone(), other.clone());
+                    aliases.insert(other, hash.clone());
+                }
+            }
+            wanted.insert((hash, *idx));
         }
+        Self {
+            hashes,
+            wanted,
+            aliases,
+        }
+    }
+
+    /// Each stored row contributes at most once per requested spelling. The
+    /// SQL query binds whole hashes, so other files from a pack are skipped.
+    fn requested(&self, row: &Row) -> impl Iterator<Item = FileKey> {
+        let keys = match (row.get::<String>(0), row.get::<i64>(1)) {
+            (Ok(hash), Ok(idx)) => {
+                let other = self.aliases.get(&hash).map(|alias| (alias.clone(), idx));
+                [Some((hash, idx)), other]
+            }
+            _ => {
+                tracing::warn!("skipping release row with a malformed info_hash/file_idx key");
+                [None, None]
+            }
+        };
+        keys.into_iter()
+            .flatten()
+            .filter(|key| self.wanted.contains(key))
+    }
+}
+
+/// Alternate lowercase spelling of a normalized BTIH, for file evidence
+/// and invalidating rankings that used the other spelling.
+pub fn alternate_btih(hash: &str) -> Option<String> {
+    use data_encoding::{BASE32_NOPAD, HEXLOWER};
+    match hash.len() {
+        40 => Some(
+            BASE32_NOPAD
+                .encode(&HEXLOWER.decode(hash.as_bytes()).ok()?)
+                .to_ascii_lowercase(),
+        ),
+        32 => Some(
+            HEXLOWER.encode(
+                &BASE32_NOPAD
+                    .decode(hash.to_ascii_uppercase().as_bytes())
+                    .ok()?,
+            ),
+        ),
+        _ => None,
     }
 }
 
@@ -826,12 +1014,12 @@ fn placeholders(start: usize, count: usize) -> String {
         .join(", ")
 }
 
-fn normalize_info_hash(raw: &str) -> String {
+pub(crate) fn normalize_info_hash(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
 /// Trimmed, at most 64 characters, `"unknown"` when blank.
-fn normalize_device_model(raw: &str) -> String {
+pub(crate) fn normalize_device_model(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         UNKNOWN_DEVICE_MODEL.to_string()
@@ -1536,6 +1724,146 @@ mod tests {
                 .await
                 .is_err()
         );
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn evidence_joins_btih_spellings_once_per_file_and_model() {
+        let (db, path) = test_db("btih-evidence").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        let mut old = full_facts(hex, 0);
+        old.probed_at = t0();
+        let mut newer = full_facts(base32, 0);
+        newer.probed_at = t0() + Duration::seconds(9);
+        db.upsert_release_facts(&old).await.unwrap();
+        db.upsert_release_facts(&newer).await.unwrap();
+        for (hash, model, index) in [
+            (hex, "Fire", 0),
+            (base32, "Fire", 0),
+            (hex, "Cast", 0),
+            (hex, "Fire", 1),
+        ] {
+            let mut failure = report(hash, model, PlaybackOutcomeKind::DecoderError, t0());
+            failure.file_idx = index;
+            db.record_release_outcome(&failure).await.unwrap();
+        }
+        let keys = [
+            (hex.to_owned(), 0),
+            (base32.to_owned(), 0),
+            (hex.to_owned(), 0),
+        ];
+        for requested in [&keys[..1], &keys[1..2], &keys[..]] {
+            let facts = db.release_facts(requested).await.unwrap();
+            let outcomes = db.release_outcomes("Fire", requested).await.unwrap();
+            assert_eq!(facts.len(), requested.len().min(2));
+            assert_eq!(outcomes.len(), facts.len());
+            for key in requested {
+                assert_eq!(facts[key].probed_at, newer.probed_at);
+                assert_eq!(outcomes[key].decoder_fails, 2);
+                assert_eq!(outcomes[key].info_hash, key.0);
+                assert_eq!(facts[key].info_hash, key.0);
+            }
+        }
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn newer_legacy_success_retires_the_other_spelling_streak_on_read_and_upgrade() {
+        let (db, path) = test_db("btih-upgrade-success").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        let keys = [(hex.to_owned(), 0), (base32.to_owned(), 0)];
+        for (stale, recent) in [(hex, base32), (base32, hex)] {
+            for (ok, network, seconds, expected) in [
+                (1, 0, 10, 0), // a later success ends the streak
+                (0, 1, 10, 1), // network errors do not
+                (1, 0, -1, 1), // an earlier success cannot reset a later failure
+                (1, 0, 0, 1),  // legacy timestamps cannot break a tie
+            ] {
+                let model = format!("TV-{}-{ok}-{seconds}", stale.len());
+                for (hash, plays, decoder, net, time) in [
+                    (stale, 0, 1, 0, t0()),
+                    (recent, ok, 0, network, t0() + Duration::seconds(seconds)),
+                ] {
+                    db.lock_write_conn().await.unwrap().execute(
+                        "INSERT INTO release_outcome
+                         (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,updated_at)
+                         VALUES (?1,0,?2,?3,?4,?5,?6)",
+                        (hash, model.as_str(), plays, decoder, net, fmt_ts(time)),
+                    ).await.unwrap();
+                }
+                let old = db.release_outcomes(&model, &keys).await.unwrap();
+                let first = db
+                    .record_release_outcome(&report(
+                        recent,
+                        &model,
+                        PlaybackOutcomeKind::DecoderError,
+                        t0() + Duration::seconds(20),
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(first.decoder_fails, expected + 1, "{model}");
+                let new = db.release_outcomes(&model, &keys).await.unwrap();
+                for key in &keys {
+                    assert_eq!(old[key].decoder_fails, expected, "{model}");
+                    assert_eq!(new[key].decoder_fails, expected + 1, "{model}");
+                    assert_eq!((new[key].plays_ok, new[key].network_fails), (ok, network));
+                }
+            }
+        }
+        drop(db);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn successful_play_clears_decoder_streak_across_btih_spellings() {
+        use PlaybackOutcomeKind::{DecoderError, NetworkError, Ok as Played};
+        let (db, path) = test_db("btih-streak").await;
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "vpg66ajdivtytk6n54asgrlhrgv433yb";
+        // Upgrade path: older clients wrote independent per-spelling rows.
+        for hash in [hex, base32] {
+            db.lock_write_conn()
+                .await
+                .unwrap()
+                .execute(
+                    "INSERT INTO release_outcome
+                 (info_hash,file_idx,device_model,plays_ok,decoder_fails,network_fails,updated_at)
+                 VALUES (?1,0,'Fire',0,1,0,?2)",
+                    (hash, fmt_ts(t0())),
+                )
+                .await
+                .unwrap();
+        }
+        let keys = [(hex.to_owned(), 0), (base32.to_owned(), 0)];
+        let old = db.release_outcomes("Fire", &keys).await.unwrap();
+        assert!(old.values().all(|row| row.decoder_fails == 2));
+        for (hash, kind, ok, failures) in [
+            (base32, Played, 1, 0),
+            (hex, DecoderError, 1, 1),
+            (base32, Played, 2, 0),
+            (base32, DecoderError, 2, 1),
+            (hex, NetworkError, 2, 1),
+            (hex, DecoderError, 2, 2),
+            (base32, Played, 3, 0),
+            (base32, DecoderError, 3, 1),
+            (base32, DecoderError, 3, 2),
+            (hex, Played, 4, 0),
+        ] {
+            let row = db
+                .record_release_outcome(&report(hash, "Fire", kind, t0()))
+                .await
+                .unwrap();
+            assert_eq!((row.plays_ok, row.decoder_fails), (ok, failures));
+            let both = db.release_outcomes("Fire", &keys).await.unwrap();
+            assert_eq!(both.len(), 2);
+            for value in both.values() {
+                assert_eq!((value.plays_ok, value.decoder_fails), (ok, failures));
+            }
+        }
         drop(db);
         cleanup(&path);
     }

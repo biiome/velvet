@@ -1,0 +1,1192 @@
+mod outcomes;
+
+use super::*;
+use crate::season::radar::{
+    test_hint,
+    tests::{brain, disk, publish, request, torrent},
+};
+use serde_json::{Value, json};
+use velvet_proto::{
+    DeviceProfile, StreamResolveResponse,
+    profiles::SourceMatching::{Balanced, Exact, Flexible},
+    radar::Confidence,
+    season::{SeasonPlan, SeasonSource},
+};
+
+async fn follow(state: &BrainState, media_id: &str, saved_work: Option<i64>) -> String {
+    let series = media_id.starts_with("series:");
+    let request = Request {
+        media_id: media_id.into(),
+        title: "Story".into(),
+        kind: if series {
+            MediaKind::Series
+        } else {
+            MediaKind::Movie
+        },
+        mode: Mode::Copy,
+        season: series.then_some(1),
+        episode: series.then_some(1),
+        work_id: None,
+    };
+    let (key, _) = state
+        .db
+        .set_saved(media_id, request.kind, &request.title, saved_work, true)
+        .await
+        .unwrap();
+    assert!(state.db.monitor_title(&key, &request).await.unwrap());
+    key
+}
+
+#[tokio::test]
+async fn unresolved_episode_metadata_is_not_a_fourth_source_miss() {
+    let (_dir, state) = brain().await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    follow(&state, "series:4321", None).await;
+    let job = state.db.radar_due(0, 1).await.unwrap().remove(0);
+    assert!(state.db.radar_schedule(&job, 0, 3).await.unwrap());
+    worker::tick(&state).await.unwrap();
+    let due = state
+        .db
+        .radar_due(Utc::now().timestamp() + 3600, 1)
+        .await
+        .unwrap();
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].misses, 3);
+}
+
+#[tokio::test]
+async fn inventory_sweeps_rotate_without_moving_deadlines_or_displacing_provider_jobs() {
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let hot = follow(&state, "movie:4321", None).await;
+    let cold = follow(&state, "movie:50", None).await;
+    let due = follow(&state, "movie:51", None).await;
+    let deadline = Utc::now().timestamp() + 1200;
+    for job in state.db.radar_due(0, 3).await.unwrap() {
+        if job.key != due {
+            assert!(state.db.radar_schedule(&job, deadline, 4).await.unwrap());
+        }
+    }
+    state
+        .refresh_radar_inventory(&[hot.clone(), cold.clone()])
+        .await;
+    worker::tick(&state).await.unwrap();
+    let fingerprint = policy(
+        &state,
+        &preferences(&state, EVERYONE).await.unwrap(),
+        "fire",
+    );
+    let checked = |id: &str| {
+        let id = id.to_owned();
+        let db = &state.db;
+        let policy = &fingerprint;
+        async move {
+            db.radar_entries("fire", policy)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry.request.media_id == id)
+                .unwrap()
+                .assessment
+                .checked_at
+                > 0
+        }
+    };
+    assert!(checked(&due).await);
+    assert!(!checked(&hot).await && !checked(&cold).await);
+    worker::tick(&state).await.unwrap();
+    assert!(checked(&hot).await && !checked(&cold).await);
+    state
+        .refresh_radar_inventory(std::slice::from_ref(&hot))
+        .await;
+    worker::tick(&state).await.unwrap();
+    assert!(!checked(&hot).await && checked(&cold).await);
+    worker::tick(&state).await.unwrap();
+    assert!(checked(&hot).await && checked(&cold).await);
+    assert!(
+        state
+            .db
+            .radar_due(deadline - 1, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let jobs = state.db.radar_due(deadline, 10).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|job| job.misses == 4));
+    assert!(
+        state
+            .db
+            .radar_missing(&["fire".into()], deadline - 1, 0, 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let samples = state.db.radar_samples("fire", &fingerprint).await.unwrap();
+    assert!(
+        samples.len() <= 1,
+        "local-only checks are not full measurements"
+    );
+}
+
+#[tokio::test]
+async fn registering_and_editing_one_tv_keeps_the_other_approval_hint_and_measurement() {
+    use crate::{ClientAccess, DeviceRegistration};
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let key = follow(&state, "movie:4321", None).await;
+    worker::tick(&state).await.unwrap();
+    let prefs = preferences(&state, EVERYONE).await.unwrap();
+    let fire = policy(&state, &prefs, "fire");
+    let hint = |screen: &str, fingerprint: &str| {
+        state
+            .radar
+            .hint(EVERYONE, &key, screen, fingerprint, &request(0))
+            .map(|(_, rev, generation)| (rev, generation))
+    };
+    let original = hint("fire", &fire).unwrap();
+    assert!(matches!(
+        state
+            .register_device(
+                DeviceProfile::fire_tv_aftdct31("den"),
+                None,
+                &ClientAccess::OpenLan
+            )
+            .await
+            .unwrap(),
+        DeviceRegistration::Registered(_)
+    ));
+    assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    worker::tick(&state).await.unwrap();
+    let den = policy(&state, &prefs, "den");
+    assert!(hint("den", &den).is_some());
+    state
+        .update_device_profile(
+            "den",
+            velvet_proto::DeviceProfilePatchRequest {
+                name: Some("Upstairs".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hint("den", &den).is_none());
+    assert!(!state.db.radar_entries("den", &den).await.unwrap()[0].newly_ready);
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    assert!(state.db.radar_entries("fire", &fire).await.unwrap()[0].newly_ready);
+    worker::tick(&state).await.unwrap();
+    assert!(hint("den", &policy(&state, &prefs, "den")).is_some());
+    assert_eq!(hint("fire", &fire).as_ref(), Some(&original));
+    assert_eq!(
+        state.db.radar_samples("fire", &fire).await.unwrap().len(),
+        1
+    );
+    assert!(
+        state
+            .db
+            .radar_due(Utc::now().timestamp(), 1)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn paused_inventory_invalidation_is_immediate_coalesced_and_scoped_to_affected_viewers() {
+    let (_dir, state) = brain().await;
+    let (tv, _tv_messages) = state.hub.connect().unwrap();
+    assert!(
+        state
+            .hub
+            .register_device(tv, DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    state.hub.handle_event(tv, velvet_proto::RemoteEvent::DeviceState {
+        device_id: "fire".into(), device_name: "Fire TV".into(), screen: "player".into(),
+        now_playing: Some(serde_json::from_value(json!({
+            "media_id":"movie:4321","title":"Story","position_secs":2.0,"duration_secs":90.0,
+            "paused":false,"stream_badge":"HD"
+        })).unwrap()),
+        telemetry: None,
+    });
+    let other = "profile:morgan";
+    let untouched = "profile:pat";
+    let local = "local:00000000000000000000000000000001";
+    let adapter = "adapter:library:one";
+    for viewer in [EVERYONE, other] {
+        viewer::scope(viewer.to_owned(), async {
+            follow(&state, "series:4321", None).await;
+            follow(&state, "movie:21", Some(42)).await;
+            follow(&state, local, None).await;
+            follow(&state, adapter, None).await;
+            follow(&state, "movie:4321", None).await;
+        })
+        .await;
+    }
+    viewer::scope(untouched.to_owned(), follow(&state, "movie:4321", None)).await;
+    let jobs = state.db.radar_due(0, 20).await.unwrap();
+    assert_eq!(jobs.len(), 11);
+    let ready = Assessment {
+        state: Readiness::Ready,
+        confidence: Confidence::Confirmed,
+        found: 1,
+        total: 1,
+        checked_at: Utc::now().timestamp(),
+        summary: "Ready".into(),
+    };
+    let deadline = Utc::now().timestamp() + 3600;
+    for job in &jobs {
+        assert!(
+            state
+                .db
+                .radar_publish(job, "fire", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        assert!(state.db.radar_schedule(job, deadline, 3).await.unwrap());
+    }
+    let (_phone, mut messages) = state.hub.connect().unwrap();
+    let _devices = messages.try_recv().unwrap();
+    // The last discovery may be seven hours old while another TV is playing.
+    // Both screens expire together without making another provider request.
+    let expired = Assessment {
+        checked_at: Utc::now().timestamp() - worker::FRESH - 1,
+        ..ready.clone()
+    };
+    let expires_at = expired.checked_at + worker::FRESH + 1;
+    for screen in ["fire", "den"] {
+        state
+            .radar
+            .record(&jobs[0], screen, "en".into(), &expired, Vec::new());
+    }
+    let cached = state.radar.home_epoch(expires_at - 1).unwrap();
+    assert_eq!(
+        state.radar.home_epoch(expires_at),
+        None,
+        "bypass stale Home even before the tick"
+    );
+    assert!(!worker::tick(&state).await.unwrap());
+    assert_ne!(
+        state.radar.home_epoch(expires_at).unwrap(),
+        cached,
+        "a same-minute refresh must miss the old Home cache"
+    );
+    let event: Value = serde_json::from_str(&messages.try_recv().unwrap()).unwrap();
+    assert_eq!(
+        event,
+        json!({"type":"radar_changed","viewer_id":jobs[0].viewer})
+    );
+    assert!(!worker::tick(&state).await.unwrap());
+    assert!(messages.try_recv().is_err());
+    state
+        .refresh_radar_inventory(&[
+            "tv:4321".into(),
+            "anime:4321".into(),
+            "work:42".into(),
+            local.into(),
+            adapter.into(),
+            "work:42".into(),
+        ])
+        .await;
+    let mut notified = Vec::new();
+    while let Ok(raw) = messages.try_recv() {
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(event["type"], "radar_changed");
+        notified.push(event["viewer_id"].as_str().unwrap().to_owned());
+    }
+    notified.sort();
+    assert_eq!(notified, [EVERYONE, other]);
+    assert!(
+        !worker::tick(&state).await.unwrap(),
+        "playback pauses discovery"
+    );
+    assert!(
+        state
+            .db
+            .radar_due(deadline - 1, 20)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        state
+            .db
+            .radar_missing(&["fire".into()], deadline - 1, 0, 20)
+            .await
+            .unwrap()
+            .len(),
+        8
+    );
+    for viewer in [EVERYONE, other, untouched] {
+        let entries = viewer::scope(viewer.to_owned(), state.db.radar_entries("fire", "en"))
+            .await
+            .unwrap();
+        for entry in entries {
+            assert_eq!(entry.newly_ready, entry.request.media_id == "movie:4321");
+        }
+    }
+    for job in &jobs {
+        let unchanged = job.request.media_id == "movie:4321";
+        assert_eq!(
+            state
+                .db
+                .radar_publish(job, "fire", "en", &ready, None)
+                .await
+                .unwrap(),
+            unchanged
+        );
+    }
+    state.reassess_radar(Some(other)).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&messages.try_recv().unwrap()).unwrap(),
+        json!({"type":"radar_changed","viewer_id":other})
+    );
+    assert!(messages.try_recv().is_err());
+    state.radar.configuration_changed();
+    assert!(!worker::tick(&state).await.unwrap());
+    let mut viewers = Vec::new();
+    while let Ok(raw) = messages.try_recv() {
+        let event: Value = serde_json::from_str(&raw).unwrap();
+        viewers.push(event["viewer_id"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(viewers, [EVERYONE, other, untouched]);
+}
+
+#[tokio::test]
+async fn opt_in_to_one_movie_publish_by_screen_then_dismiss_refresh_and_unsave() {
+    let (_dir, state) = brain().await;
+    let mut movie = disk(0);
+    movie.facts.as_mut().unwrap().vcodec = Some("av1".into());
+    publish(&state, &[movie]).await;
+    for tv in [
+        DeviceProfile::fire_tv_aftdct31("fire"),
+        DeviceProfile::chromecast_sabrina("cast"),
+    ] {
+        assert!(state.hub.register_disconnected_device(tv));
+    }
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/v1", addr.local_addr().unwrap());
+    let server = tokio::spawn(crate::http::serve(addr, state.clone()));
+    let client = reqwest::Client::new();
+    let post = |uri: &str, body: Value| {
+        client
+            .post(format!("{base}/{uri}"))
+            .header("x-velvet-device", "fire")
+            .json(&body)
+    };
+    let get = |uri: &str, device: &str| {
+        client
+            .get(format!("{base}/{uri}"))
+            .header("x-velvet-device", device)
+    };
+    let title = "movie:4321";
+    let copy = json!({"mode":"copy","kind":"movie","media_id":title,"title":"Story"});
+    let invalid = json!({"mode":"season","kind":"movie","media_id":title,"title":"Story"});
+    assert_eq!(
+        post("radar", invalid).send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert!(!state.db.is_saved(title, None));
+    let saved = json!({"saved":true,"kind":"movie","media_id":title,"title":"Story"});
+    post("saved", saved)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!state.db.has_monitors().await.unwrap());
+    let initial = post("radar", copy.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Radar>()
+        .await
+        .unwrap();
+    assert_eq!(initial.items.len(), 1);
+    assert_eq!(initial.items[0].assessment.state, Readiness::Waiting);
+    let revision = &initial.items[0].revision;
+    assert!(!revision.is_empty());
+    let dismiss = json!({"mode":"dismiss","media_id":title,"revision":revision});
+    assert_eq!(
+        post("radar", dismiss.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(!worker::tick(&state).await.unwrap());
+    let read = |device: &'static str| {
+        let req = get("radar", device);
+        async move {
+            req.send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Radar>()
+                .await
+                .unwrap()
+        }
+    };
+    let ready = read("fire").await;
+    assert_eq!(
+        ready.items[0].assessment.confidence,
+        Confidence::Confirmed,
+        "{ready:?}"
+    );
+    assert!(ready.items[0].newly_ready);
+    assert_eq!(&ready.items[0].revision, revision);
+    assert!(!read("cast").await.items[0].newly_ready);
+    let no_tv = client
+        .get(format!("{base}/radar"))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Radar>()
+        .await
+        .unwrap();
+    assert!(!no_tv.items[0].newly_ready);
+    let sample = get("radar/measurements", "fire")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(sample["movies"]["evaluated"], 1);
+    assert_eq!(sample["movies"]["exact"]["confirmed"], 1);
+    assert_eq!(sample["movies"]["balanced"]["confirmed"], 1);
+    assert_eq!(sample["movies"]["flexible"]["confirmed"], 1);
+    assert_eq!(sample["seasons"]["evaluated"], 0);
+    assert!(!sample.to_string().contains(title));
+    let text = serde_json::to_string(&ready).unwrap();
+    assert!(!text.contains("Private/") && !text.contains("loc:"));
+    let home = get("home", "fire")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        home["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == "newly_ready_movies"),
+        "{home}"
+    );
+    let other = get("home", "cast")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(
+        other["rails"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["id"] != "newly_ready_movies")
+    );
+    assert_eq!(
+        post("radar", json!({"mode":"dismiss","media_id":title}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post(
+            "radar",
+            json!({"mode":"dismiss","media_id":title,"revision":"stale"})
+        )
+        .send()
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(read("fire").await.items[0].newly_ready);
+    post("radar", dismiss.clone())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(!read("fire").await.items[0].newly_ready);
+    assert_eq!(
+        post("radar", dismiss.clone())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    state.refresh_radar(None).await;
+    assert_eq!(
+        read("fire").await.items[0].assessment.state,
+        Readiness::Waiting
+    );
+    worker::tick(&state).await.unwrap();
+    let refresh = read("fire").await;
+    assert_eq!(
+        refresh.items[0].assessment.confidence,
+        Confidence::Confirmed
+    );
+    assert!(!refresh.items[0].newly_ready);
+    assert_eq!(&refresh.items[0].revision, revision);
+    post("radar", json!({"mode":"stop","media_id":title}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    assert!(read("fire").await.items.is_empty());
+    assert!(state.db.is_saved(title, None));
+    post("radar", copy)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    worker::tick(&state).await.unwrap();
+    let restarted = read("fire").await;
+    assert_ne!(&restarted.items[0].revision, revision);
+    assert_eq!(
+        post("radar", dismiss).send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    assert!(read("fire").await.items[0].newly_ready);
+    post(
+        "saved",
+        json!({"saved":false,"kind":"movie","media_id":title}),
+    )
+    .send()
+    .await
+    .unwrap()
+    .error_for_status()
+    .unwrap();
+    assert!(!state.db.has_monitors().await.unwrap());
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_native_movie_part_is_a_single_copy_never_a_whole_season() {
+    use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+    let (_dir, state) = brain().await;
+    let addr = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/api/v1/radar", addr.local_addr().unwrap());
+    let server = tokio::spawn(crate::http::serve(addr, state.clone()));
+    let client = reqwest::Client::new();
+    for (entity, mode, expected) in [
+        (EntityKind::Cour, "copy", StatusCode::BAD_REQUEST),
+        (EntityKind::Movie, "season", StatusCode::BAD_REQUEST),
+        (EntityKind::Movie, "copy", StatusCode::OK),
+    ] {
+        let wid = state
+            .db
+            .create_work(&WorkRecord::new(entity, WorkDomain::Anime, "Beyond"))
+            .await
+            .unwrap();
+        let id = format!("work:{wid}");
+        let response = client
+            .post(&url)
+            .json(&json!({
+                "mode":mode,"media_id":id,"work_id":wid,"kind":"movie","title":"Beyond"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        assert_eq!(state.db.is_saved(&id, Some(wid)), expected.is_success());
+        if expected.is_success() {
+            let result = response.json::<Radar>().await.unwrap();
+            let request = &result.items[0].request;
+            assert_eq!(request.work_id, Some(wid));
+            assert_eq!((request.season, request.episode), (None, None));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn same_observed_file_is_not_a_match_when_this_viewer_requires_another_language() {
+    let (_dir, state) = brain().await;
+    publish(&state, &[disk(0)]).await;
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    let p = Profile {
+        id: format!("profile:{}", uuid::Uuid::new_v4()),
+        name: "Morgan".into(),
+        audio_language: Some("ja".into()),
+        ..Profile::everyone()
+    };
+    state
+        .db
+        .store_profile(&velvet_db::profiles::StoredProfile {
+            profile: p.clone(),
+            playback: Default::default(),
+        })
+        .await
+        .unwrap();
+    let m = Request {
+        media_id: "movie:4321".into(),
+        kind: MediaKind::Movie,
+        title: "Story".into(),
+        mode: Mode::Copy,
+        work_id: None,
+        season: None,
+        episode: None,
+    };
+    for id in [EVERYONE, p.id.as_str()] {
+        viewer::scope(id.to_owned(), async {
+            let (key, _) = state
+                .db
+                .set_saved(&m.media_id, m.kind, &m.title, None, true)
+                .await
+                .unwrap();
+            assert!(state.db.monitor_title(&key, &m).await.unwrap());
+        })
+        .await;
+    }
+    assert!(!worker::tick(&state).await.unwrap());
+    assert!(
+        state
+            .db
+            .radar_due(Utc::now().timestamp(), 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let entries = state
+        .db
+        .radar_entries("fire", &policy(&state, &Profile::everyone(), "fire"))
+        .await
+        .unwrap();
+    assert!(entries[0].newly_ready, "{entries:?}");
+    viewer::scope(p.id.clone(), async {
+        let entries = state
+            .db
+            .radar_entries("fire", &policy(&state, &p, "fire"))
+            .await
+            .unwrap();
+        assert!(!entries[0].newly_ready);
+        let mut req = request(0);
+        req.preferred_audio_lang = None;
+        let profile = play::prepare(&state, &mut req).await.unwrap().unwrap();
+        assert_eq!(profile.id, p.id);
+        assert_eq!(req.preferred_audio_lang.as_deref(), Some("ja"));
+    })
+    .await
+}
+
+#[test]
+fn both_players_receive_the_track_choice_used_for_ranking() {
+    let mut req = request(1);
+    req.kind = MediaKind::Anime;
+    let tracks =
+        |r: &velvet_proto::StreamResolveRequest| BrainState::playback_languages(r, Some("ja"));
+    req.audio_mode = Some("dub".into());
+    assert_eq!(tracks(&req), ("dub", Some("en".into()), None));
+    req.preferred_subtitle_lang = Some("fre".into());
+    assert_eq!(tracks(&req), ("dub", Some("fr".into()), Some("fr".into())));
+    req.preferred_audio_lang = Some("eng".into());
+    req.audio_mode = Some("dual".into());
+    assert_eq!(tracks(&req), ("dual", Some("en".into()), Some("fr".into())));
+    req.audio_mode = Some("sub".into());
+    assert_eq!(tracks(&req), ("sub", Some("ja".into()), Some("fr".into())));
+    req.audio_mode = Some("original".into());
+    req.preferred_audio_lang = None;
+    req.preferred_subtitle_lang = None;
+    assert_eq!(tracks(&req), ("original", Some("ja".into()), None));
+}
+
+#[test]
+fn use_a_fresh_matching_file_for_next_and_preserve_pins_manual_order_and_vetoes() {
+    let first = torrent(2, "0000000000000000000000000000000000000001");
+    let next = torrent(2, "0000000000000000000000000000000000000002");
+    let hint = test_hint(2, &next);
+    let mut response = StreamResolveResponse {
+        audio_mode: None,
+        preferred_audio_lang: None,
+        preferred_subtitle_lang: None,
+        elapsed_ms: 1,
+        season_plan: None,
+        auto_play: Some(first.clone()),
+        auto_fallback_indices: None,
+        candidates: vec![first.clone(), next.clone()],
+        original_language: None,
+    };
+    play::choose(&mut response, Balanced, Some(&hint), None);
+    assert_eq!(response.auto_play.as_ref().unwrap().id, next.id);
+    assert_eq!(response.candidates[0].id, first.id);
+    response.season_plan = Some(SeasonPlan {
+        sources: vec![SeasonSource {
+            remembered: true,
+            index: 0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    play::choose(&mut response, Flexible, Some(&hint), None);
+    assert_eq!(response.auto_play.as_ref().unwrap().id, first.id);
+    response.season_plan = None;
+    response.candidates[1].veto = 1;
+    play::choose(&mut response, Exact, Some(&hint), None);
+    assert!(response.auto_play.is_none());
+    assert_eq!(response.auto_fallback_indices, Some(Vec::new()));
+    assert_eq!(response.candidates.len(), 2);
+}
+
+async fn dated_season(state: &BrainState, status: &str) {
+    let episodes = (1..=3)
+        .map(|episode| json!({
+            "season_number":1, "episode_number":episode, "air_date":"2021-01-01", "episode_type":"standard",
+        }))
+        .collect::<Vec<_>>();
+    state
+        .db
+        .kv_set(
+            "tmdb:tv:4321",
+            &json!({
+                "id":4321, "original_language":"en", "status":status,
+                "seasons":[{"season_number":1, "episode_count":3}]
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    state
+        .db
+        .kv_set(
+            "tmdb:tv:4321:s:1",
+            &json!({"episodes":episodes}).to_string(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn two_rooms_follow_the_same_show_for_different_episodes_and_languages() -> anyhow::Result<()>
+{
+    let (_dir, state) = brain().await;
+    let (a, _a_rx) = state.hub.connect().unwrap();
+    let (b, _b_rx) = state.hub.connect().unwrap();
+    assert!(
+        state
+            .hub
+            .register_device(a, DeviceProfile::fire_tv_aftdct31("fire"))
+    );
+    assert!(
+        state
+            .hub
+            .register_device(b, DeviceProfile::chromecast_sabrina("cast"))
+    );
+    dated_season(&state, "Ended").await;
+    let mut second = disk(2);
+    second.facts.as_mut().unwrap().audio_tracks_json =
+        r#"[{"track_idx":1,"codec":"aac","lang":"eng","channels":2},{"track_idx":2,"codec":"aac","lang":"fra","channels":2}]"#.into();
+    publish(&state, &[disk(1), second, disk(3)]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api/v1", listener.local_addr()?);
+    let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+    let client = reqwest::Client::new();
+    let post = |device: &str, path: &str, body: Value| {
+        client
+            .post(format!("{base}/{path}"))
+            .header("x-velvet-device", device)
+            .json(&body)
+    };
+    let select = async |device: &str, id: &str| -> anyhow::Result<()> {
+        post(
+            device,
+            "profiles/select",
+            json!({"device_id":device,"profile_id":id}),
+        )
+        .send()
+        .await?
+        .error_for_status()?;
+        Ok(())
+    };
+    let enroll = async |device: &str,
+                        name: &str,
+                        language: &str,
+                        mode: &str|
+           -> anyhow::Result<String> {
+        let profile = post(
+            device,
+            "profiles",
+            json!({"name":name,"audio_language":language}),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<Profile>()
+        .await?;
+        select(device, &profile.id).await?;
+        if mode == "copy" {
+            // A completed first episode under a legacy title spelling.
+            viewer::scope(
+                profile.id.clone(),
+                state
+                    .db
+                    .upsert_watch_progress(&velvet_proto::WatchProgress {
+                        media_id: "tv:4321".into(),
+                        kind: MediaKind::Series,
+                        title: "Story".into(),
+                        season: Some(1),
+                        episode: Some(1),
+                        position_secs: 1500.,
+                        duration_secs: Some(1500.),
+                        percent: 100.,
+                        watched: true,
+                        last_played: Utc::now(),
+                    }),
+            )
+            .await?;
+        }
+        post(device,"radar",json!({"media_id":"series:4321","kind":"series","title":"Story","mode":mode,"season":1}))
+            .header("x-velvet-profile",&profile.id).send().await?.error_for_status()?;
+        Ok(profile.id)
+    };
+    let read = async |device: &str, profile: &str| -> anyhow::Result<velvet_proto::radar::Entry> {
+        let mut radar = client
+            .get(format!("{base}/radar"))
+            .header("x-velvet-device", device)
+            .header("x-velvet-profile", profile)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<Radar>()
+            .await?;
+        assert_eq!(radar.items.len(), 1);
+        Ok(radar.items.remove(0))
+    };
+    let sam = enroll("fire", "Sam", "fr", "copy").await?;
+    let lee = enroll("cast", "Lee", "en", "season").await?;
+    assert!(!state.db.is_saved("series:4321", None));
+    for _ in 0..2 {
+        worker::tick(&state).await?;
+    }
+    let single = read("fire", &sam).await?;
+    let season = read("cast", &lee).await?;
+    assert_eq!(single.request.episode, Some(2));
+    assert_eq!(season.assessment.total, 3);
+    assert!(
+        single.newly_ready && season.newly_ready,
+        "{single:?} {season:?}"
+    );
+    // The two TV shells consume Home before the independent Radar request
+    // may have finished. Play and detail must already know the exact unit.
+    let arrival = async |device: &str, profile: &str| -> anyhow::Result<velvet_proto::MediaItem> {
+        let home = client
+            .get(format!("{base}/home"))
+            .header("x-velvet-device", device)
+            .header("x-velvet-profile", profile)
+            .send()
+            .await?
+            .error_for_status()?
+            .json::<velvet_proto::HomeSnapshot>()
+            .await?;
+        let mut cards = home
+            .rails
+            .into_iter()
+            .find(|r| r.id == "newly_ready_tv")
+            .expect("TV arrival")
+            .items;
+        assert_eq!(cards.len(), 1);
+        Ok(cards.remove(0))
+    };
+    let card = arrival("fire", &sam).await?;
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 2)));
+    assert!(
+        card.progress.is_none(),
+        "Sam's E1 progress is not the E2 bookmark"
+    );
+    let card = arrival("cast", &lee).await?;
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 1)));
+    assert!(card.progress.is_none());
+    // The finale is gone. Only Lee's full-season promise should change.
+    state
+        .db
+        .apply_local_scan(&[], &[], &[disk(3).file.file_id])
+        .await?;
+    state.refresh_radar_inventory(&["series:4321".into()]).await;
+    for _ in 0..2 {
+        worker::tick(&state).await?;
+    }
+    select("fire", &lee).await?;
+    let incomplete = read("fire", &lee).await?;
+    assert_eq!(incomplete.assessment.found, 2);
+    assert!(!incomplete.newly_ready);
+    select("cast", &sam).await?;
+    let moved = read("cast", &sam).await?;
+    assert_eq!(moved.revision, single.revision);
+    assert!(moved.newly_ready, "{moved:?}");
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn arrival_chooses_the_followed_season_and_only_its_own_resume_point() -> anyhow::Result<()> {
+    let (_dir, state) = brain().await;
+    let db = &state.db;
+    db.set_saved("series:4321", MediaKind::Series, "Story", None, true)
+        .await?;
+    let first = Utc::now() - chrono::Duration::minutes(6);
+    for (i, (id, season, episode, seconds)) in [
+        ("tv:4321", 2, 1, 1500.),
+        ("anime:4321", 2, 2, 1500.),
+        ("series:4321", 2, 2, 315.),
+        ("tv:4321", 1, 5, 800.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        db.upsert_watch_progress(&velvet_proto::WatchProgress {
+            media_id: id.into(),
+            kind: MediaKind::Series,
+            title: "Story".into(),
+            season: Some(season),
+            episode: Some(episode),
+            position_secs: seconds,
+            duration_secs: Some(1500.),
+            percent: (seconds / 15.) as f32,
+            watched: seconds == 1500.,
+            last_played: first + chrono::Duration::minutes(i as i64),
+        })
+        .await?;
+    }
+    let item = db.saved_items("all", 1, 1).await?.0.remove(0);
+    assert_eq!(item.progress.as_ref().unwrap().position_secs, 800.);
+    let mut arrival = velvet_proto::radar::Entry {
+        request: Request {
+            media_id: "series:4321".into(),
+            title: "Story".into(),
+            kind: MediaKind::Series,
+            mode: Mode::Season,
+            season: Some(2),
+            episode: None,
+            work_id: None,
+        },
+        assessment: Assessment {
+            total: 3,
+            ..Default::default()
+        },
+        revision: "first".into(),
+        newly_ready: true,
+    };
+    let card = progress::arrival_card(&state, &arrival, item.clone())
+        .await
+        .unwrap();
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((2, 2)));
+    assert_eq!(card.progress.unwrap().position_secs, 315.);
+    // An explicit follow stays on its chosen episode, even when another
+    // episode in this very season has an unfinished bookmark.
+    arrival.request.mode = Mode::Copy;
+    arrival.request.episode = Some(3);
+    let card = progress::arrival_card(&state, &arrival, item)
+        .await
+        .unwrap();
+    assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((2, 3)));
+    assert!(card.progress.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_arrival_uses_the_monitored_cour_over_the_saved_parent() -> anyhow::Result<()> {
+    use velvet_proto::{AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord};
+    let (_dir, state) = brain().await;
+    let db = &state.db;
+    let wid = db
+        .create_work(&WorkRecord::new(
+            EntityKind::Cour,
+            WorkDomain::Anime,
+            "Story 2",
+        ))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("anilist", "anime", "70001", wid))
+        .await?;
+    let mut alias = EntityAlias::new("tmdb", "tv", "4321", wid);
+    alias.provenance = "crosswalk".into();
+    alias.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(15),
+        work_ep_start: Some(1),
+    });
+    db.upsert_alias(&alias).await?;
+    db.set_saved("anime:4321", MediaKind::Anime, "Story", Some(wid), true)
+        .await?;
+    for (ep, pos) in [(13, 1500.), (14, 423.), (2, 555.)] {
+        db.upsert_watch_progress(&velvet_proto::WatchProgress {
+            media_id: "anime:4321".into(),
+            kind: MediaKind::Anime,
+            title: "Story".into(),
+            season: Some(1),
+            episode: Some(ep),
+            position_secs: pos,
+            duration_secs: Some(1500.),
+            percent: (pos / 15.) as f32,
+            watched: pos == 1500.,
+            last_played: Utc::now(),
+        })
+        .await?;
+    }
+    let item = db.saved_items("all", 1, 1).await?.0.remove(0);
+    assert_eq!(item.id, "anime:4321");
+    for id in ["al:70001".to_string(), format!("work:{wid}")] {
+        let arrival = velvet_proto::radar::Entry {
+            request: Request {
+                media_id: id.clone(),
+                title: "Story 2".into(),
+                kind: MediaKind::Anime,
+                mode: Mode::Season,
+                season: Some(1),
+                episode: None,
+                work_id: Some(wid),
+            },
+            assessment: Assessment {
+                total: 3,
+                ..Default::default()
+            },
+            revision: "cour-2".into(),
+            newly_ready: true,
+        };
+        let card = progress::arrival_card(&state, &arrival, item.clone())
+            .await
+            .unwrap();
+        assert_eq!(card.id, id);
+        assert_eq!(card.work_id, Some(wid));
+        assert_eq!(card.title, "Story 2");
+        assert_eq!(card.ids, velvet_proto::ExternalIds::default());
+        assert_eq!(card.up_next.map(|n| (n.season, n.episode)), Some((1, 2)));
+        let progress = card.progress.unwrap();
+        assert_eq!(progress.media_id, id);
+        assert_eq!(progress.position_secs, 423.);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_season_requires_every_file_and_recovers_without_reannouncing_after_dismissal() {
+    let (_dir, state) = brain().await;
+    let screen = "fire";
+    assert!(
+        state
+            .hub
+            .register_disconnected_device(DeviceProfile::fire_tv_aftdct31(screen))
+    );
+    dated_season(&state, "Returning Series").await;
+    let watch = Request {
+        media_id: "series:4321".into(),
+        title: "Story".into(),
+        kind: MediaKind::Series,
+        mode: Mode::Season,
+        season: Some(1),
+        episode: None,
+        work_id: None,
+    };
+    let (key, _) = state
+        .db
+        .set_saved(&watch.media_id, watch.kind, &watch.title, None, true)
+        .await
+        .unwrap();
+    assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+    let fingerprint = policy(
+        &state,
+        &preferences(&state, EVERYONE).await.unwrap(),
+        screen,
+    );
+    let entries = || state.db.radar_entries(screen, &fingerprint);
+    publish(&state, &[disk(1), disk(2), disk(3)]).await;
+    assert!(!worker::tick(&state).await.unwrap());
+    let waiting = entries().await.unwrap().remove(0);
+    assert_eq!(waiting.assessment.state, Readiness::Waiting, "{waiting:?}");
+    assert!(!waiting.newly_ready);
+
+    dated_season(&state, "Ended").await;
+    state.refresh_radar(None).await;
+    worker::tick(&state).await.unwrap();
+    let ready = entries().await.unwrap().remove(0);
+    assert_eq!(
+        ready.assessment.confidence,
+        Confidence::Confirmed,
+        "{ready:?}"
+    );
+    assert_eq!(ready.assessment.total, 3);
+    assert!(ready.newly_ready);
+    assert!(
+        state
+            .radar
+            .hint(EVERYONE, &key, screen, &fingerprint, &request(2))
+            .is_some()
+    );
+
+    state
+        .db
+        .apply_local_scan(&[], &[], &[disk(2).file.file_id])
+        .await
+        .unwrap();
+    state.refresh_radar(None).await;
+    assert!(!entries().await.unwrap()[0].newly_ready);
+    assert!(
+        state
+            .radar
+            .hint(EVERYONE, &key, screen, &fingerprint, &request(2))
+            .is_none()
+    );
+    worker::tick(&state).await.unwrap();
+    let incomplete = entries().await.unwrap().remove(0);
+    assert_eq!(incomplete.assessment.found, 2, "{incomplete:?}");
+    assert_ne!(incomplete.assessment.state, Readiness::Ready);
+
+    publish(&state, &[disk(2)]).await;
+    state.refresh_radar(None).await;
+    worker::tick(&state).await.unwrap();
+    assert!(entries().await.unwrap()[0].newly_ready);
+    assert!(
+        state
+            .db
+            .radar_dismiss(EVERYONE, &key, &ready.revision, screen, &fingerprint)
+            .await
+            .unwrap()
+    );
+    state.db.recheck_ready_after_restart().await.unwrap();
+    worker::tick(&state).await.unwrap();
+    let restored = entries().await.unwrap().remove(0);
+    assert_eq!(restored.assessment.state, Readiness::Ready);
+    assert!(!restored.newly_ready);
+}

@@ -119,6 +119,12 @@ class VelvetPlaybackController(
 
         // Outside the data-class constructor so credentials never enter diagnostics.
         internal var supplierHeaders: okhttp3.Headers? = null
+
+        /** Captured before handing this item to Media3, including seamless Play Next. */
+        internal var viewer: ViewerScope? = null
+
+        /** Belongs to this play, including its closing report after the player detaches. */
+        internal val watch = OutcomeWatch()
     }
 
     data class Snapshot(
@@ -201,7 +207,6 @@ class VelvetPlaybackController(
     private var fallbackTitle = ""
     private var fallbackBadge = ""
     private var videoVisible = false
-    private val outcomeWatch = OutcomeWatch()
 
     /** [SystemClock.elapsedRealtime] when the current item began (see [onFirstFrame]). */
     private var itemStartedAtMs = 0L
@@ -339,8 +344,8 @@ class VelvetPlaybackController(
     }
 
     /** Starts loading a disk MKV capsule off the main thread in parallel with `/api/v1/streams/play`. */
-    fun prefetchCapsuleAsync(infoHash: String?, fileIdx: Int?) {
-        mkvIgnition.prefetchCapsuleAsync(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx))
+    internal fun prefetchCapsuleAsync(infoHash: String?, fileIdx: Int?, viewer: ViewerScope?) {
+        mkvIgnition.prefetchCapsuleAsync(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx, viewer))
     }
 
     /** Peeks cached capsule hints (`skip_head_bytes`, `resume_byte_offset`) for `/api/v1/streams/play`. */
@@ -348,8 +353,9 @@ class VelvetPlaybackController(
         infoHash: String?,
         fileIdx: Int?,
         startPositionSecs: Double,
+        viewer: ViewerScope?,
     ): MkvIgnitionController.PlayIgnitionHints =
-        mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx), startPositionSecs)
+        mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx, viewer), startPositionSecs)
 
     private val playerListener = object : Player.Listener {
         override fun onEvents(player: Player, events: Player.Events) {
@@ -385,7 +391,7 @@ class VelvetPlaybackController(
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
-            if (!isPlaying) outcomeWatch.interrupt()
+            if (!isPlaying) session?.watch?.interrupt()
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
@@ -421,7 +427,7 @@ class VelvetPlaybackController(
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
-            outcomeWatch.interrupt()
+            session?.watch?.interrupt()
             val id = mediaItem?.mediaId ?: return
             if (isHoldingMediaForFallback || id != expectedMediaId) return
             if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
@@ -485,7 +491,7 @@ class VelvetPlaybackController(
             ) {
                 overlayMerger.reset()
             }
-            outcomeWatch.interrupt()
+            session?.watch?.interrupt()
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -670,7 +676,7 @@ class VelvetPlaybackController(
         val requestedStartMs = (startPositionSecs * 1000).toLong().coerceAtLeast(0L)
         val effectiveStartMs = mkvIgnition.armSession(
             url = url,
-            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx, next.viewer),
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
             startPositionMs = requestedStartMs,
             enableFastStart = true,
@@ -725,7 +731,7 @@ class VelvetPlaybackController(
         val inferredMime = MkvIgnitionController.inferContainerMimeType(url, next.releaseFilename)
         mkvIgnition.armSession(
             url = url,
-            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx, next.viewer),
             isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
         )
         resetItemTracking(url, mimeType = inferredMime, isTrailer = false)
@@ -1052,11 +1058,12 @@ class VelvetPlaybackController(
     /** playWhenReady drives the pause UI. Media3 isPlaying also excludes
      * buffering and suppression, including waits after the first frame. */
     internal fun watchedForOutcome(nowMs: Long, current: Session?): Double? {
+        if (current == null || current !== session || current.viewer?.guest == true) return null
         val p = player
-        return outcomeWatch.sample(
+        return current.watch.sample(
             nowMs, p?.currentPosition ?: 0L,
             playing = p?.isPlaying == true && mode == Mode.MEDIA && videoVisible && !isHoldingMediaForFallback,
-            expected = current != null && current === session && expectedMediaId != null && isExpectedItem(),
+            expected = expectedMediaId != null && isExpectedItem(),
         )
     }
 
@@ -1305,7 +1312,7 @@ class VelvetPlaybackController(
         bufferTracker = PlaybackBufferTracker()
         itemStartedAtMs = SystemClock.elapsedRealtime()
         mediaReadyAtMs = 0L
-        outcomeWatch.reset()
+        session?.watch?.reset()
         firstFrameNotifiedForItem = false
         firstLoadStartAtMs = 0L
         tracksReadyAtMs = 0L
@@ -1426,16 +1433,20 @@ class VelvetPlaybackController(
         p.playWhenReady = wasPlaying
     }
 
+    private fun trackDefaults(isTrailer: Boolean = false) = PlaybackTrackDefaults(
+        if (isTrailer) null else session?.context,
+        audioLang,
+        subtitleLang,
+        Locale.getDefault().language,
+    )
+
     private fun applyPreferenceParams(
         builder: androidx.media3.common.TrackSelectionParameters.Builder,
         isTrailer: Boolean = false,
         applySubtitleDefault: Boolean = true,
     ): androidx.media3.common.TrackSelectionParameters.Builder {
-        val localeLang = Locale.getDefault().language
-        val originalLang = if (isTrailer) null else session?.context?.originalLanguage
-        val audioLangs = audioLang.preferredLanguages(localeLang, originalLang)
-        val textLangs = subtitleLang.preferredLanguages(localeLang)
-        if (audioLang == AudioLanguagePref.ORIGINAL && audioLangs.isEmpty()) {
+        val defaults = trackDefaults(isTrailer)
+        if (defaults.preserveContainerDefault) {
             builder.setPreferredAudioMimeTypes()
         } else {
             builder.setPreferredAudioMimeTypes(*audioOutput.preferredAudioMimeTypes.toTypedArray())
@@ -1446,8 +1457,8 @@ class VelvetPlaybackController(
             subtitleDefaultMode == SubtitleDefaultMode.OFF ||
             subtitleDefaultMode == SubtitleDefaultMode.FORCED_ONLY
         builder
-            .setPreferredAudioLanguages(*audioLangs)
-            .setPreferredTextLanguages(*textLangs)
+            .setPreferredAudioLanguages(*defaults.audio.toTypedArray())
+            .setPreferredTextLanguages(*defaults.subtitles.toTypedArray())
         if (applySubtitleDefault) builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, disableText)
         return builder
     }
@@ -1462,39 +1473,7 @@ class VelvetPlaybackController(
         val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
             toAudioInput(gIdx, group, tIdx, idx + 1)
         }
-        val localeLang = Locale.getDefault().language
-        val originalLang = session?.context?.originalLanguage
-        val preferredLangs = audioLang.preferredLanguages(localeLang, originalLang).toList()
-        val fallbackLangs = AudioLanguagePref.DEVICE_DEFAULT.preferredLanguages(localeLang).toList()
-        val isAnime = session?.context?.let {
-            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
-        } == true
-        val chosenIdx = if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
-            val mode = if (audioLang == AudioLanguagePref.ORIGINAL) "sub" else "dub"
-            val prefAudio = fallbackLangs.firstOrNull() ?: "en"
-            TrackCatalog.pickAnimeTracks(
-                mode = mode,
-                originalLang = originalLang ?: "ja",
-                preferredAudioLang = prefAudio,
-                preferredSubLang = prefAudio,
-                audioTracks = inputs,
-                subtitleTracks = emptyList(),
-            ).audioIndex ?: TrackCatalog.pickBestDefaultAudioIndex(
-                tracks = inputs,
-                preferredLangs = preferredLangs,
-                audioOutput = audioOutput,
-                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-                fallbackLangs = fallbackLangs,
-            )
-        } else {
-            TrackCatalog.pickBestDefaultAudioIndex(
-                tracks = inputs,
-                preferredLangs = preferredLangs,
-                audioOutput = audioOutput,
-                preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
-                fallbackLangs = fallbackLangs,
-            )
-        } ?: return false
+        val chosenIdx = trackDefaults().pickAudio(inputs, audioOutput) ?: return false
         val (_, group, tIdx) = supported[chosenIdx]
         if (!group.isTrackSelected(tIdx)) {
             val override = TrackSelectionOverride(group.mediaTrackGroup, tIdx)
@@ -1603,54 +1582,16 @@ class VelvetPlaybackController(
         val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
             toSubtitleInput(gIdx, group, tIdx, idx + 1)
         }
-        val preferredLangs = subtitleLang.preferredLanguages(Locale.getDefault().language).toList()
-        val isAnime = session?.context?.let {
-            it.kind == "anime" || it.mediaId.startsWith("anime:") || it.mediaId.startsWith("al:") || it.mediaId.startsWith("work:")
-        } == true
-
-        val chosenIdx = when (subtitleDefaultMode) {
-            SubtitleDefaultMode.FORCED_ONLY -> TrackCatalog.pickBestForcedSubtitleIndex(inputs, preferredLangs)
-            SubtitleDefaultMode.ON -> {
-                if (isAnime && (audioLang == AudioLanguagePref.ORIGINAL || audioLang == AudioLanguagePref.DEVICE_DEFAULT)) {
-                    val prefSub = preferredLangs.firstOrNull() ?: "en"
-                    val origLang = session?.context?.originalLanguage ?: "ja"
-                    // Only apply dub/signs-only subtitle mode when the selected audio track is
-                    // positively identified as a non-original preferred-language dub. Untagged /
-                    // `und` audio defaults to `"sub"` so full-dialogue subtitles stay enabled.
-                    val selectedAudioLang = tracks.groups
-                        .asSequence()
-                        .filter { it.type == C.TRACK_TYPE_AUDIO }
-                        .flatMap { group ->
-                            (0 until group.length)
-                                .asSequence()
-                                .filter { group.isTrackSelected(it) }
-                                .map { group.getTrackFormat(it) }
-                        }
-                        .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
-                        .firstOrNull()
-                    val isPositiveDub = selectedAudioLang != null &&
-                        TrackCatalog.matchesLanguage(selectedAudioLang, prefSub) &&
-                        !TrackCatalog.matchesLanguage(selectedAudioLang, origLang)
-                    val mode = if (isPositiveDub) "dub" else "sub"
-                    val animePick = TrackCatalog.pickAnimeTracks(
-                        mode = mode,
-                        originalLang = origLang,
-                        preferredAudioLang = prefSub,
-                        preferredSubLang = prefSub,
-                        audioTracks = emptyList(),
-                        subtitleTracks = inputs,
-                    ).subtitleIndex
-                    if (animePick != null || mode == "dub") {
-                        animePick
-                    } else {
-                        TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
-                    }
-                } else {
-                    TrackCatalog.pickBestDefaultSubtitleIndex(inputs, preferredLangs)
-                }
+        val selectedAudio = tracks.groups.asSequence()
+            .filter { it.type == C.TRACK_TYPE_AUDIO }
+            .flatMap { group ->
+                (0 until group.length).asSequence()
+                    .filter { group.isTrackSelected(it) }
+                    .map { group.getTrackFormat(it) }
             }
-            SubtitleDefaultMode.OFF -> null
-        }
+            .mapNotNull { fmt -> TrackCatalog.effectiveLanguage(fmt.language, fmt.label) }
+            .firstOrNull()
+        val chosenIdx = trackDefaults().pickSubtitle(inputs, subtitleDefaultMode, selectedAudio)
 
         if (chosenIdx == null) {
             activeExternalSubtitleId = null
@@ -1823,9 +1764,7 @@ class VelvetPlaybackController(
     private fun buildTrackCatalog(tracks: Tracks): TrackCatalog.BuiltCatalog {
         val p = player
         val textDisabled = p != null && C.TRACK_TYPE_TEXT in p.trackSelectionParameters.disabledTrackTypes
-        val localeLang = Locale.getDefault().language
-        val prefSubLangs = subtitleLang.preferredLanguages(localeLang).toList()
-        val prefAudioLangs = audioLang.preferredLanguages(localeLang, session?.context?.originalLanguage).toList()
+        val defaults = trackDefaults()
 
         val supportedText = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
         val totalTextCount = tracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }.sumOf { it.length }
@@ -1895,8 +1834,8 @@ class VelvetPlaybackController(
             audioInputs = audioInputs,
             textDisabled = textDisabled,
             unsupportedSubCount = unsupportedSubCount,
-            preferredSubLangs = prefSubLangs,
-            preferredAudioLangs = prefAudioLangs,
+            preferredSubLangs = defaults.subtitles,
+            preferredAudioLangs = defaults.audio,
             audioOutput = audioOutput,
             tracksLoaded = tracksLoaded,
             externalStatus = effectiveExternalStatus,
@@ -2185,6 +2124,8 @@ class VelvetPlaybackController(
     private fun closeCurrentMedia(ended: Boolean = false) {
         val closing = session ?: return
         val snapshot = snapshot()
+        // Stop or Play Next can land between two ticks. Sample before detaching the item.
+        watchedForOutcome(SystemClock.elapsedRealtime(), closing)
         session = null
         listener.onMediaClosing(closing, snapshot.positionSecs, snapshot.durationSecs, ended, snapshot.videoVisible)
     }

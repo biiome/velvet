@@ -33,6 +33,7 @@ const MAX_RANK_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
+    viewer: String,
     media_id: String,
     kind: MediaKind,
     season: Option<u16>,
@@ -57,6 +58,7 @@ impl ResolveKey {
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
+            viewer: velvet_db::viewer::current(),
             media_id: req.media_id.trim().to_ascii_lowercase(),
             kind: req.kind,
             season: req.season,
@@ -82,6 +84,26 @@ impl ResolveKey {
             imdb: req.ids.imdb.clone(),
             original_language: req.original_language.clone(),
         }
+    }
+
+    pub(crate) fn affected_by(
+        &self,
+        changes: &velvet_db::radar::InventoryChanges,
+        resolved_work: Option<i64>,
+    ) -> bool {
+        changes.contains(&self.media_id, resolved_work.or(self.work_id))
+            || self
+                .imdb
+                .as_deref()
+                .is_some_and(|id| changes.contains(id, None))
+            || self.tmdb.is_some_and(|id| {
+                let kind = if self.kind == MediaKind::Movie {
+                    "movie"
+                } else {
+                    "show"
+                };
+                changes.contains(&format!("{kind}:{id}"), None)
+            })
     }
 }
 
@@ -219,12 +241,18 @@ impl PrefetchCoordinator {
     /// Fence a DB write from before its first await through commit or cancellation.
     /// Existing hits containing this hash are evicted when the write starts.
     pub(crate) fn begin_info_hash_write(&self, hash: &str) -> ResolveWrite {
+        let hash = hash.trim();
+        // Resolve the second spelling once, outside the cache lock.
+        let alias = velvet_db::alternate_btih(&hash.to_ascii_lowercase());
         self.begin_write(None, |_, entry| {
             entry.response.0.candidates.iter().any(|candidate| {
-                candidate
-                    .info_hash
-                    .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(hash))
+                candidate.info_hash.as_deref().is_some_and(|h| {
+                    let h = h.trim();
+                    h.eq_ignore_ascii_case(hash)
+                        || alias
+                            .as_deref()
+                            .is_some_and(|other| h.eq_ignore_ascii_case(other))
+                })
             })
         })
     }
@@ -265,6 +293,26 @@ impl PrefetchCoordinator {
         self.clear_where(|_| true);
     }
 
+    /// Owned files participate in gathering, including on a miss that
+    /// returned only other sources. Re-gather those flights on recovery too.
+    pub(crate) fn clear_inventory(&self, changes: &velvet_db::radar::InventoryChanges) {
+        self.clear_where(|key| key.affected_by(changes, None));
+    }
+
+    /// Invalidate rankings that actually rely on the lost supplier. A gather
+    /// can itself report hundreds of misses, so never restart every flight.
+    pub(crate) fn forget_sources(&self, lost: impl Fn(&str, &str) -> bool) {
+        let mut state = self.resolves.lock().unwrap_or_else(|e| e.into_inner());
+        state.cache.retain(|_, entry| {
+            !entry.response.0.candidates.iter().any(|c| {
+                c.debrid_provider
+                    .as_deref()
+                    .zip(c.info_hash.as_deref())
+                    .is_some_and(|(p, h)| lost(p, h))
+            })
+        });
+    }
+
     // These inputs are inherited during gather, outside the request key.
     // Expire the previous ranking and any in-flight gather that read it.
     pub(crate) fn clear_screen(&self, device: &str) {
@@ -291,13 +339,13 @@ impl PrefetchCoordinator {
         &self,
         key: ResolveKey,
         mut gather: G,
-        rank: R,
+        mut rank: R,
         mut after_rank: H,
     ) -> Result<Ranked>
     where
         G: FnMut() -> Gather,
         Gather: Future<Output = Result<P>>,
-        R: for<'a> Fn(&'a P) -> BoxFuture<'a, Result<Ranked>>,
+        R: for<'a> FnMut(&'a P) -> BoxFuture<'a, Result<Ranked>>,
         H: FnMut() -> Hook,
         Hook: Future<Output = ()>,
     {
@@ -621,11 +669,52 @@ mod tests {
             })
             .collect::<Vec<_>>();
         StreamResolveResponse {
+            audio_mode: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
             season_plan: None,
+            auto_fallback_indices: None,
             auto_play: candidates.first().cloned(),
             candidates,
             elapsed_ms: 420,
             original_language: Some("en".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_supplier_loss_evicts_only_rankings_that_used_that_supplier() {
+        let coordinator = PrefetchCoordinator::new();
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        let gather = || std::future::ready(Ok(sample_response(1)));
+        let resolve = || coordinator.resolve_single_flight(key.clone(), gather);
+        let hash = "0".repeat(40);
+        assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+        coordinator.forget_sources(|p, h| p == "another" && h == hash);
+        assert_eq!(resolve().await.unwrap().elapsed_ms, 0);
+        coordinator.forget_sources(|p, h| p == "realdebrid" && h == hash);
+        assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+    }
+
+    #[tokio::test]
+    async fn outcomes_and_probes_evict_equivalent_hash_spellings() {
+        let hex = "abcdef0123456789abcdef0123456789abcdef01";
+        let base32 = "VPG66AJDIVTYTK6N54ASGRLHRGV433YB";
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        for (hash, alias) in [(hex, base32), (base32, hex)] {
+            let coordinator = PrefetchCoordinator::new();
+            let resolve = || {
+                coordinator.resolve_single_flight(key.clone(), || async {
+                    let mut response = sample_response(1);
+                    response.candidates[0].info_hash = Some(hash.into());
+                    response.auto_play = response.candidates.first().cloned();
+                    Ok(response)
+                })
+            };
+            assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
+            drop(coordinator.begin_info_hash_write(&"a".repeat(40)));
+            assert_eq!(resolve().await.unwrap().elapsed_ms, 0);
+            drop(coordinator.begin_info_hash_write(alias));
+            assert_ne!(resolve().await.unwrap().elapsed_ms, 0);
         }
     }
 

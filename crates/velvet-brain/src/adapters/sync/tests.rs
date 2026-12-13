@@ -1,0 +1,1241 @@
+//! Offline fixtures shared between the interactive resolver and Radar.
+use super::*;
+use crate::local::inventory_tests::{generations, monitor};
+use crate::season::radar::{
+    self as evidence,
+    tests::{brain, disk, publish, request},
+};
+use velvet_db::adapters::AdapterUnit;
+use velvet_plugins::AdapterSecret;
+use velvet_proto::{
+    AliasSpan, EntityAlias, EntityKind, WorkDomain, WorkRecord, WorkStatus, radar::Mode,
+};
+
+const ADAPTER: &str = "den";
+
+fn configure(state: &BrainState) -> (AdapterSecret, AdapterScope) {
+    configure_as(state, AdapterKind::Jellyfin)
+}
+
+fn configure_as(state: &BrainState, kind: AdapterKind) -> (AdapterSecret, AdapterScope) {
+    let secret = AdapterSecret {
+        kind,
+        url: "https://fixture.invalid".into(),
+        enabled: true,
+        ..Default::default()
+    };
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), secret.clone())].into());
+    let scope = AdapterScope {
+        adapter_id: ADAPTER.into(),
+        kind: kind.as_str().into(),
+        server_id: None,
+        server_name: None,
+        server_version: None,
+        status: "ok".into(),
+        last_sync_at: Some(Utc::now().to_rfc3339()),
+        sync_ms: None,
+        item_count: 0,
+        matched_count: 0,
+        unmatched_count: 0,
+        libraries: vec![],
+        last_error: None,
+        scope_key: super::super::compute_scope_key(&secret),
+    };
+    (secret, scope)
+}
+
+fn item(state: &BrainState, key: &str, unit: u16) -> AdapterItemUpdate {
+    let fixture = disk(unit);
+    let file = fixture.file;
+    let uid = state.adapters.mint_item_uid(ADAPTER, key);
+    let variant = state.adapters.mint_variant_uid(ADAPTER, "video", key);
+    let facts_hash = super::super::variant_facts_hash(&variant, "original");
+    AdapterItemUpdate {
+        item: AdapterItem {
+            item_uid: uid.clone(),
+            adapter_id: ADAPTER.into(),
+            upstream_id: key.into(),
+            parent_upstream_id: None,
+            media_kind: file.media_kind.clone(),
+            title: file.title.clone(),
+            norm_title: "story".into(),
+            year: file.year,
+            overview: String::new(),
+            genres: vec![],
+            runtime_mins: None,
+            tmdb_id: file.tmdb_id,
+            imdb_id: file.imdb_id.clone(),
+            tvdb_id: None,
+            work_id: None,
+            match_state: 1,
+            poster_path: None,
+            backdrop_path: None,
+            landscape_path: None,
+            clearlogo_path: None,
+            poster_has_title: false,
+            art_tag: None,
+            date_added: None,
+            missing_since: None,
+        },
+        units: fixture
+            .units
+            .iter()
+            .map(|u| AdapterUnit {
+                season: u.season,
+                episode: u.episode,
+                abs_episode: u.abs_episode,
+            })
+            .collect(),
+        variants: vec![AdapterVariantUpdate {
+            variant: AdapterVariant {
+                variant_uid: variant,
+                item_uid: uid,
+                adapter_id: ADAPTER.into(),
+                locator_kind: "video".into(),
+                locator_value: key.into(),
+                filename: crate::local::filename(&file).into(),
+                container: Some("mkv".into()),
+                size_bytes: file.revision.size_bytes,
+                duration_ms: Some(1_500_000),
+                bitrate_bps: None,
+                revision: "original".into(),
+                facts_hash,
+                missing_since: None,
+            },
+            sidecars: vec![],
+            facts: None,
+        }],
+    }
+}
+
+const FRENCH: &str = r#"[{"track_idx":2,"codec":"srt","lang":"fr"}]"#;
+const ENGLISH: &str = r#"[{"track_idx":2,"codec":"srt","lang":"en"}]"#;
+
+fn movie_with_tracks(state: &BrainState, key: &str) -> AdapterItemUpdate {
+    let mut row = item(state, key, 0);
+    let mut facts = disk(0).facts.unwrap();
+    facts
+        .info_hash
+        .clone_from(&row.variants[0].variant.facts_hash);
+    facts.sub_tracks_json = FRENCH.into();
+    row.variants[0].facts = Some(facts);
+    row
+}
+
+async fn index(
+    state: &BrainState,
+    scope: &AdapterScope,
+    rows: &[AdapterItemUpdate],
+) -> Result<(), AdapterError> {
+    let items = rows.iter().map(|r| r.item.item_uid.clone()).collect();
+    let variants = rows
+        .iter()
+        .flat_map(|r| &r.variants)
+        .map(|v| v.variant.variant_uid.clone())
+        .collect();
+    let mut publication = Publication::begin(state, ADAPTER).await?;
+    publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
+    let lock = state.adapters.publish_lock(ADAPTER);
+    let _guard = lock.lock().await;
+    publication.success(scope, rows, &items, &variants).await
+}
+
+fn fixture_catalog(kind: AdapterKind) -> CatalogIdentity {
+    match kind {
+        AdapterKind::Webdav => CatalogIdentity::Webdav,
+        _ => CatalogIdentity::Server {
+            id: "fixture".into(),
+            user: (kind == AdapterKind::Jellyfin).then(|| "viewer".into()),
+        },
+    }
+}
+
+async fn fail_catalog(state: &BrainState) {
+    let mut publication = Publication::begin(state, ADAPTER).await.unwrap();
+    publication.catalog = Some(fixture_catalog(publication.runtime.secret.kind));
+    publication
+        .failure(
+            "unreachable",
+            "catalog unavailable",
+            &AdapterError::Status(503),
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn empty_picker_retries_only_the_copy_matching_the_gathered_imdb_id() {
+    use crate::preflight::budget::Priority;
+    use crate::season::Mode as Planning;
+    use std::sync::Arc;
+
+    // Without local roots or scrapers a sparse TMDb card still hydrates.
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::BrainConfig {
+        data_dir: dir.path().join("data"),
+        plugins_dir: dir.path().join("plugins"),
+        secrets_path: dir.path().join("no-config"),
+        builtin_scrapers: false,
+        update_check: false,
+        prewarm_artwork: false,
+        ..Default::default()
+    };
+    let state = Arc::new(BrainState::new(config, Default::default()).await.unwrap());
+    let (_, scope) = configure(&state);
+    let mut right = item(&state, "imdb-only", 0);
+    let mut wrong = item(&state, "conflict", 0);
+    let mut card = crate::adapters::media_item_from_adapter(&right.item, Default::default());
+    state.db.upsert_catalog_item(&card).await.unwrap();
+    state
+        .db
+        .kv_set("hydrated:movie:4321", crate::HYDRATION_MARKER_WITH_IMDB)
+        .await
+        .unwrap();
+    right.item.tmdb_id = None;
+    wrong.item.imdb_id = Some("tt9999999".into());
+    let uid = right.variants[0].variant.variant_uid.clone();
+    index(&state, &scope, &[right, wrong]).await.unwrap();
+    let mut req = request(0);
+    req.ids.imdb = None;
+    let healthy = state.resolve_streams(req.clone()).await.unwrap();
+    assert_eq!(healthy.candidates.len(), 1);
+    assert_eq!(healthy.candidates[0].id, format!("adapter:{uid}"));
+    fail_catalog(&state).await;
+
+    for (priority, planning) in [
+        (Priority::Background, Planning::Picker),
+        (Priority::Interactive, Planning::Off),
+    ] {
+        let result = state
+            .resolve_streams_with_priority(req.clone(), None, priority, planning)
+            .await
+            .unwrap();
+        assert!(result.candidates.is_empty());
+    }
+    // A second lookup of the catalog after ranking would pick the wrong file.
+    card.ids.imdb = Some("tt9999999".into());
+    let retry = state
+        .resolve_ranked(
+            req,
+            None,
+            Priority::Interactive,
+            Planning::Picker,
+            || async {
+                state.db.upsert_catalog_item(&card).await.unwrap();
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry.candidates.len(), 1);
+    assert_eq!(retry.candidates[0].id, healthy.candidates[0].id);
+    assert_eq!(retry.candidates[0].veto, 0);
+    assert!(retry.candidates[0].veto_line.is_some());
+    assert!(retry.auto_play.is_none());
+    assert_eq!(retry.auto_fallback_indices, Some(vec![]));
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, &uid)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let chosen = state
+        .adapters
+        .load_selection(&state.db, &uid, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(chosen.variant_uid, uid);
+    assert_eq!(chosen.revision, "original");
+}
+
+#[tokio::test]
+async fn failed_identity_probes_revoke_manual_retry_until_a_successful_sync() {
+    // Fail the Plex root, both Jellyfin system-info paths, and the WebDAV
+    // root PROPFIND with the same status as the earlier catalog outage.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app =
+        axum::Router::new().fallback(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    for kind in [
+        AdapterKind::Plex,
+        AdapterKind::Jellyfin,
+        AdapterKind::Webdav,
+    ] {
+        let (_dir, state) = brain().await;
+        let (mut config, mut scope) = configure_as(&state, kind);
+        config.url = format!("http://{addr}/");
+        config.allow_private_network = true;
+        config.token = Some("fixture".into());
+        scope.scope_key = crate::adapters::compute_scope_key(&config);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), config)].into());
+        let rows = [item(&state, "film", 0)];
+        let uid = &rows[0].variants[0].variant.variant_uid;
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        let req = request(0);
+        let retry = || state.retained_adapter_candidates(&req);
+        assert_eq!(retry().await.unwrap().len(), 1);
+        assert_eq!(
+            sync_adapter(&state, ADAPTER).await.unwrap_err(),
+            AdapterError::Status(503)
+        );
+        assert!(retry().await.unwrap().is_empty());
+        assert!(
+            state
+                .adapters
+                .load_selection(&state.db, uid, true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        fail_catalog(&state).await;
+        assert!(retry().await.unwrap().is_empty());
+
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        state.adapters.describe_all(&state.db, false).await;
+        assert_eq!(retry().await.unwrap().len(), 1);
+        state.adapters.describe_all(&state.db, true).await;
+        assert!(retry().await.unwrap().is_empty());
+        fail_catalog(&state).await;
+        assert!(retry().await.unwrap().is_empty());
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn changed_identity_retires_manual_retry_before_a_stalled_catalog_or_cancellation() {
+    use axum::Json;
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    for (kind, id, user, expected) in [
+        (AdapterKind::Jellyfin, "other", "viewer", false),
+        (AdapterKind::Jellyfin, "fixture", "other", false),
+        (AdapterKind::Plex, "other", "", false),
+        (AdapterKind::Jellyfin, "fixture", "viewer", true),
+        (AdapterKind::Plex, "fixture", "", true),
+    ] {
+        let page = Arc::new(Notify::new());
+        let signal = Arc::clone(&page);
+        let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+            let signal = Arc::clone(&signal);
+            async move {
+                match uri.path() {
+                    "/" => Json(json!({"MediaContainer":{"machineIdentifier":id}})),
+                    "/library/sections" => Json(json!({"MediaContainer":{"Directory":[
+                        {"key":"1","type":"movie","title":"Film"}
+                    ]}})),
+                    "/System/Info" => Json(json!({"Id":id})),
+                    "/Users/Me" => Json(json!({"Id":user})),
+                    path if path.ends_with("/Views") => Json(json!({"Items":[]})),
+                    path if path.ends_with("/Items") || path.ends_with("/all") => {
+                        signal.notify_one();
+                        std::future::pending().await
+                    }
+                    path => panic!("unexpected catalog route {path}"),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, state) = brain().await;
+        let (mut config, mut scope) = configure_as(&state, kind);
+        config.url = format!("http://{addr}/");
+        config.allow_private_network = true;
+        config.token = Some("fixture".into());
+        scope.scope_key = crate::adapters::compute_scope_key(&config);
+        state
+            .adapters
+            .replace_configs(&[(ADAPTER.into(), config)].into());
+        let rows = [item(&state, "film", 0)];
+        let uid = &rows[0].variants[0].variant.variant_uid;
+        let selectable = || async {
+            state
+                .adapters
+                .load_selection(&state.db, uid, true)
+                .await
+                .unwrap()
+                .is_some()
+        };
+        index(&state, &scope, &rows).await.unwrap();
+        fail_catalog(&state).await;
+        assert!(selectable().await);
+        {
+            let crawl = sync_adapter(&state, ADAPTER);
+            tokio::pin!(crawl);
+            tokio::select! {
+                res = &mut crawl => panic!("crawl unexpectedly completed: {res:?}"),
+                _ = page.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no catalog page for {kind:?}"),
+            }
+            assert_eq!(
+                selectable().await,
+                expected,
+                "{kind:?} {id} {user} while waiting"
+            );
+        }
+        assert_eq!(
+            selectable().await,
+            expected,
+            "{kind:?} {id} {user} after cancellation"
+        );
+        fail_catalog(&state).await;
+        assert_eq!(
+            selectable().await,
+            expected,
+            "another failure cannot revive a revoked copy"
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn a_late_user_probe_cannot_revoke_the_next_publication() {
+    use axum::{Json, extract::State};
+    use serde_json::json;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    let waiting = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let (signal, release) = (waiting.clone(), resume.clone());
+    let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+        let (signal, release) = (signal.clone(), release.clone());
+        async move {
+            match uri.path() {
+                "/System/Info" => Json(json!({"Id":"fixture"})),
+                "/Users/Me" => {
+                    signal.notify_one();
+                    release.notified().await;
+                    Json(json!({"Id":"other-viewer"}))
+                }
+                path if path.ends_with("/Views") => Json(json!({"Items":[]})),
+                path => panic!("unexpected diagnostic path {path}"),
+            }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let (_dir, state) = brain().await;
+    let (mut config, mut scope) = configure(&state);
+    config.url = format!("http://{addr}/");
+    config.allow_private_network = true;
+    config.token = Some("fixture".into());
+    scope.scope_key = crate::adapters::compute_scope_key(&config);
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    let rows = [item(&state, "film", 0)];
+    let uid = &rows[0].variants[0].variant.variant_uid;
+    index(&state, &scope, &rows).await.unwrap();
+    let probe = state.adapters.describe_all(&state.db, true);
+    tokio::pin!(probe);
+    tokio::select! {
+        _ = &mut probe => panic!("probe should be waiting for the old user"),
+        _ = waiting.notified() => {},
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("no user lookup"),
+    }
+    // A new successful sync using this same configured runtime wins over
+    // both the old probe's intermediate observation and its final reply.
+    index(&state, &scope, &rows).await.unwrap();
+    resume.notify_one();
+    probe.await;
+    fail_catalog(&state).await;
+    assert!(
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // A new explicit Check of the saved connection observes the changed
+    // user again. This time it is authoritative for the latest publication.
+    resume.notify_one();
+    let Ok(Json(result)) = crate::adapters::validate_adapter(
+        State(state.clone()),
+        Ok(Json(velvet_proto::SetupAdapterValidateRequest {
+            id: Some(ADAPTER.to_owned()),
+            ..Default::default()
+        })),
+    )
+    .await
+    else {
+        panic!("saved adapter check failed")
+    };
+    assert!(result.valid);
+    assert!(
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn changed_credentials_or_server_require_a_fresh_publication_before_retry() {
+    let (_dir, state) = brain().await;
+    let (mut config, scope) = configure(&state);
+    let rows = [item(&state, "film", 0)];
+    let uid = &rows[0].variants[0].variant.variant_uid;
+    let can_choose = || async {
+        state
+            .adapters
+            .load_selection(&state.db, uid, true)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    index(&state, &scope, &rows).await.unwrap();
+    // A new token can have the same persisted scope and still change access.
+    config.token = Some("fixture".into());
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config.clone())].into());
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
+
+    index(&state, &scope, &rows).await.unwrap();
+    fail_catalog(&state).await;
+    fail_catalog(&state).await;
+    assert!(can_choose().await);
+    // A late failure from an older generation cannot revoke the current one.
+    let stale = Publication::begin(&state, ADAPTER).await.unwrap();
+    state.adapters.bump_generation(ADAPTER);
+    stale
+        .failure("invalid", "oversized probe", &AdapterError::TooLarge)
+        .await;
+    assert!(can_choose().await);
+    let mut changed = Publication::begin(&state, ADAPTER).await.unwrap();
+    changed.catalog = Some(CatalogIdentity::Server {
+        id: "replacement".into(),
+        user: Some("viewer".into()),
+    });
+    changed
+        .failure("invalid", "catalog too large", &AdapterError::TooLarge)
+        .await;
+    assert!(!can_choose().await);
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
+
+    index(&state, &scope, &rows).await.unwrap();
+    fail_catalog(&state).await;
+    assert!(can_choose().await);
+    config.url = "https://replacement.invalid".into();
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    assert!(!can_choose().await);
+    fail_catalog(&state).await;
+    assert!(!can_choose().await);
+}
+
+#[tokio::test]
+async fn server_inventory_invalidates_only_changed_titles_after_commit() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let ids = ["movie:4321", "movie:7777", "movie:8888", "movie:9999"];
+    for id in ids {
+        monitor(&state, id, None).await;
+    }
+    let mut rows = [item(&state, "first", 0), item(&state, "second", 0)];
+    rows[1].item.tmdb_id = Some(7777);
+    rows[1].item.imdb_id = None;
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 1, 0, 0]);
+    rows[0].item.poster_path = Some("poster.webp".into());
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 1, 0, 0]);
+
+    // Failure retains both files. Only the transition out of "ok" changes
+    // availability. The same files must wake both monitors on recovery.
+    for status in ["unreachable", "invalid"] {
+        Publication::begin(&state, ADAPTER)
+            .await
+            .unwrap()
+            .failure(status, "offline", &AdapterError::Network)
+            .await;
+        assert_eq!(generations(&state, ids).await, [2, 2, 0, 0]);
+    }
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [3, 3, 0, 0]);
+
+    // The upstream match can change without the video revision changing.
+    rows[0].item.tmdb_id = Some(8888);
+    rows[0].item.imdb_id = None;
+    state.db.set_adapter_sync_failpoint(Some(0));
+    assert!(index(&state, &scope, &rows).await.is_err());
+    state.db.set_adapter_sync_failpoint(None);
+    assert_eq!(generations(&state, ids).await, [3, 3, 0, 0]);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [4, 3, 1, 0]);
+    index(&state, &scope, &rows[..1]).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [4, 4, 1, 0]);
+
+    // Simulate a restart with existing rows and no in-memory snapshot.
+    state.adapters.replace_configs(&Default::default());
+    configure(&state);
+    Publication::begin(&state, ADAPTER)
+        .await
+        .unwrap()
+        .failure("invalid", "partial", &AdapterError::InvalidResponse)
+        .await;
+    assert_eq!(generations(&state, ids).await, [4, 4, 2, 0]);
+    index(&state, &scope, &rows[..1]).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [4, 4, 3, 0]);
+}
+
+#[tokio::test]
+async fn first_scan_after_restart_detects_reassigned_files_and_sidecars_without_revision_changes() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let ids = ["movie:4321", "movie:7777", "movie:8888", "movie:9999"];
+    for id in ids {
+        monitor(&state, id, None).await;
+    }
+    let mut rows = [
+        item(&state, "first", 0),
+        item(&state, "second", 0),
+        item(&state, "third", 0),
+    ];
+    rows[1].item.tmdb_id = Some(8888);
+    rows[1].item.imdb_id = None;
+    rows[1].variants[0]
+        .sidecars
+        .push(velvet_db::adapters::AdapterSidecar {
+            idx: 1,
+            locator_value: "fr.srt".into(),
+            format: "srt".into(),
+            lang: Some("fr".into()),
+            forced: false,
+            sdh: false,
+            is_default: false,
+            revision: "v1".into(),
+        });
+    rows[2].item.tmdb_id = Some(9999);
+    rows[2].item.imdb_id = None;
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 0, 1, 1]);
+    let restart = || {
+        state.adapters.replace_configs(&Default::default());
+        configure(&state);
+    };
+    restart();
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 0, 1, 1]);
+    restart();
+    rows[0].item.tmdb_id = Some(7777);
+    rows[0].item.imdb_id = None;
+    rows[1].variants[0].sidecars[0].forced = true;
+    rows[2].item.poster_path = Some("new-poster.webp".into());
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2, 1, 2, 1]);
+}
+
+#[tokio::test]
+async fn plex_track_corrections_at_fixed_revision_wake_only_the_changed_title() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure_as(&state, AdapterKind::Plex);
+    let ids = ["movie:4321", "movie:7777"];
+    for id in ids {
+        monitor(&state, id, None).await;
+    }
+    let mut rows = [
+        movie_with_tracks(&state, "first"),
+        item(&state, "second", 0),
+    ];
+    rows[1].item.tmdb_id = Some(7777);
+    rows[1].item.imdb_id = None;
+    let scan = async |rows: &[AdapterItemUpdate], restart: bool, expected: i64| {
+        if restart {
+            state.adapters.replace_configs(&Default::default());
+            configure_as(&state, AdapterKind::Plex);
+        }
+        index(&state, &scope, rows).await.unwrap();
+        assert_eq!(generations(&state, ids).await, [expected, 1]);
+    };
+    scan(&rows, false, 1).await;
+    // Plex's part ID, key, size and duration can all stay fixed while
+    // subtitles disappear or their language is corrected.
+    for (restart, subtitles, expected) in [
+        (false, FRENCH, 1),
+        (false, "[]", 2),
+        (false, "[]", 2),
+        (false, FRENCH, 3),
+        (true, FRENCH, 3),
+        (true, ENGLISH, 4),
+        (true, ENGLISH, 4),
+    ] {
+        let facts = rows[0].variants[0].facts.as_mut().unwrap();
+        facts.probed_at += chrono::Duration::seconds(1);
+        facts.sub_tracks_json = subtitles.into();
+        scan(&rows, restart, expected).await;
+    }
+    rows[0].item.poster_path = Some("new.webp".into());
+    rows[0].variants[0].facts.as_mut().unwrap().probed_at += chrono::Duration::seconds(1);
+    scan(&rows, true, 4).await;
+    rows[0].variants[0]
+        .facts
+        .as_mut()
+        .unwrap()
+        .audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ja","channels":2}]"#.into();
+    scan(&rows, false, 5).await;
+    rows[0].variants[0].facts.as_mut().unwrap().evidence = 0;
+    scan(&rows, true, 6).await;
+    rows[0].variants[0].facts.as_mut().unwrap().height = Some(720);
+    scan(&rows, false, 7).await;
+    rows[0].item.parent_upstream_id = Some("other-edition".into());
+    scan(&rows, true, 8).await;
+    scan(&rows, false, 8).await;
+}
+
+#[tokio::test]
+async fn inventory_reflects_the_winning_probe_and_final_variant_once() {
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let ids = ["movie:4321"];
+    monitor(&state, ids[0], None).await;
+    let mut rows = [movie_with_tracks(&state, "first")];
+    index(&state, &scope, &rows).await.unwrap();
+    let facts = rows[0].variants[0].facts.as_mut().unwrap();
+    facts.probed_at -= chrono::Duration::seconds(1);
+    facts.sub_tracks_json = "[]".into();
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [1]);
+
+    // Retry the identical correction with a timestamp that can win.
+    rows[0].variants[0].facts.as_mut().unwrap().probed_at += chrono::Duration::seconds(2);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+    let mut earlier = rows[0].clone();
+    earlier.variants[0].facts.as_mut().unwrap().sub_tracks_json = FRENCH.into();
+    index(&state, &scope, &[earlier, rows[0].clone()])
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+
+    // Omitting a probe leaves the last measured row in place.
+    rows[0].variants[0].facts = None;
+    index(&state, &scope, &rows).await.unwrap();
+    state.adapters.replace_configs(&Default::default());
+    configure(&state);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [2]);
+}
+
+#[tokio::test]
+async fn reassignment_retires_a_warm_resolve_only_after_commit() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    let mut rows = [item(&state, "first", 0), item(&state, "second", 0)];
+    rows[1].item.tmdb_id = Some(7777);
+    rows[1].item.imdb_id = None;
+    index(&state, &scope, &rows).await.unwrap();
+    let resolve = async || {
+        let response = state.resolve_streams(request(0)).await.unwrap();
+        assert_eq!(response.candidates.len(), 1);
+        response.candidates[0].id.clone()
+    };
+    let first = resolve().await;
+    rows[0].item.poster_path = Some("new.webp".into());
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(resolve().await, first);
+    assert_eq!(state.prefetch.stats().cache_hits, 1);
+
+    rows[0].item.tmdb_id = Some(7777);
+    rows[0].item.imdb_id = None;
+    rows[1].item.tmdb_id = Some(4321);
+    rows[1].item.imdb_id = Some("tt1004321".into());
+    state.db.set_adapter_sync_failpoint(Some(1));
+    assert!(index(&state, &scope, &rows).await.is_err());
+    state.db.set_adapter_sync_failpoint(None);
+    assert_eq!(resolve().await, first);
+    assert_eq!(state.prefetch.stats().cache_hits, 2);
+    index(&state, &scope, &rows).await.unwrap();
+    assert_eq!(
+        resolve().await,
+        format!("adapter:{}", rows[1].variants[0].variant.variant_uid)
+    );
+    assert_eq!(state.prefetch.stats().cache_hits, 2);
+}
+
+#[tokio::test]
+async fn native_cour_resolves_the_same_owned_episode_as_radar_without_scrapers() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+    cour.episode_count = Some(14);
+    cour.status = Some(WorkStatus::Finished);
+    let work = state.db.create_work(&cour).await.unwrap();
+    let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+    link.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(26),
+        work_ep_start: Some(1),
+    });
+    state.db.upsert_alias(&link).await.unwrap();
+    state
+        .db
+        .upsert_alias(&EntityAlias::new("anilist", "anime", "70001", work))
+        .await
+        .unwrap();
+
+    // Both databases allow absolute episode OR season/episode and a match
+    // on any one external ID. Neither fallback can overrule the mapping.
+    let mut wrong = disk(2);
+    wrong.units[0].abs_episode = Some(2);
+    let mut conflict = disk(15);
+    conflict.units[0].episode = 14;
+    conflict.file.rel_path = "Other.S01E14.mkv".into();
+    conflict.file.work_id = Some(work + 1);
+    let mut mislabeled = disk(13);
+    mislabeled.units[0].episode = 14;
+    let mut combined = disk(12);
+    combined.file.rel_path = "Combined.mkv".into();
+    combined.units.extend(disk(14).units);
+    publish(&state, &[wrong, disk(14), conflict, mislabeled, combined]).await;
+    let mut wrong = item(&state, "wrong", 2);
+    wrong.units[0].abs_episode = Some(2);
+    let mut conflict = item(&state, "conflict", 14);
+    conflict.item.work_id = Some(work);
+    conflict.item.tmdb_id = Some(9999);
+    let mut mislabeled = item(&state, "mislabeled", 13);
+    mislabeled.units[0].episode = 14;
+    index(
+        &state,
+        &scope,
+        &[wrong, item(&state, "right", 14), conflict, mislabeled],
+    )
+    .await
+    .unwrap();
+
+    let mut req = request(2);
+    req.media_id = "al:70001".into();
+    req.kind = MediaKind::Anime;
+    req.unit = Some(2);
+    req.ids.tmdb = None;
+    let obs = evidence::observe(&state, &req, &[2], Mode::Copy)
+        .await
+        .unwrap();
+    assert_eq!(obs.file_count(), 2);
+    req.ids.imdb = None;
+    for media_id in ["al:70001".into(), format!("work:{work}")] {
+        req.media_id = media_id;
+        let resolved = state.resolve_streams(req.clone()).await.unwrap();
+        assert_eq!(resolved.candidates.len(), 2);
+        assert!(resolved.candidates.iter().any(crate::local::is_candidate));
+        assert!(
+            resolved
+                .candidates
+                .iter()
+                .any(crate::adapters::is_candidate)
+        );
+        for c in resolved.candidates {
+            assert!(c.filename.unwrap().contains("S01E14"));
+        }
+    }
+    for invalid in 0..7 {
+        let mut bad = req.clone();
+        match invalid {
+            0 => bad.work_id = Some(work + 1),
+            1 => bad.ids.tmdb = Some(9999),
+            2 => bad.ids.imdb = Some("tt9999999".into()),
+            3 => bad.unit = Some(1),
+            4 => {
+                bad.kind = MediaKind::Series;
+                bad.ids.tmdb = Some(4321);
+            }
+            5 => bad.season = Some(2),
+            _ => {
+                bad.unit = Some(15);
+                bad.episode = Some(15);
+            }
+        }
+        assert!(state.local_candidates(&bad).await.unwrap().is_empty());
+        assert!(state.adapter_candidates(&bad).await.unwrap().is_empty());
+    }
+    let other = state.db.create_work(&cour).await.unwrap();
+    link.work_id = other;
+    state.db.upsert_alias(&link).await.unwrap();
+    assert!(state.local_candidates(&req).await.unwrap().is_empty());
+    assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn queued_adapter_and_probed_winner_require_the_current_variant_and_cour_unit() {
+    use crate::anime_crosswalk::test_cour;
+    use crate::http::{WatchChoice, resolve_candidate_for_watch};
+    use axum::http::StatusCode;
+
+    let (_dir, state) = brain().await;
+    let (_, scope) = configure(&state);
+    let (work, mut req) = test_cour::setup(&state).await;
+    let mut rows = [item(&state, "first", 14), item(&state, "second", 15)];
+    index(&state, &scope, &rows).await.unwrap();
+    req.media_id = format!("work:{work}");
+    let current = async || state.adapter_candidates(&req).await.unwrap().pop().unwrap();
+    let watch = async |candidate: &velvet_proto::StreamCandidate, choice| {
+        resolve_candidate_for_watch(
+            &state,
+            Some(candidate),
+            None,
+            &req.media_id,
+            req.season,
+            req.episode,
+            choice,
+        )
+        .await
+        .map_err(|e| e.error.status())
+    };
+    let auto = WatchChoice::Automatic(Some(work));
+    let queued = current().await;
+    let probing = watch(&queued, auto).await.unwrap();
+    assert!(probing.admission.check(&state).await.is_ok());
+    test_cour::remap(&state, work, 14).await;
+    assert!(
+        probing
+            .admission
+            .check(&state)
+            .await
+            .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+    );
+    assert!(
+        watch(&queued, auto)
+            .await
+            .is_err_and(|s| s == StatusCode::CONFLICT)
+    );
+    assert!(watch(&queued, WatchChoice::Manual).await.is_ok());
+    let next = current().await;
+    assert_ne!(next.id, queued.id);
+    let probing = watch(&next, auto).await.unwrap();
+    // Same item and episode, new revision under the same variant UID.
+    let variant = &mut rows[1].variants[0].variant;
+    variant.revision = "replaced".into();
+    variant.facts_hash = super::super::variant_facts_hash(&variant.variant_uid, &variant.revision);
+    index(&state, &scope, &rows).await.unwrap();
+    assert!(
+        probing
+            .admission
+            .check(&state)
+            .await
+            .is_err_and(|e| e.status() == StatusCode::CONFLICT)
+    );
+    assert!(
+        watch(&next, auto)
+            .await
+            .is_err_and(|s| s == StatusCode::CONFLICT)
+    );
+    assert!(watch(&current().await, auto).await.is_ok());
+}
+
+#[tokio::test]
+async fn side_stories_resolve_only_directly_indexed_work_units_on_disk_and_server() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    for kind in [EntityKind::Ova, EntityKind::Special] {
+        let mut record = WorkRecord::new(kind, WorkDomain::Anime, "Story");
+        record.episode_count = Some(2);
+        record.status = Some(WorkStatus::Finished);
+        let work = state.db.create_work(&record).await.unwrap();
+        let al = (70000 + work).to_string();
+        for alias in [
+            EntityAlias::new("anilist", "anime", &al, work),
+            EntityAlias::new("tmdb", "tv", "4321", work),
+            EntityAlias::new("imdb", "tv", "tt1004321", work),
+        ] {
+            state.db.upsert_alias(&alias).await.unwrap();
+        }
+        let mut own = disk(2);
+        own.file.work_id = Some(work);
+        own.file.tmdb_id = None;
+        own.file.imdb_id = None;
+        let mut main = disk(3);
+        main.units[0].episode = 2;
+        main.file.rel_path = "Main.S01E02.mkv".into();
+        let mut conflict = disk(4);
+        conflict.units[0].episode = 2;
+        conflict.file.rel_path = "Other.S01E02.mkv".into();
+        conflict.file.work_id = Some(work);
+        conflict.file.tmdb_id = Some(9999);
+        publish(&state, &[own, main, conflict]).await;
+        let mut own = item(&state, "side", 2);
+        own.item.work_id = Some(work);
+        own.item.tmdb_id = None;
+        own.item.imdb_id = None;
+        let mut conflict = item(&state, "other", 2);
+        conflict.item.work_id = Some(work);
+        conflict.item.imdb_id = Some("tt9999999".into());
+        index(&state, &scope, &[own, item(&state, "main", 2), conflict])
+            .await
+            .unwrap();
+
+        let mut req = request(2);
+        req.kind = MediaKind::Anime;
+        req.unit = Some(2);
+        for media in [format!("work:{work}"), format!("al:{al}")] {
+            req.media_id = media;
+            let playable = state.resolve_streams(req.clone()).await.unwrap().candidates;
+            assert_eq!(playable.len(), 2);
+            assert!(playable.iter().any(crate::local::is_candidate));
+            let side = playable
+                .iter()
+                .find(|c| crate::adapters::is_candidate(c))
+                .unwrap();
+            assert!(
+                crate::http::resolve_candidate_for_watch(
+                    &state,
+                    Some(side),
+                    None,
+                    &req.media_id,
+                    req.season,
+                    req.episode,
+                    crate::http::WatchChoice::Automatic(Some(work)),
+                )
+                .await
+                .is_ok()
+            );
+            assert!(
+                evidence::observe_local(&state, &req, &[1, 2], Mode::Season)
+                    .await
+                    .is_err()
+            );
+        }
+        req.work_id = Some(work + 1);
+        assert!(state.local_candidates(&req).await.unwrap().is_empty());
+        assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn tmdb_only_rematch_and_removal_wake_native_monitors_and_retire_the_cached_cour() {
+    use velvet_proto::radar::Request;
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (_, scope) = configure(&state);
+    let mut cour = WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Story");
+    cour.episode_count = Some(3);
+    cour.status = Some(WorkStatus::Finished);
+    let work = state.db.create_work(&cour).await.unwrap();
+    let work_key = format!("work:{work}");
+    let ids = ["al:70001", work_key.as_str(), "movie:4321"];
+    // Enroll before linking the cour. The AniList request has no work ID,
+    // and a different viewer follows the same cour through its work card.
+    for (viewer, id, work_id) in [
+        (velvet_proto::profiles::EVERYONE, ids[0], None),
+        ("profile:morgan", ids[1], Some(work)),
+    ] {
+        velvet_db::viewer::scope(viewer.to_owned(), async {
+            let watch = Request {
+                media_id: id.into(),
+                title: "Story".into(),
+                kind: MediaKind::Anime,
+                mode: Mode::Copy,
+                season: Some(1),
+                episode: Some(2),
+                work_id,
+            };
+            let (key, _) = state
+                .db
+                .set_saved(id, watch.kind, &watch.title, work_id, true)
+                .await
+                .unwrap();
+            assert!(state.db.monitor_title(&key, &watch).await.unwrap());
+        })
+        .await;
+    }
+    monitor(&state, ids[2], None).await;
+    state
+        .db
+        .upsert_alias(&EntityAlias::new("anilist", "anime", "70001", work))
+        .await
+        .unwrap();
+    let mut link = EntityAlias::new("tmdb", "tv", "4321", work);
+    link.span = Some(AliasSpan {
+        season: Some(1),
+        ep_start: Some(13),
+        ep_end: Some(15),
+        work_ep_start: Some(1),
+    });
+    state.db.upsert_alias(&link).await.unwrap();
+    let mut row = item(&state, "parent", 14);
+    row.item.imdb_id = None;
+    index(&state, &scope, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [1, 1, 0]);
+    let mut req = request(2);
+    req.kind = MediaKind::Anime;
+    req.unit = Some(2);
+    req.ids = Default::default();
+    for id in &ids[..2] {
+        req.media_id = (*id).into();
+        assert_eq!(
+            evidence::observe_local(&state, &req, &[2], Mode::Copy)
+                .await
+                .unwrap()
+                .file_count(),
+            1
+        );
+        assert_eq!(
+            state
+                .resolve_streams(req.clone())
+                .await
+                .unwrap()
+                .candidates
+                .len(),
+            1
+        );
+    }
+    row.item.tmdb_id = Some(9000);
+    index(&state, &scope, std::slice::from_ref(&row))
+        .await
+        .unwrap();
+    assert_eq!(generations(&state, ids).await, [2, 2, 0]);
+    for id in &ids[..2] {
+        req.media_id = (*id).into();
+        assert!(
+            state
+                .resolve_streams(req.clone())
+                .await
+                .unwrap()
+                .candidates
+                .is_empty()
+        );
+    }
+    row.item.tmdb_id = Some(4321);
+    index(&state, &scope, &[row]).await.unwrap();
+    index(&state, &scope, &[]).await.unwrap();
+    assert_eq!(generations(&state, ids).await, [4, 4, 0]);
+}
+
+#[tokio::test]
+async fn retained_files_leave_cached_and_in_flight_resolves_until_the_server_recovers() {
+    let (_dir, state) = brain().await;
+    state.plugins.set_builtin_scrapers(false);
+    let (mut config, scope) = configure(&state);
+    let rows = [item(&state, "film", 0)];
+    let variant = &rows[0].variants[0].variant.variant_uid;
+    index(&state, &scope, &rows).await.unwrap();
+    publish(&state, &[disk(0)]).await;
+    let req = request(0);
+    let mut direct = req.clone();
+    direct.media_id = format!("adapter:{}", rows[0].item.item_uid);
+    let has_server = |response: &velvet_proto::StreamResolveResponse| {
+        response
+            .candidates
+            .iter()
+            .any(crate::adapters::is_candidate)
+    };
+    for _ in 0..2 {
+        assert!(has_server(
+            &state.resolve_streams(req.clone()).await.unwrap()
+        ));
+    }
+    assert_eq!(state.prefetch.stats().cache_hits, 1);
+    assert_eq!(state.adapter_candidates(&direct).await.unwrap().len(), 1);
+    let mut other = req.clone();
+    other.device_id = Some("cast".into());
+    let mut failure = Some(fail_catalog(&state));
+    let response = state
+        .resolve_ranked(
+            other,
+            None,
+            crate::preflight::budget::Priority::Interactive,
+            crate::season::Mode::Interactive,
+            || {
+                let once = failure.take();
+                async move {
+                    if let Some(failure) = once {
+                        failure.await;
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!has_server(&response));
+    assert!(response.candidates.iter().any(crate::local::is_candidate));
+    assert!(
+        !state
+            .db
+            .adapter_candidates_for_item(&rows[0].item.item_uid)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(state.adapter_candidates(&direct).await.unwrap().is_empty());
+    assert!(state.adapter_candidates(&req).await.unwrap().is_empty());
+    assert_eq!(
+        state.retained_adapter_candidates(&req).await.unwrap().len(),
+        1
+    );
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!has_server(
+        &state.resolve_streams(req.clone()).await.unwrap()
+    ));
+    assert_eq!(
+        evidence::observe_local(&state, &req, &[0], Mode::Copy)
+            .await
+            .unwrap()
+            .file_count(),
+        1
+    );
+    index(&state, &scope, &rows).await.unwrap();
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(has_server(
+        &state.resolve_streams(req.clone()).await.unwrap()
+    ));
+    assert_eq!(
+        evidence::observe_local(&state, &req, &[0], Mode::Copy)
+            .await
+            .unwrap()
+            .file_count(),
+        2
+    );
+    // Repointing a live adapter can briefly leave its old rows on disk.
+    config.url = "https://replacement.invalid".into();
+    state
+        .adapters
+        .replace_configs(&[(ADAPTER.into(), config)].into());
+    assert!(state.adapter_candidates(&direct).await.unwrap().is_empty());
+    assert!(
+        state
+            .adapters
+            .load_source(&state.db, variant)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}

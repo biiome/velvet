@@ -3,7 +3,7 @@
 //! outbound scrobble dispatch for media-server adapters.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -20,14 +20,74 @@ use velvet_proto::{
 };
 
 use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
-use super::{AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
+use super::{AdapterProbeResult, AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
 use crate::BrainState;
+mod inventory;
+use inventory::Publication;
+pub(super) use inventory::Snapshot;
+
+#[cfg(test)]
+mod tests;
 
 const SCROBBLE_QUEUE_CAP: usize = 256;
 const HEARTBEAT_THROTTLE: Duration = Duration::from_secs(30);
 const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
 const CIRCUIT_BREAKER_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_ART_FETCHES_PER_SYNC: usize = 200;
+
+/// Evidence that this crawl reached the catalog. A URL alone cannot identify
+/// an unpinned server, or the Jellyfin user resolved from a token.
+#[derive(PartialEq, Eq)]
+pub(super) enum CatalogIdentity {
+    Server {
+        id: String,
+        user: Option<String>,
+    },
+    /// WebDAV identifies a collection by its configured origin and root.
+    Webdav,
+}
+
+impl CatalogIdentity {
+    pub(super) fn from_probe(kind: AdapterKind, probe: &AdapterProbeResult) -> Option<Self> {
+        if kind == AdapterKind::Webdav {
+            return Some(Self::Webdav);
+        }
+        let id = probe.server_id.as_ref().filter(|s| !s.trim().is_empty())?;
+        Some(Self::Server {
+            id: id.clone(),
+            user: probe.resolved_user_id.clone(),
+        })
+    }
+}
+
+/// Belongs to one runtime (including its credentials). A persisted snapshot
+/// alone cannot establish that it was indexed with the current credentials.
+#[derive(Default)]
+pub(super) struct ManualRetry {
+    // Each successful sync creates a distinct publication, even when a
+    // later server happens to report the same identity.
+    pub(super) published: Option<Arc<CatalogIdentity>>,
+    pub(super) available: bool,
+}
+
+impl ManualRetry {
+    pub(super) fn observe(&mut self, server: Option<&str>, resolved_user: Option<&str>) {
+        if let Some(CatalogIdentity::Server { id, user }) = self.published.as_deref()
+            && (server != Some(id.as_str())
+                || (resolved_user.is_some() && resolved_user != user.as_deref()))
+        {
+            *self = Self::default();
+        }
+    }
+
+    /// A probe can revoke an earlier publication. Only a successful sync
+    /// can establish a new one, even if a later probe succeeds.
+    pub(super) fn verify(&mut self, identity: Option<&CatalogIdentity>) {
+        if identity.is_none() || identity != self.published.as_deref() {
+            *self = Self::default();
+        }
+    }
+}
 
 /// Event enqueued by `/api/v1/progress` or `/api/v1/watched` after Turso commits.
 #[derive(Debug, Clone)]
@@ -381,13 +441,8 @@ pub(crate) async fn sync_adapter_timed(
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
     let _guard = lock.lock().await;
-    let (secret, start_gen) =
-        state
-            .adapters
-            .active_runtime(adapter_id)
-            .ok_or(AdapterError::InvalidUrl(
-                "adapter is not configured or is disabled",
-            ))?;
+    let mut publication = Publication::begin(state, adapter_id).await?;
+    let secret = publication.runtime.secret.clone();
 
     let started = Instant::now();
     let started_at = Utc::now().to_rfc3339();
@@ -409,23 +464,28 @@ pub(crate) async fn sync_adapter_timed(
     };
 
     let device_id = state.adapters.device_id_for(adapter_id);
-    let existing_revs = state
-        .db
-        .adapter_variant_revisions(adapter_id)
-        .await
-        .unwrap_or_default();
-
     let slots = state.adapters.sync_slots(adapter_id);
     let crawl_started = Instant::now();
+    let http = &state.adapters.http;
     let crawled = match secret.kind {
-        AdapterKind::Jellyfin => {
-            jellyfin::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
-        }
-        AdapterKind::Plex => {
-            plex::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
-        }
         AdapterKind::Webdav => {
-            webdav::sync_inventory(&state.adapters.http, &secret, &slots, &existing_revs).await
+            webdav::crawl(
+                http,
+                &secret,
+                &slots,
+                &publication.revisions,
+                &mut publication.catalog,
+            )
+            .await
+        }
+        AdapterKind::Jellyfin | AdapterKind::Plex => {
+            match publication.probe_server(&device_id).await {
+                Ok(probe) if secret.kind == AdapterKind::Jellyfin => {
+                    jellyfin::crawl(http, &secret, &device_id, &slots, probe).await
+                }
+                Ok(probe) => plex::crawl(http, &secret, &device_id, &slots, probe).await,
+                Err(error) => Err(error),
+            }
         }
     };
 
@@ -439,14 +499,7 @@ pub(crate) async fn sync_adapter_timed(
                 _ => "unreachable",
             };
             let msg = remote_err.to_string();
-            let pub_lock = state.adapters.publish_lock(adapter_id);
-            let _pub_guard = pub_lock.lock().await;
-            if state.adapters.is_generation_live(adapter_id, start_gen) {
-                let _ = state
-                    .db
-                    .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), status, &msg)
-                    .await;
-            }
+            publication.failure(status, &msg, &err).await;
             receipt_guard.finish(AdapterSyncReceipt {
                 id: adapter_id.to_owned(),
                 state: AdapterSyncState::Error,
@@ -465,14 +518,9 @@ pub(crate) async fn sync_adapter_timed(
     // or overwriting counts/timestamps with partial results.
     if !complete {
         let msg = "adapter scan was incomplete; retained previous library snapshot".to_owned();
-        let pub_lock = state.adapters.publish_lock(adapter_id);
-        let _pub_guard = pub_lock.lock().await;
-        if state.adapters.is_generation_live(adapter_id, start_gen) {
-            let _ = state
-                .db
-                .record_adapter_sync_failure(adapter_id, secret.kind.as_str(), "invalid", &msg)
-                .await;
-        }
+        publication
+            .failure("invalid", &msg, &AdapterError::InvalidResponse)
+            .await;
         receipt_guard.finish(AdapterSyncReceipt {
             id: adapter_id.to_owned(),
             state: AdapterSyncState::Error,
@@ -486,7 +534,7 @@ pub(crate) async fn sync_adapter_timed(
         return Err(AdapterError::InvalidResponse);
     }
 
-    if !state.adapters.is_generation_live(adapter_id, start_gen) {
+    if !publication.live() {
         return Err(AdapterError::ServerMismatch);
     }
 
@@ -692,16 +740,9 @@ pub(crate) async fn sync_adapter_timed(
     let publish_started = Instant::now();
     let pub_lock = state.adapters.publish_lock(adapter_id);
     let _pub_guard = pub_lock.lock().await;
-    if !state.adapters.is_generation_live(adapter_id, start_gen) {
-        return Err(AdapterError::ServerMismatch);
-    }
-
-    state
-        .db
-        .publish_adapter_sync(&scope, &updates, &seen_items, &seen_variants, true)
-        .await
-        .map_err(|_| AdapterError::InvalidResponse)?;
-
+    publication
+        .success(&scope, &updates, &seen_items, &seen_variants)
+        .await?;
     // The complete crawl contains every live revision: changed and missing
     // variants are invalidated while the inventory publication lock is held.
     let tracked = state.adapters.byte_truth.tracked_variants(adapter_id);

@@ -27,7 +27,9 @@ pub mod plugin_install;
 pub mod prefetch;
 pub mod preflight;
 pub(crate) mod process;
+pub(crate) mod profiles;
 pub mod providers;
+pub(crate) mod radar;
 pub mod readahead;
 mod relay;
 pub mod remote;
@@ -74,7 +76,7 @@ use velvet_artwork::{
     ArtworkCache, ArtworkVariant, CachedArtwork, extract_adaptive_palette_from_path,
     public_artwork_client, sha256_hex,
 };
-use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb};
+use velvet_db::{EnrolledRole, ShowWatchState, UpNextPick, VelvetDb, device_override_key};
 use velvet_plugins::{
     AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot,
 };
@@ -142,9 +144,11 @@ pub struct BrainState {
     pub(crate) addon_sources: Arc<addon_source::AddonSources>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
+    pub(crate) radar: radar::Worker,
     air_ledger_write: tokio::sync::Mutex<()>,
     home_payload: Mutex<Option<(http::HomeCacheKey, http::payload::Payload)>>,
     pub plugins: PluginHost,
+    pub(crate) debrid_cache: preflight::oracle::CacheStore,
     pub hub: RemoteHub,
     pub http: reqwest::Client,
     /// Public-IP-only client with per-hop redirect validation for artwork.
@@ -562,6 +566,7 @@ impl BrainState {
             device_auth: setup::DeviceAuth::default(),
             provider_http,
             device_updates: tokio::sync::Mutex::new(()),
+            debrid_cache: preflight::oracle::CacheStore::open(&db, &plugins).await,
             db,
             local,
             adapters,
@@ -586,6 +591,7 @@ impl BrainState {
             pairing_attempts: Mutex::new(HashMap::new()),
             air_ledgers: RwLock::new(HashMap::new()),
             air_ledger_revision: AtomicU64::new(0),
+            radar: radar::Worker::default(),
             air_ledger_write: tokio::sync::Mutex::new(()),
             home_payload: Mutex::new(None),
             catalog_lock: tokio::sync::Mutex::new(()),
@@ -976,6 +982,7 @@ impl BrainState {
             };
             self.hub.register_disconnected_device(profile);
         }
+        profiles::restore_defaults(self).await?;
         Ok(())
     }
 
@@ -1291,6 +1298,7 @@ impl BrainState {
         self.preflight.memo.clear();
         self.prefetch.clear_resolve_cache();
         self.seasons.invalidate();
+        self.radar.configuration_changed();
         if current.tmdb_api_key != secrets.tmdb_api_key {
             self.local.clear_tmdb_cache();
         }
@@ -1395,8 +1403,8 @@ impl BrainState {
             } else {
                 // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
                 for stale_id in self.hub.stale_offline_duplicates(&effective) {
-                    if self.hub.remove_offline_device(&stale_id) {
-                        let _ = self.db.delete_device(&stale_id).await;
+                    if let Err(error) = self.remove_offline_device_locked(&stale_id).await {
+                        tracing::warn!(%error, "could not prune an offline TV after reinstall");
                     }
                 }
             }
@@ -1404,10 +1412,18 @@ impl BrainState {
         } else {
             self.hub.register_disconnected_device(effective.clone())
         };
+        if changed {
+            self.reassess_radar_screen(id).await;
+        }
         Ok(Ok(registered.then_some(effective)))
     }
 
-    pub(crate) async fn handle_remote_event(&self, connection: uuid::Uuid, event: RemoteEvent) {
+    pub(crate) async fn handle_remote_event(
+        &self,
+        connection: uuid::Uuid,
+        event: RemoteEvent,
+        lan_peer: Option<std::net::IpAddr>,
+    ) {
         // Serialize device state with registration so a route cannot change
         // while its profile is being saved.
         let _update = if matches!(event, RemoteEvent::DeviceState { .. }) {
@@ -1415,7 +1431,13 @@ impl BrainState {
         } else {
             None
         };
-        self.hub.handle_event(connection, event);
+        let start = self.hub.handle_event_with_start(connection, event);
+        drop(_update);
+        if let Some(start) = start
+            && let Err(error) = playhead::observe_tv_start(self, start, lan_peer).await
+        {
+            tracing::warn!(%error, "could not retain legacy TV playback ownership");
+        }
     }
 
     pub async fn update_device_profile(
@@ -1438,20 +1460,33 @@ impl BrainState {
             .kv_set(&key, &serde_json::to_string(&overrides)?)
             .await?;
         self.prefetch.clear_screen(device_id);
+        let changed = self.hub.device(device_id).and_then(|d| d.profile).as_ref() != Some(&profile);
         self.hub.register_disconnected_device(profile.clone());
+        if changed {
+            self.reassess_radar_screen(device_id).await;
+        }
         Ok(Some(profile))
     }
 
     pub async fn remove_offline_device(&self, device_id: &str) -> Result<RemoveDeviceOutcome> {
         let _update = self.device_updates.lock().await;
+        self.remove_offline_device_locked(device_id).await
+    }
+
+    async fn remove_offline_device_locked(&self, device_id: &str) -> Result<RemoveDeviceOutcome> {
         if self.hub.device_is_online(device_id) {
             return Ok(RemoveDeviceOutcome::Online);
         }
-        let existed_in_db = self.db.delete_device(device_id).await?;
-        self.prefetch.clear_screen(device_id);
-        let existed_in_hub = self.hub.remove_offline_device(device_id);
-        let _ = self.db.kv_delete(&device_override_key(device_id)).await;
-        if existed_in_db || existed_in_hub {
+        let removed = self
+            .radar
+            .forget_screen(device_id, async {
+                let existed_in_db = self.db.delete_device(device_id).await?;
+                self.prefetch.clear_screen(device_id);
+                let existed_in_hub = self.hub.remove_offline_device(device_id);
+                Ok(existed_in_db || existed_in_hub)
+            })
+            .await?;
+        if removed {
             Ok(RemoveDeviceOutcome::Removed)
         } else {
             Ok(RemoveDeviceOutcome::NotFound)
@@ -1730,6 +1765,9 @@ impl BrainState {
             .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
             .await?;
+        if let Err(error) = radar::add_rails(self, &mut snapshot.rails).await {
+            tracing::debug!(%error,"omitting unavailable Radar rail");
+        }
         partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
         for rail in &mut snapshot.rails {
             series::stamp_title_watched(self, &mut rail.items);
@@ -1810,7 +1848,7 @@ impl BrainState {
             .clone();
         let season = state.anchor.season?;
         // A partially built ledger can still advance within the anchor season.
-        if !ledger.loaded.iter().any(|(s, _)| *s == season) {
+        if !ledger.has_episodes(season) {
             return None;
         }
         let watched = state
@@ -1973,7 +2011,10 @@ impl BrainState {
     /// Hydrate metadata and artwork for up to 48 of the most recently played
     /// unhydrated history titles, deduplicated via `"hydrate:history"`.
     pub async fn hydrate_history_metadata(&self) {
-        let Some(_job) = self.try_begin_job("hydrate:history") else {
+        let Some(_job) = self.try_begin_job(&velvet_db::profiles::viewer_key(
+            &velvet_db::viewer::current(),
+            "hydrate:history",
+        )) else {
             return;
         };
         self.run_history_hydration().await;
@@ -2511,35 +2552,17 @@ impl BrainState {
             .map(|id| id.chars().take(256).collect());
         let media_id: String = request.media_id.chars().take(256).collect();
         let title: String = request.title.chars().take(512).collect();
-        let req_kind = request.kind;
-        let req_season = request.season;
-        let req_episode = request.episode.or_else(|| {
-            request
-                .unit
-                .filter(|&u| u > 0)
-                .and_then(|u| u16::try_from(u).ok())
-        });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
-        let result = self
-            .resolve_ranked(request, screen_bitrate_mbps, priority, planning, || {
-                std::future::ready(())
-            })
+        // Resolution can run inside a Watch Here task and the DB parser has
+        // its own deep call tree. Bound the stack used by enclosing futures.
+        let result =
+            Box::pin(
+                self.resolve_ranked(request, screen_bitrate_mbps, priority, planning, || {
+                    std::future::ready(())
+                }),
+            )
             .await;
-        // Browser picks come from their own resolve. A TV's scoped file
-        // description must never overwrite a Watch Here cache entry.
-        if let Ok(response) = result.as_ref()
-            && (device_id.is_none() || response.season_plan.is_none())
-        {
-            self.watch.remember_candidates(
-                &media_id,
-                req_season,
-                req_episode,
-                &title,
-                req_kind,
-                &response.candidates,
-            );
-        }
         if let (Some(claim), Some(device), Ok(response)) =
             (print_claim.as_ref(), device_id.as_deref(), result.as_ref())
             && let Some(film) = claim.verify(self).await
@@ -2585,54 +2608,141 @@ impl BrainState {
         screen_bitrate_mbps: Option<u16>,
         priority: preflight::budget::Priority,
         planning: season::Mode,
-        after_rank: H,
+        mut after_rank: H,
     ) -> Result<StreamResolveResponse>
     where
         H: FnMut() -> Hook,
         Hook: std::future::Future<Output = ()>,
     {
+        let mut request = request;
+        let profile = radar::play::prepare(self, &mut request).await?;
+        let generation = self.plugins.provider_generation();
+        // Legacy clients send default language hints even if no viewer
+        // chose a language. Only saved, explicit choices are mandatory.
+        let required = profile
+            .as_ref()
+            .map(|p| {
+                (
+                    p.audio_language.is_some() && request.preferred_audio_lang == p.audio_language,
+                    p.subtitle_language.is_some()
+                        && request.preferred_subtitle_lang == p.subtitle_language,
+                )
+            })
+            .unwrap_or_default();
         let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let started = Instant::now();
-        let gather_key = key.clone();
-        let (mut response, context) = self
-            .prefetch
-            .resolve_gathered(
-                key,
-                || {
-                    self.gather_streams(
-                        request.clone(),
-                        started,
-                        screen_bitrate_mbps,
-                        priority,
-                        &gather_key,
-                    )
-                },
-                |gathered| {
-                    let brain = self.clone();
-                    Box::pin(async move {
-                        let response = brain.rank_gathered(gathered).await;
-                        let context = season::Context::for_rank(gathered);
-                        Ok((response, context))
-                    })
-                },
-                after_rank,
-            )
-            .await?;
-        if planning != season::Mode::Off
-            && let Some(context) = context
-        {
-            self.seasons
-                .apply(
-                    self,
-                    &request,
-                    context,
-                    planning == season::Mode::Picker
-                        || priority == preflight::budget::Priority::Background,
-                    &mut response,
+        let media_id: String = request.media_id.chars().take(256).collect();
+        let title: String = request.title.chars().take(512).collect();
+        let req_episode = request.episode.or_else(|| {
+            request
+                .unit
+                .filter(|&u| u > 0)
+                .and_then(|u| u16::try_from(u).ok())
+        });
+        // A follower or cache hit may never gather. Start its marker before
+        // reading, then retry once if numbering changes during planning.
+        for _ in 0..2 {
+            let mut write = self.watch.begin_candidates(&media_id);
+            // Empty rankings have no season context and are never cached. Keep
+            // the final gather's hydrated IDs and normalized episode for the
+            // picker without repeating hydration or caching a manual choice.
+            let mut retry_request = None;
+            let (mut response, context) = self
+                .prefetch
+                .resolve_gathered(
+                    key.clone(),
+                    || {
+                        // A leader can be sent back to gather after a mapping
+                        // change. Its new rows belong to the new marker.
+                        write = self.watch.begin_candidates(&media_id);
+                        self.gather_streams(
+                            request.clone(),
+                            started,
+                            screen_bitrate_mbps,
+                            priority,
+                            &key,
+                        )
+                    },
+                    |gathered| {
+                        retry_request = (gathered.candidates.is_empty()
+                            && planning != season::Mode::Off
+                            && priority == preflight::budget::Priority::Interactive)
+                            .then(|| gathered.request.clone());
+                        let brain = self.clone();
+                        Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
+                    },
+                    &mut after_rank,
                 )
-                .await;
+                .await?;
+            let profile = profile.as_ref().filter(|_| planning != season::Mode::Off);
+            let exact = profile
+                .filter(|p| p.source_matching == velvet_proto::profiles::SourceMatching::Exact)
+                .map(|_| self.seasons.begin_exact(&request, &response, generation));
+            let inspected = if planning != season::Mode::Off
+                && let Some(context) = &context
+            {
+                self.seasons
+                    .apply(
+                        self,
+                        &request,
+                        context.clone(),
+                        planning == season::Mode::Picker
+                            || priority == preflight::budget::Priority::Background,
+                        &mut response,
+                    )
+                    .await
+            } else {
+                Vec::new()
+            };
+            // Defects belong to the bytes, including for guests, non-default
+            // cuts and browser resolves where the TV planner isn't available.
+            let selected_hint = radar::play::apply(
+                self,
+                profile,
+                &request,
+                &mut response,
+                context.as_deref(),
+                &inspected,
+                required,
+            )
+            .await;
+            if let Some(check) = exact
+                && generation == self.plugins.provider_generation()
+            {
+                self.seasons.remember_exact(
+                    &request,
+                    &response,
+                    &inspected,
+                    selected_hint.as_ref(),
+                    generation,
+                    &check,
+                );
+            }
+            if response.candidates.is_empty()
+                && let Some(lookup) = retry_request
+            {
+                let retained = self.retained_adapter_candidates(&lookup).await?;
+                if !retained.is_empty() {
+                    response.candidates = retained;
+                    response.auto_play = None;
+                    response.auto_fallback_indices = Some(Vec::new());
+                }
+            }
+            // A TV's scoped file description must never replace a browser pick.
+            if (request.device_id.is_some() && response.season_plan.is_some())
+                || self.watch.publish_candidates(
+                    write,
+                    request.season,
+                    req_episode,
+                    &title,
+                    request.kind,
+                    &response.candidates,
+                )
+            {
+                return Ok(response);
+            }
         }
-        Ok(response)
+        anyhow::bail!("episode numbering changed during resolution")
     }
 
     async fn gather_streams(
@@ -2894,23 +3004,15 @@ impl BrainState {
                 .await;
             }
         }
-        // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
-        // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
         let mut inherited_audio_root = None;
-        if request.audio_mode.is_none()
-            && let Some(wid) = anime.work_id
-        {
-            let root_id = self
-                .db
-                .franchise_spine(wid)
-                .await
-                .ok()
-                .and_then(|sp| sp.entries.first().map(|e| e.work.work_id))
-                .unwrap_or(wid);
-            inherited_audio_root = Some(root_id);
-            if let Some(stored_mode) = crate::anime::get_work_audio_mode_opt(self, root_id).await {
-                request.audio_mode = Some(stored_mode);
-            }
+        if request.audio_mode.is_none() {
+            (inherited_audio_root, request.audio_mode) = crate::anime::inherited_audio_mode(
+                self,
+                request.kind,
+                &request.media_id,
+                request.work_id.or(anime.work_id),
+            )
+            .await;
         }
         // Episodic continuity needs the actual unit, inventory and current
         // revision. A hash alone must not grant a pin boost here.
@@ -3158,9 +3260,13 @@ impl BrainState {
         })
     }
 
-    async fn rank_gathered(&self, gathered: &GatheredResolve) -> StreamResolveResponse {
-        let candidates = if gathered.candidates.is_empty() {
-            Vec::new()
+    async fn rank_gathered(
+        &self,
+        gathered: &GatheredResolve,
+        required: (bool, bool),
+    ) -> prefetch::Ranked {
+        let (candidates, confirmed_movies) = if gathered.candidates.is_empty() {
+            (Vec::new(), Vec::new())
         } else {
             self.rank_with_goose_v2_signals(
                 gathered.candidates.clone(),
@@ -3172,6 +3278,7 @@ impl BrainState {
                 &gathered.scrape_hints,
                 gathered.active_pin.as_ref(),
                 &gathered.anime_titles,
+                required,
             )
             .await
         };
@@ -3181,13 +3288,23 @@ impl BrainState {
             .first()
             .filter(|c| c.cached && c.score > 0)
             .cloned();
-        StreamResolveResponse {
+        let (audio_mode, preferred_audio_lang, preferred_subtitle_lang) =
+            Self::playback_languages(&gathered.request, gathered.original_language.as_deref());
+        let response = StreamResolveResponse {
+            audio_mode: Some(audio_mode.to_owned()),
+            preferred_audio_lang,
+            preferred_subtitle_lang,
             season_plan: None,
+            auto_fallback_indices: None,
             elapsed_ms: gathered.started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
             original_language: gathered.original_language.clone(),
-        }
+        };
+        (
+            response,
+            season::Context::for_rank(gathered, required, confirmed_movies),
+        )
     }
 
     /// Goose v2 ranking with every pre-rank signal in place: work and episode
@@ -3215,8 +3332,30 @@ impl BrainState {
             &empty,
             None,
             &[],
+            (false, false),
         )
         .await
+        .0
+    }
+
+    /// Carry the ranking decision into both TV players. In particular a
+    /// dual-audio release alone cannot tell the player which track to start.
+    fn playback_languages(
+        request: &StreamResolveRequest,
+        original_language: Option<&str>,
+    ) -> (&'static str, Option<String>, Option<String>) {
+        use velvet_ranker::AudioMode;
+        let (room, langs) = Self::room_preferences(request, original_language, (0, false));
+        let (mode, audio) = match room.audio_mode {
+            AudioMode::Sub => ("sub", langs.original.clone()),
+            AudioMode::Dub => ("dub", Some(langs.target_audio(request.kind).to_owned())),
+            AudioMode::DualPreferred => ("dual", Some(langs.target_audio(request.kind).to_owned())),
+            AudioMode::Original => ("original", langs.audio.clone().or(langs.original.clone())),
+        };
+        let subtitle = (request.preferred_subtitle_lang.is_some()
+            || matches!(room.audio_mode, AudioMode::Sub | AudioMode::DualPreferred))
+        .then_some(langs.subtitle);
+        (mode, audio, subtitle)
     }
 
     fn room_preferences(
@@ -3280,7 +3419,8 @@ impl BrainState {
         scrape_hints: &HashMap<String, velvet_plugins::ScrapeHints>,
         active_pin: Option<&(String, Option<String>)>,
         anime_titles: &[String],
-    ) -> Vec<StreamCandidate> {
+        (require_audio, require_subtitles): (bool, bool),
+    ) -> (Vec<StreamCandidate>, Vec<usize>) {
         use velvet_ranker::{
             CandidateSignals, CurationTier, DeviceCaps, IdentityTier, OutcomeSignal,
         };
@@ -3435,6 +3575,7 @@ impl BrainState {
             _ => None,
         })
         .collect();
+        let mut confirmed = HashSet::new();
         let signals: Vec<CandidateSignals> = candidates
             .iter()
             .zip(&keys)
@@ -3504,6 +3645,31 @@ impl BrainState {
                     }
                     None => (None, None, false),
                 };
+                // Retain the per-file proof before sorting, including the
+                // sidecar the ranker just verified. The legacy movie filter
+                // keeps plausible rows when no title matched, and a generic
+                // -1 probe cannot certify any particular indexed file.
+                if kind == MediaKind::Movie
+                    && identity == IdentityTier::Exact
+                    && let Some((idx, row)) = fact
+                    && idx >= 0
+                    && Some(idx) == c.file_idx.map(i64::from)
+                    && c.size_bytes != 0
+                    && row.size_bytes == i64::try_from(c.size_bytes).ok()
+                    && let (Some(truth), Some(tracks)) = (&truth, verified_lang)
+                    && season::measured_picture(truth)
+                    && truth.audio_codec_mask != 0
+                    && tracks.complete
+                    && tracks.satisfies(
+                        &langs,
+                        room.audio_mode,
+                        truth,
+                        (require_audio, require_subtitles),
+                    )
+                    && radar::play::movie_identity(request, c, anime_titles)
+                {
+                    confirmed.insert(c.id.clone());
+                }
                 // The Print's bitrate: the container's own size over its own duration.
                 let measured_kbps = fact.and_then(|(_, row)| {
                     let bytes = u64::try_from(row.size_bytes?).ok()?;
@@ -3577,6 +3743,19 @@ impl BrainState {
                     },
                     None => (if foreign { 0 } else { 2 }, false),
                 };
+                let lang_unfit = lang_unfit
+                    || (fact_is_specific
+                        && verified_lang
+                            .zip(truth.as_ref())
+                            .is_some_and(|(vl, facts)| {
+                                vl.conflicts(
+                                    &langs,
+                                    room.audio_mode,
+                                    facts.has_target_audio,
+                                    (require_audio, require_subtitles),
+                                    kind == MediaKind::Anime && request.audio_mode.is_some(),
+                                )
+                            }));
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,
@@ -3638,7 +3817,21 @@ impl BrainState {
                 }
             }
         }
-        candidates
+        // A duplicated stream ID cannot transfer a proof between files.
+        let mut seen = HashSet::new();
+        if !confirmed.is_empty() {
+            for c in &candidates {
+                if !seen.insert(c.id.as_str()) {
+                    confirmed.remove(&c.id);
+                }
+            }
+        }
+        let confirmed_movies = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| confirmed.contains(&c.id).then_some(i))
+            .collect();
+        (candidates, confirmed_movies)
     }
 
     /// Search external online subtitles for a playing title: OpenSubtitles
@@ -4528,10 +4721,6 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
         }
     }
     Ok(())
-}
-
-fn device_override_key(id: &str) -> String {
-    format!("device_profile_override:{id}")
 }
 
 // Keep persisted overrides independent of the hardware defaults reported by a TV.
@@ -5944,7 +6133,11 @@ mod tests {
                     )
                     .await;
                 velvet_proto::StreamResolveResponse {
+                    audio_mode: None,
+                    preferred_audio_lang: None,
+                    preferred_subtitle_lang: None,
                     season_plan: None,
+                    auto_fallback_indices: None,
                     elapsed_ms: 0,
                     auto_play: ranked.first().cloned(),
                     candidates: ranked,
@@ -6679,7 +6872,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let ranked = brain
+        let (ranked, _) = brain
             .rank_with_goose_v2_signals(
                 vec![
                     v2_candidate(
@@ -6715,6 +6908,7 @@ mod tests {
                 &hints,
                 None,
                 &["Hauru no Ugoku Shiro".to_string()],
+                (false, false),
             )
             .await;
 

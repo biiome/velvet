@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
-    AdapterCandidateRow, AdapterItem, AdapterLookup, AdapterSidecar, AdapterUnit,
+    AdapterCandidateRow, AdapterItem, AdapterScope, AdapterSidecar, AdapterUnit,
 };
 use velvet_plugins::{
     AdapterSecret, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS, MIN_ADAPTER_TIMEOUT_MS, NetworkScope,
@@ -320,6 +320,66 @@ struct AdapterRuntime {
     fingerprint: [u8; 32],
     scope_key: String,
     generation: AtomicU64,
+    /// Last committed playable inventory for this particular server scope.
+    inventory: Mutex<Option<Arc<sync::Snapshot>>>,
+    /// An otherwise empty picker can offer the previous snapshot after a
+    /// catalog-only failure. Never survives a new server/account runtime.
+    manual_retry: Mutex<sync::ManualRetry>,
+}
+
+impl AdapterRuntime {
+    fn retry(&self) -> std::sync::MutexGuard<'_, sync::ManualRetry> {
+        self.manual_retry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn can_retry(&self) -> bool {
+        self.retry().available
+    }
+
+    /// The server ID precedes the Jellyfin user, views and catalog pages.
+    /// Withdraw a mismatched copy as soon as each fact arrives, even if the
+    /// caller is cancelled while waiting for the very next response.
+    async fn probe_current(
+        &self,
+        http: &AdapterHttp,
+        device_id: &str,
+        generation: u64,
+    ) -> Result<AdapterProbeResult, AdapterError> {
+        // A diagnostic can overlap a successful sync without changing the
+        // configuration generation. Its reply belongs to the old snapshot.
+        let snapshot = self.retry().published.clone();
+        let current = || {
+            let retry = self.retry();
+            (self.generation.load(Ordering::Acquire) == generation
+                && Arc::ptr_eq(snapshot.as_ref()?, retry.published.as_ref()?))
+            .then_some(retry)
+        };
+        let observe = |server: Option<&str>, user: Option<&str>| {
+            if let Some(mut retry) = current() {
+                retry.observe(server, user);
+            }
+        };
+        let result = match self.secret.kind {
+            AdapterKind::Jellyfin => {
+                jellyfin::probe_observed(http, &self.secret, device_id, observe).await
+            }
+            AdapterKind::Plex => plex::probe_observed(http, &self.secret, device_id, observe).await,
+            AdapterKind::Webdav => webdav::probe(http, &self.secret).await,
+        };
+        if result.is_err()
+            && let Some(mut retry) = current()
+        {
+            retry.verify(None);
+        }
+        result
+    }
+
+    fn verify_retry(&self, generation: u64, identity: Option<&sync::CatalogIdentity>) {
+        let mut retry = self.retry();
+        if self.generation.load(Ordering::Acquire) == generation {
+            retry.verify(identity);
+        }
+    }
 }
 
 /// Brain-owned registry, ticket issuer, HTTP transport, sync coordinator, and
@@ -454,6 +514,8 @@ impl AdaptersService {
                         fingerprint: fp,
                         scope_key,
                         generation: AtomicU64::new(self.alloc_generation()),
+                        inventory: Mutex::default(),
+                        manual_retry: Mutex::default(),
                     })
                 }
             } else {
@@ -462,6 +524,8 @@ impl AdaptersService {
                     fingerprint: fp,
                     scope_key,
                     generation: AtomicU64::new(self.alloc_generation()),
+                    inventory: Mutex::default(),
+                    manual_retry: Mutex::default(),
                 })
             };
             next.insert(id.clone(), runtime);
@@ -495,6 +559,40 @@ impl AdaptersService {
             .collect()
     }
 
+    /// A failed sync retains the catalog for recovery. Only an available
+    /// scope belonging to the current server/account can offer a file.
+    fn available_runtime(&self, scope: &AdapterScope) -> Option<Arc<AdapterRuntime>> {
+        let runtime = self.enabled_runtime(&scope.adapter_id)?;
+        (scope.status == "ok" && scope.scope_key == runtime.scope_key).then_some(runtime)
+    }
+
+    fn retry_runtime(&self, scope: &AdapterScope) -> Option<Arc<AdapterRuntime>> {
+        let runtime = self.enabled_runtime(&scope.adapter_id)?;
+        (matches!(scope.status.as_str(), "invalid" | "unreachable")
+            && scope.scope_key == runtime.scope_key
+            && scope.last_sync_at.is_some()
+            && runtime.can_retry())
+        .then_some(runtime)
+    }
+
+    pub(crate) async fn available_inventory(
+        &self,
+        db: &VelvetDb,
+    ) -> Result<HashMap<String, AdapterKind>> {
+        if !self.has_enabled_adapters() {
+            return Ok(HashMap::new());
+        }
+        Ok(db
+            .adapter_scopes()
+            .await?
+            .into_iter()
+            .filter_map(|scope| {
+                let runtime = self.available_runtime(&scope)?;
+                Some((scope.adapter_id, runtime.secret.kind))
+            })
+            .collect())
+    }
+
     pub fn has_enabled_adapters(&self) -> bool {
         self.runtimes
             .read()
@@ -507,20 +605,25 @@ impl AdaptersService {
             })
     }
 
-    pub fn configured(&self, id: &str) -> Option<AdapterSecret> {
-        self.runtimes
-            .read()
-            .unwrap()
-            .get(id)
-            .map(|rt| rt.secret.clone())
+    fn configured_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
+        self.runtimes.read().unwrap().get(id).cloned()
     }
 
-    pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
+    pub fn configured(&self, id: &str) -> Option<AdapterSecret> {
+        self.configured_runtime(id).map(|rt| rt.secret.clone())
+    }
+
+    fn enabled_runtime(&self, id: &str) -> Option<Arc<AdapterRuntime>> {
         let map = self.runtimes.read().unwrap_or_else(|e| e.into_inner());
         let rt = map.get(id)?;
         if !rt.secret.enabled || rt.secret.problem.is_some() {
             return None;
         }
+        Some(rt.clone())
+    }
+
+    pub fn active_runtime(&self, id: &str) -> Option<(AdapterSecret, u64)> {
+        let rt = self.enabled_runtime(id)?;
         Some((rt.secret.clone(), rt.generation.load(Ordering::Acquire)))
     }
 
@@ -635,23 +738,40 @@ impl AdaptersService {
         db: &VelvetDb,
         variant_uid: &str,
     ) -> Result<Option<Arc<AdapterSource>>> {
+        self.load_selection(db, variant_uid, false).await
+    }
+
+    pub(crate) async fn load_selection(
+        &self,
+        db: &VelvetDb,
+        variant_uid: &str,
+        manual: bool,
+    ) -> Result<Option<Arc<AdapterSource>>> {
         let Some(row) = db.adapter_variant(variant_uid).await? else {
             return Ok(None);
         };
-        let Some((secret, generation)) = self.active_runtime(&row.variant.adapter_id) else {
+        // A remembered candidate can outlive the resolve cache.
+        let Some(runtime) = db
+            .adapter_scope(&row.variant.adapter_id)
+            .await?
+            .and_then(|scope| {
+                self.available_runtime(&scope).or_else(|| {
+                    if manual {
+                        self.retry_runtime(&scope)
+                    } else {
+                        None
+                    }
+                })
+            })
+        else {
             return Ok(None);
         };
-        let expected_scope = compute_scope_key(&secret);
-        if let Ok(Some(scope)) = db.adapter_scope(&row.variant.adapter_id).await
-            && !scope.scope_key.is_empty()
-            && scope.scope_key != expected_scope
-        {
-            // Stale inventory from a previous server/account bound to this adapter slug.
+        if row.item.adapter_id != row.variant.adapter_id {
             return Ok(None);
         }
         Ok(Some(Arc::new(AdapterSource {
             adapter_id: row.variant.adapter_id,
-            kind: secret.kind,
+            kind: runtime.secret.kind,
             variant_uid: row.variant.variant_uid,
             item_uid: row.item.item_uid,
             upstream_id: row.item.upstream_id,
@@ -662,18 +782,24 @@ impl AdaptersService {
             size_bytes: row.variant.size_bytes.max(0) as u64,
             revision: row.variant.revision,
             facts_hash: row.variant.facts_hash,
-            generation,
+            generation: runtime.generation.load(Ordering::Acquire),
         })))
     }
 
     /// Display-safe view of all configured adapters (merged with DB sync scope stats).
     pub async fn describe_all(&self, db: &VelvetDb, probe: bool) -> Vec<AdapterInfo> {
-        let entries: Vec<(String, AdapterSecret)> = self
+        let entries: Vec<_> = self
             .runtimes
             .read()
             .unwrap()
             .iter()
-            .map(|(id, rt)| (id.clone(), rt.secret.clone()))
+            .map(|(id, rt)| {
+                (
+                    id.clone(),
+                    Arc::clone(rt),
+                    rt.generation.load(Ordering::Acquire),
+                )
+            })
             .collect();
         let scopes: HashMap<String, velvet_db::adapters::AdapterScope> = db
             .adapter_scopes()
@@ -684,16 +810,17 @@ impl AdaptersService {
             .collect();
 
         let mut out = Vec::with_capacity(entries.len());
-        for (id, secret) in entries {
+        for (id, runtime, generation) in entries {
+            let secret = &runtime.secret;
             let scope = scopes.get(&id);
-            let mut info = describe_one(&id, &secret, scope);
+            let mut info = describe_one(&id, secret, scope);
             let url_valid = AdapterUrl::parse(&secret.url, secret.scope()).is_ok();
             if probe && secret.enabled && secret.problem.is_none() && url_valid {
                 let device_id = self.device_id_for(&id);
-                match adapter_impl(secret.kind)
-                    .probe(&self.http, &secret, &device_id)
-                    .await
-                {
+                let probe = runtime
+                    .probe_current(&self.http, &device_id, generation)
+                    .await;
+                match probe {
                     Ok(res) => {
                         if res.server_version.is_some() {
                             info.server_version = res.server_version;
@@ -1092,45 +1219,71 @@ impl BrainState {
         &self,
         req: &StreamResolveRequest,
     ) -> Result<Vec<StreamCandidate>> {
+        self.candidates_from_inventory(req, false).await
+    }
+
+    /// Only for an otherwise empty interactive picker, after automatic
+    /// selection and all retry plans have finished.
+    pub(crate) async fn retained_adapter_candidates(
+        &self,
+        req: &StreamResolveRequest,
+    ) -> Result<Vec<StreamCandidate>> {
+        if !self
+            .adapters
+            .runtimes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|rt| rt.can_retry())
+        {
+            return Ok(Vec::new());
+        }
+        self.candidates_from_inventory(req, true).await
+    }
+
+    async fn candidates_from_inventory(
+        &self,
+        req: &StreamResolveRequest,
+        retained: bool,
+    ) -> Result<Vec<StreamCandidate>> {
         if !self.adapters.has_enabled_adapters() || crate::local::file_id(&req.media_id).is_some() {
             return Ok(Vec::new());
         }
         let rows = if let Some(item_uid) = parse_adapter_media_id(&req.media_id) {
             self.db.adapter_candidates_for_item(item_uid).await?
         } else {
-            let tmdb = req
-                .ids
-                .tmdb
-                .or_else(|| crate::parse_tmdb_id(&req.media_id))
-                .and_then(|id| i64::try_from(id).ok());
-            let work_id = match crate::parse_work_id(&req.media_id) {
-                Some(id) => Some(id),
-                None => self.db.resolve_legacy_media_id(&req.media_id).await?,
+            let Some(lookup) = crate::local::OwnedLookup::load(self, req).await? else {
+                return Ok(Vec::new());
             };
-            let imdb = req.ids.imdb.as_deref().or_else(|| {
-                req.media_id
-                    .starts_with("tt")
-                    .then_some(req.media_id.as_str())
-            });
-            self.db
-                .adapter_lookup(AdapterLookup {
-                    media_kind: req.kind.as_str(),
-                    tmdb_id: tmdb,
-                    imdb_id: imdb,
-                    work_id,
-                    season: req.season.map(i64::from),
-                    episode: req.episode.map(i64::from),
-                    abs_episode: req.unit.map(i64::from),
-                })
-                .await?
+            lookup.adapter_rows(self, req.kind).await?
         };
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some((secret, _)) = self.adapters.active_runtime(&row.variant.adapter_id) {
-                out.push(candidate_from_row(&row, secret.kind));
-            }
-        }
-        Ok(out)
+        let active = if retained {
+            self.db
+                .adapter_scopes()
+                .await?
+                .into_iter()
+                .filter_map(|scope| {
+                    let runtime = self.adapters.retry_runtime(&scope)?;
+                    Some((scope.adapter_id, runtime.secret.kind))
+                })
+                .collect()
+        } else {
+            self.adapters.available_inventory(&self.db).await?
+        };
+        Ok(rows
+            .iter()
+            .filter(|row| row.item.adapter_id == row.variant.adapter_id)
+            .filter_map(|row| {
+                active.get(&row.variant.adapter_id).map(|&kind| {
+                    let mut candidate = candidate_from_row(row, kind);
+                    if retained {
+                        candidate.veto_line =
+                            Some("Library refresh failed. Try this copy manually.".into());
+                    }
+                    candidate
+                })
+            })
+            .collect())
     }
 
     /// Search adapter inventory (index-only) and return normalized `MediaItem`s.
@@ -1715,10 +1868,10 @@ async fn validate_adapter(
         ));
     }
 
-    let (id, secret) = match (req.id.as_deref(), req.url.as_deref()) {
+    let (id, probe) = match (req.id.as_deref(), req.url.as_deref()) {
         (Some(raw_id), None) => {
             let id = checked_adapter_id(raw_id)?;
-            let existing = state.adapters.configured(&id).ok_or_else(|| {
+            let existing = state.adapters.configured_runtime(&id).ok_or_else(|| {
                 coded_error(
                     StatusCode::NOT_FOUND,
                     "ADAPTER_NOT_FOUND",
@@ -1726,7 +1879,12 @@ async fn validate_adapter(
                     None,
                 )
             })?;
-            (Some(id), existing)
+            let device_id = state.adapters.device_id_for(&id);
+            let generation = existing.generation.load(Ordering::Acquire);
+            let probe = existing
+                .probe_current(&state.adapters.http, &device_id, generation)
+                .await;
+            (Some(id), probe)
         }
         (None, Some(raw_url)) => {
             let kind = req
@@ -1734,29 +1892,27 @@ async fn validate_adapter(
                 .ok_or_else(|| invalid_adapter("adapter kind is required"))?;
             let _ = AdapterUrl::parse(raw_url, NetworkScope::Public)
                 .map_err(|e| invalid_adapter(e.for_remote()))?;
+            let secret = AdapterSecret {
+                kind,
+                url: raw_url.trim().to_owned(),
+                token: req.token,
+                username: req.username,
+                password: req.password,
+                user_id: req.user_id,
+                ..Default::default()
+            };
+            let device_id = state.adapters.device_id_for("probe");
             (
                 None,
-                AdapterSecret {
-                    kind,
-                    url: raw_url.trim().to_owned(),
-                    token: req.token,
-                    username: req.username,
-                    password: req.password,
-                    user_id: req.user_id,
-                    ..Default::default()
-                },
+                adapter_impl(kind)
+                    .probe(&state.adapters.http, &secret, &device_id)
+                    .await,
             )
         }
         _ => return Err(invalid_adapter("send either id or kind + url")),
     };
 
-    let device_id = state
-        .adapters
-        .device_id_for(id.as_deref().unwrap_or("probe"));
-    match adapter_impl(secret.kind)
-        .probe(&state.adapters.http, &secret, &device_id)
-        .await
-    {
+    match probe {
         Ok(res) => Ok(Json(SetupAdapterValidateResponse {
             id,
             valid: true,

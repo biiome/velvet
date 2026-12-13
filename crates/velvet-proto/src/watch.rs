@@ -49,6 +49,9 @@ pub enum AudienceKind {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Audience {
+    /// Omitted by pre-profile clients, which key temporary viewers by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
     #[serde(default)]
     pub kind: AudienceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,17 +59,25 @@ pub struct Audience {
 }
 
 impl Audience {
+    /// Temporary name-based IDs have to fit the TV's 128-byte viewer buffer.
+    /// A permanent profile's display name is independent of its opaque ID.
+    pub fn legacy_viewer_id(name: &str) -> Option<String> {
+        if name.trim().is_empty() || name.chars().any(char::is_control) {
+            return None;
+        }
+        let id = format!("viewer:{}", name.trim().to_lowercase());
+        (id.len() <= 128).then_some(id)
+    }
+
     /// The playhead/receipt viewer id this audience writes under (`None`: nothing is saved).
     pub fn viewer_id(&self) -> Option<String> {
         match self.kind {
             AudienceKind::Everyone => Some("household".into()),
             AudienceKind::Viewer => {
-                let name = self
-                    .name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())?;
-                Some(format!("viewer:{}", name.to_lowercase()))
+                if let Some(id) = self.profile_id.as_ref() {
+                    return id.starts_with("profile:").then(|| id.clone());
+                }
+                Self::legacy_viewer_id(self.name.as_deref()?)
             }
             AudienceKind::Guest => None,
         }
@@ -695,6 +706,7 @@ mod tests {
             }),
             start_secs: Some(4313.0),
             audience: Some(Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None,
             }),
@@ -713,12 +725,14 @@ mod tests {
             Some("household")
         );
         let sam = Audience {
+            profile_id: None,
             kind: AudienceKind::Viewer,
             name: Some(" Sam ".into()),
         };
         assert_eq!(sam.viewer_id().as_deref(), Some("viewer:sam"));
         assert_eq!(
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None
             }
@@ -727,6 +741,7 @@ mod tests {
         );
         assert_eq!(
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Viewer,
                 name: None
             }

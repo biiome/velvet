@@ -1,5 +1,7 @@
 pub mod anime;
 pub mod pins;
+pub mod profiles;
+pub mod radar;
 pub mod season;
 pub mod timeline;
 
@@ -163,7 +165,8 @@ impl Default for AdaptivePalette {
     }
 }
 
-/// Next aired, unwatched episode for an in-progress series in Continue Watching.
+/// Next aired episode in Continue Watching, or the specific episode to
+/// open on an episodic Newly Ready card. Native work coordinates are local.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpNextRef {
     pub season: u16,
@@ -772,10 +775,22 @@ pub struct StreamResolveRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamResolveResponse {
+    /// The effective mode after resolving any saved franchise preference.
+    /// A player must use this response's choice even after the room changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_audio_lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_subtitle_lang: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub season_plan: Option<season::SeasonPlan>,
     pub elapsed_ms: u64,
     pub auto_play: Option<StreamCandidate>,
+    /// If present, only these candidate positions are eligible as backups.
+    /// The primary pick and the manual picker are independent of this list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_fallback_indices: Option<Vec<usize>>,
     pub candidates: Vec<StreamCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub original_language: Option<String>,
@@ -904,6 +919,10 @@ pub enum RemoteEvent {
     },
     PlayMedia {
         target_device_id: String,
+        /// Viewer for whom the phone selected this episode and resume point.
+        /// Brain also stamps this on requests from pre-profile remotes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_id: Option<String>,
         media_id: String,
         season: Option<u16>,
         episode: Option<u16>,

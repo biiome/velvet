@@ -86,6 +86,9 @@ struct DeviceEntry {
     reported_at: Option<Instant>,
     /// When Tonight's audience was chosen (it decays at the next 4 AM).
     audience_set: Option<chrono::DateTime<chrono::Local>>,
+    default_audience: Option<velvet_proto::Audience>,
+    /// Only the legacy, mid-play Guest switch suppresses an existing lease.
+    guest_muted: Option<String>,
 }
 
 /// Only the fields usable by a matching, live playback. The decoder's
@@ -98,7 +101,25 @@ pub(crate) struct PlaybackSample {
     pub buffer: Option<PlaybackBuffer>,
 }
 
+/// First state of an accepted playback, with the viewer captured while
+/// holding the same lock that checked the reporting connection.
+pub(crate) struct TvStart {
+    pub device: String,
+    pub viewer: Option<String>,
+    pub playing: velvet_proto::NowPlayingState,
+}
+
 impl DeviceEntry {
+    /// A temporary Everyone override is stored as a timestamp with no
+    /// audience object. Sleeping still changes rooms with a named default.
+    fn reset_audience(&mut self) {
+        if self.audience_set.take().is_some() {
+            self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
+        }
+        self.summary.audience = None;
+        self.guest_muted = None;
+    }
+
     /// Allow a little slack around Android's one-second playback tick
     /// and ten-second paused heartbeat. Use the same freshness rule for
     /// diagnostics and read-ahead, independent of the device clock.
@@ -128,7 +149,7 @@ impl DeviceEntry {
     fn live_summary(&self) -> ConnectedDeviceSummary {
         let mut summary = self.summary.clone();
         if self.audience_set.is_none() {
-            summary.audience = None;
+            summary.audience.clone_from(&self.default_audience);
         }
         if let Some(t) = &mut summary.telemetry
             && t.buffer.is_some()
@@ -144,10 +165,16 @@ impl DeviceEntry {
     /// nobody waited for the sweep. Returns whether it decayed.
     fn decay(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
         match self.audience_set {
-            Some(set) if audience_expired(set, now) => {
-                self.audience_set = None;
-                self.summary.audience = None;
-                self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
+            // Old Tonight names retain their 4 AM behavior. Never force a
+            // profile transition during a modern viewer or Guest session.
+            Some(set)
+                if audience_expired(set, now)
+                    && (self.summary.now_playing.is_none()
+                        || self.summary.audience.as_ref().is_some_and(|a| {
+                            a.kind == velvet_proto::AudienceKind::Viewer && a.profile_id.is_none()
+                        })) =>
+            {
+                self.reset_audience();
                 true
             }
             _ => false,
@@ -251,11 +278,7 @@ impl RemoteHub {
                 if let Some(t) = &mut device.summary.telemetry {
                     t.buffer = None;
                 }
-                // A TV that sleeps ends Guest night (and any named audience).
-                if device.summary.audience.take().is_some() {
-                    device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
-                }
-                device.audience_set = None;
+                device.reset_audience();
             }
             device_id
         };
@@ -265,6 +288,15 @@ impl RemoteHub {
     }
 
     pub fn handle_event(&self, source: Uuid, event: RemoteEvent) {
+        self.handle_event_with_start(source, event);
+    }
+
+    pub(crate) fn handle_event_with_start(
+        &self,
+        source: Uuid,
+        event: RemoteEvent,
+    ) -> Option<TvStart> {
+        let mut start = None;
         match event {
             RemoteEvent::RegisterDevice { profile } => {
                 self.register_device(source, profile);
@@ -279,22 +311,33 @@ impl RemoteHub {
                 let changed = {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if !valid_device_field(&device_name) {
-                        return;
+                        return None;
                     }
                     // State is accepted only from the connection that registered
                     // this device ID; it never creates or claims a route.
-                    let Some(entry) = inner.devices.get_mut(&device_id) else {
-                        return;
-                    };
+                    let entry = inner.devices.get_mut(&device_id)?;
                     if entry.connection_id != Some(source) {
-                        return;
+                        return None;
                     }
                     let before = entry.summary.clone();
                     let first_report = entry.reported_at.is_none();
                     entry.reported_at = Some(tokio::time::Instant::now().into_std());
-                    let room_moved = before.screen.as_deref().unwrap_or_default() != screen
-                        || before.now_playing.as_ref().map(playback_identity)
-                            != now_playing.as_ref().map(playback_identity);
+                    let play_changed = before.now_playing.as_ref().map(playback_identity)
+                        != now_playing.as_ref().map(playback_identity);
+                    let room_moved =
+                        before.screen.as_deref().unwrap_or_default() != screen || play_changed;
+                    if play_changed && let Some(playing) = &now_playing {
+                        let audience = if entry.audience_set.is_some() {
+                            before.audience.as_ref()
+                        } else {
+                            entry.default_audience.as_ref()
+                        };
+                        start = Some(TvStart {
+                            device: device_id,
+                            viewer: audience.cloned().unwrap_or_default().viewer_id(),
+                            playing: playing.clone(),
+                        });
+                    }
                     if entry.summary.profile.is_none() {
                         entry.summary.name = device_name;
                     }
@@ -346,22 +389,12 @@ impl RemoteHub {
             RemoteEvent::HistoryRemoved { .. } => {}
             RemoteEvent::SavedChanged { .. } => {}
             targeted => {
-                let target = target_device_id(&targeted).map(str::to_string);
-                if let Some(target) = target {
-                    let message = serde_json::to_string(&targeted).unwrap_or_else(|_| "{}".into());
-                    let destination = {
-                        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        inner
-                            .devices
-                            .get(&target)
-                            .and_then(|device| device.connection_id)
-                    };
-                    if let Some(destination) = destination {
-                        self.send_to_connection(destination, message);
-                    }
+                if let Some(target) = target_device_id(&targeted) {
+                    self.send_to_device(target, &targeted);
                 }
             }
         }
+        start
     }
 
     pub fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
@@ -451,9 +484,97 @@ impl RemoteHub {
         Some(summary)
     }
 
+    pub(crate) fn default_audience(&self, device: &str) -> velvet_proto::Audience {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(device)
+            .and_then(|d| d.default_audience.clone())
+            .unwrap_or_default()
+    }
+
+    /// A new default takes effect the next time the room wakes or expires.
+    /// Never move an in-progress play to a different viewer.
+    pub(crate) fn set_default_audience(&self, device: &str, audience: velvet_proto::Audience) {
+        {
+            let mut hub = self.inner.lock().unwrap();
+            let Some(entry) = hub.devices.get_mut(device) else {
+                return;
+            };
+            let new = (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience);
+            if entry.default_audience == new {
+                return;
+            }
+            if entry.connection_id.is_some() && entry.audience_set.is_none() {
+                entry.summary.audience.clone_from(&entry.default_audience);
+                entry.audience_set = Some(chrono::Local::now());
+            }
+            entry.default_audience = new;
+            entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
+        }
+        self.broadcast_device_list();
+    }
+
+    pub(crate) fn replace_profile(
+        &self,
+        id: &str,
+        profile: Option<&velvet_proto::profiles::Profile>,
+    ) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            for entry in inner.devices.values_mut() {
+                let mut changed = false;
+                for value in [&mut entry.summary.audience, &mut entry.default_audience] {
+                    if value
+                        .as_ref()
+                        .is_some_and(|a| crate::profiles::viewer_for(a) == id)
+                    {
+                        *value = profile.map(|p| p.audience());
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if profile.is_none() && entry.summary.audience.is_none() {
+                        entry.audience_set = None;
+                    }
+                    entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
+                }
+            }
+        }
+        self.broadcast_device_list();
+    }
+
+    pub(crate) fn muted_by_guest(&self, tv: &str, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(tv)
+            .and_then(|d| d.guest_muted.as_deref())
+            == Some(id)
+    }
+
+    pub(crate) fn switch_if_idle(
+        &self,
+        device: &str,
+        expected: &str,
+        audience: velvet_proto::Audience,
+    ) -> bool {
+        self.change_audience(device, audience, Some(expected))
+    }
+
     /// Set Tonight's audience on a connected TV (`Everyone` clears it). `false` when the
     /// TV is not connected: an audience only lives while its TV is awake.
     pub fn set_audience(&self, device_id: &str, audience: velvet_proto::Audience) -> bool {
+        self.change_audience(device_id, audience, None)
+    }
+    fn change_audience(
+        &self,
+        device_id: &str,
+        audience: velvet_proto::Audience,
+        expected: Option<&str>,
+    ) -> bool {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(device) = inner
@@ -465,13 +586,39 @@ impl RemoteHub {
             };
             device.decay(chrono::Local::now());
             let before = device.live_summary().audience;
-            if audience.kind == velvet_proto::AudienceKind::Everyone {
-                device.summary.audience = None;
-                device.audience_set = None;
-            } else {
-                device.summary.audience = Some(audience);
-                device.audience_set = Some(chrono::Local::now());
+            if let Some(expected) = expected
+                && (device.summary.now_playing.is_some()
+                    || crate::profiles::viewer_for(&before.clone().unwrap_or_default()) != expected)
+            {
+                return false;
             }
+            device.guest_muted =
+                if expected.is_none() && audience.kind == velvet_proto::AudienceKind::Guest {
+                    device
+                        .summary
+                        .now_playing
+                        .as_ref()
+                        .and_then(|p| p.playback_id.clone())
+                } else {
+                    None
+                };
+            // A caught session can carry the pre-rename label. A saved
+            // viewer's ID is stable. Only the roster updates their name.
+            let choice = if audience.profile_id.is_some()
+                && before
+                    .as_ref()
+                    .is_some_and(|v| v.profile_id == audience.profile_id)
+            {
+                before.clone()
+            } else {
+                (audience.kind != velvet_proto::AudienceKind::Everyone).then_some(audience)
+            };
+            // A Throw back to the same viewer continues the original session.
+            // A paused TV can still owe its 4 AM reset when that play ends.
+            if choice != before {
+                device.audience_set = (choice != device.default_audience).then(chrono::Local::now);
+            }
+            device.summary.audience = choice;
             // Whose history a play lands in is part of the room: a plan made before the
             // audience changed is stale.
             if device.live_summary().audience != before {
@@ -544,25 +691,51 @@ impl RemoteHub {
             .unwrap_or_default()
     }
 
-    /// Send a command to one registered, connected device. `false` when it is offline.
+    /// Check the room and enqueue a play under the same lock. The TV also
+    /// checks the viewer after any asynchronous roster refresh.
     pub fn send_to_device(&self, device_id: &str, event: &RemoteEvent) -> bool {
-        let destination = self
-            .inner
-            .lock()
-            .unwrap()
-            .devices
-            .get(device_id)
-            .and_then(|device| device.connection_id);
-        match destination {
-            Some(id) => {
-                self.send_to_connection(
-                    id,
-                    serde_json::to_string(event).unwrap_or_else(|_| "{}".into()),
-                );
-                true
-            }
-            None => false,
+        let mut stamped;
+        if matches!(event, RemoteEvent::PlayMedia { .. }) {
+            self.expire_audiences();
         }
+        let (id, sent) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(device) = inner.devices.get(device_id) else {
+                return false;
+            };
+            let Some(id) = device.connection_id else {
+                return false;
+            };
+            let Some(connection) = inner.connections.get(&id) else {
+                return false;
+            };
+            let event = if let RemoteEvent::PlayMedia { viewer_id, .. } = event {
+                let current = crate::profiles::viewer_for(
+                    &device.live_summary().audience.unwrap_or_default(),
+                );
+                if viewer_id
+                    .as_ref()
+                    .is_some_and(|expected| expected != &current)
+                {
+                    return false;
+                }
+                stamped = event.clone();
+                if let RemoteEvent::PlayMedia { viewer_id, .. } = &mut stamped {
+                    *viewer_id = Some(current);
+                }
+                &stamped
+            } else {
+                event
+            };
+            let Ok(message) = serde_json::to_string(event) else {
+                return false;
+            };
+            (id, connection.tx.try_send(message))
+        };
+        if matches!(sent, Err(TrySendError::Full(_))) {
+            self.evict(id);
+        }
+        sent.is_ok()
     }
 
     /// Wait (at most `timeout`) until `ready` holds for `device_id`'s current report, re-checking
@@ -609,6 +782,7 @@ impl RemoteHub {
                 device.summary.online = false;
                 device.summary.now_playing = None;
                 device.summary.screen = None;
+                device.reset_audience();
                 device.connection_id.take().is_some()
             })
         };
@@ -739,55 +913,82 @@ impl RemoteHub {
         self.disconnect(connection_id);
     }
 
+    /// Phones choose a room dynamically. They check the event's viewer id.
+    /// TVs subscribe only to updates for the room they are currently showing.
+    pub(crate) fn send_personal(&self, mut body: serde_json::Value, phones: bool, viewer: &str) {
+        if viewer == velvet_proto::profiles::GUEST {
+            return;
+        }
+        if viewer != velvet_db::HOUSEHOLD_VIEWER {
+            body["viewer_id"] = json!(viewer);
+        }
+        let message = body.to_string();
+        let senders = {
+            let hub = self.inner.lock().unwrap();
+            hub.connections
+                .iter()
+                .filter(|(_, c)| match &c.device_id {
+                    None => phones,
+                    Some(id) => hub.devices.get(id).is_some_and(|d| {
+                        let a = d.live_summary().audience.unwrap_or_default();
+                        crate::profiles::viewer_for(&a) == viewer
+                    }),
+                })
+                .map(|(id, c)| (*id, c.tx.clone()))
+                .collect::<Vec<_>>()
+        };
+        for (id, tx) in senders {
+            if let Err(TrySendError::Full(_)) = tx.try_send(message.clone()) {
+                self.evict(id);
+            }
+        }
+    }
+
     /// Progress updates go to registered devices (TVs) only: the phone
     /// remote never registers a device and ignores everything but
     /// `device_list`.
     pub fn broadcast_progress(&self, progress: &velvet_proto::WatchProgress) {
-        self.broadcast_where(
-            json!({
-                "type": "watch_progress",
-                "progress": progress,
-            })
-            .to_string(),
-            |connection| connection.device_id.is_some(),
+        self.broadcast_viewer_progress(progress, &velvet_db::viewer::current());
+    }
+
+    pub(crate) fn broadcast_viewer_progress(
+        &self,
+        progress: &velvet_proto::WatchProgress,
+        viewer: &str,
+    ) {
+        self.send_personal(
+            json!({"type":"watch_progress","progress":progress}),
+            false,
+            viewer,
         );
     }
 
-    /// Notify registered TV clients that a title was removed from watch history.
     pub fn broadcast_history_removed(&self, media_id: &str) {
-        let message = serde_json::to_string(&RemoteEvent::HistoryRemoved {
-            media_id: media_id.to_string(),
-        })
-        .unwrap_or_else(|_| {
-            json!({
-                "type": "history_removed",
-                "media_id": media_id,
-            })
-            .to_string()
-        });
-        self.broadcast_where(message, |connection| connection.device_id.is_some());
+        self.send_personal(
+            json!({"type":"history_removed","media_id":media_id}),
+            false,
+            &velvet_db::viewer::current(),
+        );
     }
 
-    /// Notify all connected screens (TVs and Phone Remotes) that a title's Saved state changed.
+    /// No names or preferences in the notification. Clients reload their
+    /// roster and invalidate any prepared automatic choices for old policies.
+    pub(crate) fn profiles_changed(&self) {
+        self.broadcast_raw(json!({"type":"profiles_changed"}).to_string());
+    }
+
+    /// Invalidate just this viewer's UI. Each screen fetches its own
+    /// judgment and never receives another screen's results or title IDs.
+    pub(crate) fn radar_changed(&self, viewer: &str) {
+        self.send_personal(
+            json!({"type":"radar_changed","viewer_id":viewer}),
+            true,
+            viewer,
+        );
+    }
+
     pub fn broadcast_saved_changed(&self, media_id: &str, canonical_key: &str, saved: bool) {
-        if self.connection_count() == 0 {
-            return;
-        }
-        let message = serde_json::to_string(&RemoteEvent::SavedChanged {
-            media_id: media_id.to_string(),
-            canonical_key: canonical_key.to_string(),
-            saved,
-        })
-        .unwrap_or_else(|_| {
-            json!({
-                "type": "saved_changed",
-                "media_id": media_id,
-                "canonical_key": canonical_key,
-                "saved": saved,
-            })
-            .to_string()
-        });
-        self.broadcast_raw(message);
+        self.send_personal(json!({"type":"saved_changed","media_id":media_id,"canonical_key":canonical_key,"saved":saved}),true,&velvet_db::viewer::current());
     }
 
     /// Household preferences changed: every screen hears it (TVs and phones
@@ -800,8 +1001,10 @@ impl RemoteHub {
 
     /// Shared subtitle, audio, and playback preferences changed.
     pub fn broadcast_playback_prefs(&self, prefs: &velvet_proto::PlaybackPrefs) {
-        if self.connection_count() != 0 {
-            self.broadcast_raw(playback_prefs_message(prefs));
+        if self.connection_count() != 0
+            && let Ok(body) = serde_json::from_str(&playback_prefs_message(prefs))
+        {
+            self.send_personal(body, true, &velvet_db::viewer::current());
         }
     }
 
@@ -960,6 +1163,8 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
             connection_id: None,
             reported_at: None,
             audience_set: None,
+            default_audience: None,
+            guest_muted: None,
         });
     entry.summary.name.clone_from(&profile.name);
     entry.summary.model.clone_from(&profile.model);
@@ -1018,6 +1223,7 @@ mod tests {
         assert!(hub.set_audience(
             "tv",
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Viewer,
                 name: Some("Sam".into())
             }
@@ -1046,6 +1252,7 @@ mod tests {
         assert!(hub.set_audience(
             "tv",
             Audience {
+                profile_id: None,
                 kind: AudienceKind::Guest,
                 name: None
             }
@@ -1121,6 +1328,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_paused_catch_holds_its_viewer_across_four_am_only_until_idle() {
+        let hub = RemoteHub::default();
+        let (tv, _rx) = hub.connect().unwrap();
+        assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
+        let sam = velvet_proto::profiles::Profile {
+            id: format!("profile:{}", uuid::Uuid::new_v4()),
+            name: "Sam".into(),
+            ..velvet_proto::profiles::Profile::everyone()
+        };
+        assert!(hub.set_audience("tv-1", sam.audience()));
+        let report = |now_playing| {
+            hub.handle_event(
+                tv,
+                RemoteEvent::DeviceState {
+                    device_id: "tv-1".into(),
+                    device_name: "Fire".into(),
+                    screen: "player".into(),
+                    telemetry: None,
+                    now_playing,
+                },
+            )
+        };
+        report(Some(
+            serde_json::from_value(serde_json::json!({
+                "title":"Story","media_id":"movie:42","playback_id":"caught",
+                "position_secs":42.0,"duration_secs":400.0,"paused":true,"stream_badge":"HD"
+            }))
+            .unwrap(),
+        ));
+        hub.backdate_audience_for_tests("tv-1", 26);
+        assert_eq!(hub.expire_audiences(), 0);
+        assert_eq!(hub.audience("tv-1").profile_id, Some(sam.id.clone()));
+        // The caught session still carries the old name after a rename.
+        let mut ash = sam.clone();
+        ash.name = "Ash".into();
+        hub.replace_profile(&sam.id, Some(&ash));
+        let revision = hub.device("tv-1").unwrap().room_rev;
+        assert!(hub.set_audience("tv-1", sam.audience()));
+        assert_eq!(hub.audience("tv-1"), ash.audience());
+        assert_eq!(hub.device("tv-1").unwrap().room_rev, revision);
+        assert_eq!(hub.expire_audiences(), 0);
+        report(None);
+        hub.expire_audiences();
+        assert_eq!(
+            hub.audience("tv-1").viewer_id().as_deref(),
+            Some("household")
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_play_never_carries_another_viewers_bookmark_into_this_room() {
+        let hub = RemoteHub::default();
+        let (tv, mut inbox) = hub.connect().unwrap();
+        let (phone, _rx) = hub.connect().unwrap();
+        assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
+        let play = |viewer: Option<&str>| RemoteEvent::PlayMedia {
+            target_device_id: "tv-1".into(),
+            viewer_id: viewer.map(str::to_owned),
+            media_id: "series:23".into(),
+            season: Some(2),
+            episode: Some(3),
+            stream_id: None,
+            season_pick: None,
+            start_secs: Some(314.),
+        };
+        assert!(hub.set_audience("tv-1", velvet_proto::profiles::Profile::guest().audience()));
+        while inbox.try_recv().is_ok() {}
+        hub.handle_event(phone, play(Some("household")));
+        hub.handle_event(phone, play(Some("viewer:sam")));
+        assert!(inbox.try_recv().is_err());
+        for expected in [None, Some("guest")] {
+            hub.handle_event(phone, play(expected));
+            let frame: serde_json::Value =
+                serde_json::from_str(&inbox.try_recv().unwrap()).unwrap();
+            assert_eq!(frame["viewer_id"], "guest");
+            assert_eq!(frame["start_secs"], 314.0);
+        }
+        assert!(hub.set_audience("tv-1", velvet_proto::Audience::default()));
+        assert!(!hub.send_to_device("tv-1", &play(Some("guest"))));
+    }
+
     #[tokio::test]
     async fn routes_targeted_remote_events_to_registered_tv() {
         let hub = RemoteHub::default();
@@ -1183,7 +1472,11 @@ mod tests {
         });
         hub.handle_event(phone, serde_json::from_value(message.clone()).unwrap());
         let routed: serde_json::Value = serde_json::from_str(&target.try_recv().unwrap()).unwrap();
-        assert_eq!(routed, message);
+        // A pre-profile phone sends no viewer. The hub attaches the room's
+        // current owner without changing the exact stream or episode.
+        let mut expected = message;
+        expected["viewer_id"] = serde_json::json!("household");
+        assert_eq!(routed, expected);
         assert!(bystander.try_recv().is_err());
     }
 
@@ -1223,6 +1516,34 @@ mod tests {
         match reparsed {
             RemoteEvent::Dpad { repeat, .. } => assert!(repeat),
             other => panic!("expected Dpad, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ending_a_temporary_everyone_selection_advances_the_named_rooms_revision() {
+        for reserve in [false, true] {
+            let hub = RemoteHub::default();
+            let (tv, _rx) = hub.connect().unwrap();
+            assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv-1")));
+            let alex = velvet_proto::profiles::Profile {
+                id: format!("profile:{}", uuid::Uuid::new_v4()),
+                name: "Alex".into(),
+                ..velvet_proto::profiles::Profile::everyone()
+            };
+            hub.set_default_audience("tv-1", alex.audience());
+            let before = hub.device("tv-1").unwrap();
+            assert!(
+                before.audience.is_none(),
+                "a new default preserves Everyone until sleep"
+            );
+            if reserve {
+                hub.reserve_device("tv-1");
+            } else {
+                hub.disconnect(tv);
+            }
+            let after = hub.device("tv-1").unwrap();
+            assert!(after.room_rev > before.room_rev);
+            assert_eq!(after.audience, Some(alex.audience()));
         }
     }
 

@@ -26,6 +26,7 @@ pub mod egress;
 mod evidence;
 mod load_stats;
 mod policy;
+mod radar;
 mod relay;
 mod target;
 mod transport;
@@ -251,6 +252,7 @@ pub struct DebridCacheCheck {
 // Store state + capability-gated http host import
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct HostContext {
     secrets: SecretConfig,
     transport: Arc<dyn HttpTransport>,
@@ -259,9 +261,12 @@ struct HostContext {
     secret_values: Vec<Vec<u8>>,
     /// Every spelling of every secret, compiled for content served verbatim.
     secret_matcher: Arc<policy::SecretMatcher>,
-    /// Bumped on every credential change; captured with `secrets` so a call
-    /// always sees one consistent pair.
+    /// Bumped on credential or supplier route changes. In-flight stores
+    /// retain the generation they started with.
     generation: u64,
+    /// Last credential change. A component reload cannot let a new resolve
+    /// race an outstanding cleanup on the same account.
+    account_generation: u64,
 }
 
 /// Transports for custom addons, one per [`NetworkScope`].
@@ -301,6 +306,9 @@ struct PluginState {
     ctx: Arc<HostContext>,
     limits: StoreLimits,
     fetches: u32,
+    /// A single target-bound public lookup. Set before guest instantiation
+    /// and never removed from the store, even after spending the permit.
+    radar: Option<radar::Permit>,
     /// ABI, network mode, prepaid allowance and meter of this call.
     call: CallContext,
 }
@@ -312,6 +320,9 @@ impl wit_http::Host for PluginState {
             return Err(format!(
                 "fetch budget of {MAX_FETCHES_PER_CALL} requests per call exhausted"
             ));
+        }
+        if self.radar.is_some() {
+            return radar::fetch_v1(self, req).await;
         }
         let mut url = policy::authorize_url(&req.url, &self.allowed_hosts)?;
         let method = req.method.to_ascii_uppercase();
@@ -499,6 +510,28 @@ struct PluginRoutes {
     addon_listing: Arc<[AddonInfo]>,
 }
 
+impl PluginRoutes {
+    /// Load order decides which provider wins. The filename participates in
+    /// Radar's permit, and a replacement can keep its ID and version.
+    fn same_sources(&self, other: &Self) -> bool {
+        fn same(a: &[Arc<LoadedPlugin>], b: &[Arc<LoadedPlugin>]) -> bool {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| {
+                    a.sha256 == b.sha256
+                        && a.info.id == b.info.id
+                        && a.info.path.file_name() == b.info.path.file_name()
+                        && a.allowed_hosts == b.allowed_hosts
+                        && match (&a.kind, &b.kind) {
+                            (PluginKind::DebridV2(_, x), PluginKind::DebridV2(_, y)) => x == y,
+                            (PluginKind::ScraperV2(_, x), PluginKind::ScraperV2(_, y)) => x == y,
+                            _ => true,
+                        }
+                })
+        }
+        same(&self.scrapers, &other.scrapers) && same(&self.debrids, &other.debrids)
+    }
+}
+
 struct Inner {
     /// The engine, its epoch ticker and compiled components, shared with
     /// this host's validation siblings.
@@ -518,6 +551,8 @@ struct Inner {
     addon_transports: AddonTransports,
     /// `[scrapers] builtin`: run the bundled Wasm scrapers.
     builtin_scrapers: AtomicBool,
+    /// Respect a scraper's Retry-After across background searches.
+    radar_cooldowns: radar::Cooldowns,
     /// Concurrent custom-addon scrapes across all resolves, bounding the
     /// memory held by in-flight addon responses.
     addon_permits: Arc<Semaphore>,
@@ -536,7 +571,7 @@ struct Inner {
     /// Streams the addons serve themselves that are being played through
     /// the brain. Their links never leave this crate.
     relays: Mutex<relay::RelayRegistry>,
-    /// Credential generation (see [`HostContext::generation`]).
+    /// Provider generation (see [`HostContext::generation`]).
     generation: std::sync::atomic::AtomicU64,
     /// `(provider, info hash) -> (account ref, generation)` from v2
     /// `account-hashes`, handed back to `resolve`.
@@ -548,7 +583,7 @@ struct Inner {
     caps: Arc<addon_caps::CapsCache>,
     /// Addon subtitle URLs behind opaque tickets (never handed out).
     subtitle_tickets: Arc<Mutex<addon_subtitles::SubtitleTickets>>,
-    /// Per-torrent `(credential_generation, info_hash)` settlement barrier for
+    /// Per-torrent `(account_generation, info_hash)` settlement barrier for
     /// TorBox mutating resolves: blocks overlapping resolves (including across
     /// LAN/remote or different files in the same torrent) until any newly
     /// created torrent is either kept or deleted.
@@ -845,6 +880,7 @@ impl Inner {
             ctx: self.context(),
             limits: plugin_store_limits(),
             fetches: 0,
+            radar: None,
             call,
         };
         let mut store = Store::new(&self.engine, state);
@@ -1369,6 +1405,7 @@ impl PluginHost {
             secret_values,
             secret_matcher,
             generation,
+            account_generation: generation,
         });
         self.inner.publish_routes(routes);
         drop(ctx);
@@ -1381,10 +1418,15 @@ impl PluginHost {
             .retire_before(generation);
     }
 
-    /// Bumped on every credential change. Anything derived from provider
-    /// answers (an account snapshot) is only valid for the generation it was
-    /// observed under.
+    /// Identifies the last account configuration. Replacing a component
+    /// leaves credentials and pending cleanup for that same account intact.
     pub fn credential_generation(&self) -> u64 {
+        self.inner.context().account_generation
+    }
+
+    /// Bumped on every credential or supplier route change. Provider
+    /// observations are only valid for the generation they were made under.
+    pub fn provider_generation(&self) -> u64 {
         self.inner.context().generation
     }
 
@@ -1549,6 +1591,7 @@ impl PluginHost {
             secret_values,
             secret_matcher,
             generation: 0,
+            account_generation: 0,
         })));
 
         let inner = Inner {
@@ -1563,6 +1606,7 @@ impl PluginHost {
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
+            radar_cooldowns: radar::Cooldowns::default(),
             addon_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_ADDON_SCRAPES)),
             incarnations: Mutex::default(),
             tickets: Arc::new(Mutex::new(
@@ -1783,11 +1827,26 @@ impl PluginHost {
             release_freed_heap();
         }
 
-        // Hold the credential read lock through publication so a concurrent
-        // credential update always computes routes from the current plugin set.
-        {
-            let ctx = inner.ctx.read().unwrap();
-            inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
+        // Publish under the same lock as update_secrets. A generation read
+        // must never observe the new routes with the old generation. Only
+        // successful live supplier changes invalidate existing observations.
+        let new_generation = {
+            let mut ctx = inner.ctx.write().unwrap();
+            let routes = Inner::compute_routes(plugins.into(), &ctx.secrets);
+            let changed = !startup && !inner.sibling && !inner.routes().same_sources(&routes);
+            if changed {
+                Arc::make_mut(&mut ctx).generation =
+                    inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            }
+            inner.publish_routes(routes);
+            changed.then_some(ctx.generation)
+        };
+        if let Some(generation) = new_generation {
+            inner
+                .account_refs
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retire_before(generation);
         }
         // With the new routes live, bound the cache off the critical install
         // transaction so post-publication GC cannot delay or expose rollback
@@ -2024,23 +2083,40 @@ impl PluginHost {
     /// file at TMDb's numbering.
     pub async fn scrape_all_target_numbered(&self, target: &ScrapeTarget) -> ScrapeResult {
         let request_ctx = self.inner.context();
+        let wasm = self.scrape_builtins(target, None);
+        let custom = self.scrape_addons(target);
+        let ((mut outcomes, _), (custom, addon_ctx)) = tokio::join!(wasm, custom);
+        outcomes.extend(custom);
+        // Client-visible text is scrubbed against the credentials in force
+        // when the scrape began and now: an addon can echo its own config
+        // into a stream title or filename.
+        let current = self.inner.context();
+        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+    }
+
+    async fn scrape_builtins(
+        &self,
+        target: &ScrapeTarget,
+        radar: Option<Arc<radar::Plan>>,
+    ) -> (Vec<ScrapeOutcome>, bool) {
         let query = Arc::new(v1_scrape_query(target));
         let query_v2 = Arc::new(v2::scrape_query(target));
         let query_tmdb = Arc::new(v2::scrape_query_tmdb(target));
         let episode = target.provider_episode().is_some()
             || target.relative_episode.is_some()
             || target.absolute_episode.is_some();
-        let is_anime_target = target.kind == MediaKind::Anime
-            || target.anime.anilist.is_some()
-            || target.anime.mal.is_some()
-            || target.anime.kitsu.is_some()
-            || target.anime.anidb.is_some();
-        let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
+        let is_anime_target = target.is_anime_target();
+        let mut builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
             self.inner
                 .routes()
                 .scrapers
                 .iter()
                 .filter(|p| {
+                    if let Some(plan) = &radar
+                        && plan.permit(&p.info).is_none()
+                    {
+                        return false;
+                    }
                     // Built-in anime-only scrapers never run on ordinary western Movies/TV.
                     if (p.info.id == "nyaa" || p.info.id == "seadex") && !is_anime_target {
                         return false;
@@ -2063,76 +2139,91 @@ impl PluginHost {
         } else {
             Vec::new()
         };
-        let wasm = self.fan_out(
-            &builtin,
-            SCRAPE_TIMEOUT,
-            (CallMode::Standard, None),
-            move |plugin, mut store| {
-                let query = query.clone();
-                let query_v2 = query_v2.clone();
-                let query_tmdb = query_tmdb.clone();
-                async move {
-                    match &plugin.kind {
-                        PluginKind::Scraper(pre) => {
-                            let inst = pre.instantiate_async(&mut store).await?;
-                            let res = inst
-                                .velvet_provider_scraper_provider()
-                                .call_scrape(&mut store, &query)
-                                .await?;
-                            Ok(res.map(|mut streams| {
-                                streams.truncate(MAX_GUEST_LIST_ITEMS);
-                                streams
-                                    .into_iter()
-                                    .map(Scraped::torrent)
-                                    .collect::<Vec<_>>()
-                            }))
-                        }
-                        PluginKind::ScraperV2(pre, accepted) => {
-                            let (query, tmdb_numbered) = match query_tmdb.as_ref() {
-                                Some(tmdb) if !v2::query_has_accepted_key(&query_v2, accepted) => {
-                                    (tmdb, true)
-                                }
-                                _ => (&*query_v2, false),
+        let total = builtin.len();
+        if radar.is_some() {
+            builtin.retain(|plugin| !self.inner.radar_cooldowns.active(&plugin.info.id));
+        }
+        let fetched = self
+            .fan_out(
+                &builtin,
+                SCRAPE_TIMEOUT,
+                (CallMode::Standard, None),
+                move |plugin, mut store| {
+                    let query = query.clone();
+                    let query_v2 = query_v2.clone();
+                    let query_tmdb = query_tmdb.clone();
+                    let radar = radar.clone();
+                    async move {
+                        if let Some(plan) = radar {
+                            let Some(permit) = plan.permit(&plugin.info) else {
+                                return Ok(Ok(Vec::new()));
                             };
-                            let inst = pre.instantiate_async(&mut store).await?;
-                            let res = inst
-                                .velvet_provider_scraper_provider()
-                                .call_scrape(&mut store, query)
-                                .await?;
-                            let trusted_curation = plugin.trusted_curation;
-                            Ok(res.map(|streams| {
-                                streams
-                                    .into_iter()
-                                    .take(MAX_GUEST_LIST_ITEMS)
-                                    .map(|raw| {
-                                        let (stream, hints) =
-                                            v2::raw_stream_v1(trusted_curation, raw, episode);
-                                        Scraped {
-                                            tmdb_numbered,
-                                            hints: Some(hints),
-                                            ..Scraped::torrent(stream)
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                            }))
+                            store.data_mut().radar = Some(permit);
                         }
-                        _ => unreachable!("only scrapers are fanned out"),
+                        let answer = match &plugin.kind {
+                            PluginKind::Scraper(pre) => {
+                                let inst = pre.instantiate_async(&mut store).await?;
+                                let res = inst
+                                    .velvet_provider_scraper_provider()
+                                    .call_scrape(&mut store, &query)
+                                    .await?;
+                                res.map(|mut streams| {
+                                    streams.truncate(MAX_GUEST_LIST_ITEMS);
+                                    streams
+                                        .into_iter()
+                                        .map(Scraped::torrent)
+                                        .collect::<Vec<_>>()
+                                })
+                            }
+                            PluginKind::ScraperV2(pre, accepted) => {
+                                let (query, tmdb_numbered) = match query_tmdb.as_ref() {
+                                    Some(tmdb)
+                                        if !v2::query_has_accepted_key(&query_v2, accepted) =>
+                                    {
+                                        (tmdb, true)
+                                    }
+                                    _ => (&*query_v2, false),
+                                };
+                                let inst = pre.instantiate_async(&mut store).await?;
+                                let res = inst
+                                    .velvet_provider_scraper_provider()
+                                    .call_scrape(&mut store, query)
+                                    .await?;
+                                let trusted_curation = plugin.trusted_curation;
+                                res.map(|streams| {
+                                    streams
+                                        .into_iter()
+                                        .take(MAX_GUEST_LIST_ITEMS)
+                                        .map(|raw| {
+                                            let (stream, hints) =
+                                                v2::raw_stream_v1(trusted_curation, raw, episode);
+                                            Scraped {
+                                                tmdb_numbered,
+                                                hints: Some(hints),
+                                                ..Scraped::torrent(stream)
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                            }
+                            _ => unreachable!("only scrapers are fanned out"),
+                        };
+                        if let Some(permit) = &store.data().radar {
+                            return Ok(permit.results(answer));
+                        }
+                        Ok(answer)
                     }
-                }
-            },
-        );
-        let custom = self.scrape_addons(target);
-        let (outcomes, (custom, addon_ctx)) = tokio::join!(wasm, custom);
-        let mut outcomes: Vec<ScrapeOutcome> = outcomes
+                },
+            )
+            .await;
+        let outcomes = fetched
             .into_iter()
-            .map(|o| (o.id, o.elapsed_ms, o.result))
+            .map(|o| {
+                self.inner.radar_cooldowns.observe(&o.id, o.meter);
+                (o.id, o.elapsed_ms, o.result)
+            })
             .collect();
-        outcomes.extend(custom);
-        // Client-visible text is scrubbed against the credentials in force
-        // when the scrape began and now: an addon can echo its own config
-        // into a stream title or filename.
-        let current = self.inner.context();
-        merge_scrape_outcomes(outcomes, &[&request_ctx, &addon_ctx, &current])
+        (outcomes, total != builtin.len())
     }
 
     /// Scrape every configured custom addon concurrently, each under its own
@@ -2992,6 +3083,9 @@ pub struct ScrapeResult {
     pub candidates: Vec<StreamCandidate>,
     pub tmdb_numbered: Vec<String>,
     pub hints: HashMap<String, ScrapeHints>,
+    /// At least one eligible lookup failed or is cooling down. A successful
+    /// empty answer remains distinguishable from a timeout or refusal.
+    pub incomplete: bool,
 }
 
 /// `(provider id, elapsed ms, streams or error)` for one scraper or addon.
@@ -3028,6 +3122,7 @@ fn merge_scrape_outcomes(
         }
     }
     let mut out: Vec<StreamCandidate> = Vec::new();
+    let mut incomplete = false;
     let mut out_file_scoped: Vec<bool> = Vec::new();
     // Torrent (canonical hash) -> (found by a TMDb-numbered route, found by
     // any other route, the spellings it was found under).
@@ -3044,6 +3139,7 @@ fn merge_scrape_outcomes(
         let streams = match outcome {
             Ok(s) => s,
             Err(e) => {
+                incomplete = true;
                 tracing::warn!(plugin = %plugin_id, error = %e, "scraper failed");
                 continue;
             }
@@ -3212,6 +3308,7 @@ fn merge_scrape_outcomes(
         candidates: out,
         tmdb_numbered,
         hints: fused_hints,
+        incomplete,
     }
 }
 
@@ -3421,7 +3518,7 @@ impl PluginHost {
         episode: Option<u16>,
     ) -> MeteredResolve {
         let mut meter = MeterSnapshot::default();
-        let mut generation = self.credential_generation();
+        let mut generation = self.provider_generation();
         let result = self
             .resolve_debrid_counted(
                 debrid_id,
@@ -3552,7 +3649,7 @@ impl PluginHost {
         info_hash: &str,
         selector: &FileSelector,
     ) -> DebridResolveOutcome {
-        let generation = self.credential_generation();
+        let generation = self.provider_generation();
         let failed = |failure| DebridResolveOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
@@ -3631,7 +3728,7 @@ impl PluginHost {
         DebridResolveOutcome {
             result: Err(DebridFailure::Unsupported),
             meter: MeterSnapshot::default(),
-            generation: self.credential_generation(),
+            generation: self.provider_generation(),
             cleanup: None,
         }
     }
@@ -3673,6 +3770,7 @@ impl PluginHost {
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
         let cleanup = if id == "torbox" {
+            let key = (store.data().ctx.account_generation, hash.to_owned());
             loop {
                 let wait = {
                     let mut pending = self
@@ -3681,14 +3779,14 @@ impl PluginHost {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     pending.retain(|_, rx| !*rx.borrow());
-                    if let Some(rx) = pending.get(&(generation, hash.to_owned())) {
+                    if let Some(rx) = pending.get(&key) {
                         Some(rx.clone())
                     } else {
                         // Register BOTH Mutating and ExistingPlayback resolves on the
                         // per-torrent barrier so ExistingPlayback can never race a
                         // subsequent Mutating create before reading the account list.
                         let cleanup = v2::TorBoxCleanup::arm(store.data_mut());
-                        pending.insert((generation, hash.to_owned()), cleanup.settled_rx());
+                        pending.insert(key, cleanup.settled_rx());
                         break Some(cleanup);
                     }
                 };
@@ -3871,7 +3969,7 @@ impl PluginHost {
     /// One page of the hashes already in the user's cloud on a v2 provider
     /// that advertises `account-hashes` (read-only, one upstream request).
     /// Account refs on the page are kept for the resolve fast path, bound to
-    /// the credential generation the page was read under.
+    /// the provider generation the page was read under.
     pub async fn debrid_account_hashes(
         &self,
         provider: &str,
@@ -3881,7 +3979,7 @@ impl PluginHost {
         let failed = |failure| AccountHashesOutcome {
             result: Err(failure),
             meter: MeterSnapshot::default(),
-            generation: self.credential_generation(),
+            generation: self.provider_generation(),
         };
         if cursor.is_some_and(|c| !v2::printable(c, v2::MAX_GUEST_CURSOR_BYTES)) {
             return failed(DebridFailure::Host("invalid cursor".into()));
@@ -4154,7 +4252,7 @@ impl std::fmt::Debug for CreatedTorrentGuard {
 pub struct DebridResolveOutcome {
     pub result: Result<ResolvedPlayback, DebridFailure>,
     pub meter: MeterSnapshot,
-    /// The credential generation the resolve ran under.
+    /// The provider generation the resolve ran under.
     pub generation: u64,
     cleanup: Option<CreatedTorrentGuard>,
 }
@@ -4172,7 +4270,7 @@ impl DebridResolveOutcome {
 }
 
 /// [`PluginHost::resolve_debrid_metered`]: the outcome, what it cost
-/// upstream, and the credential generation it ran under (so its failure
+/// upstream, and the provider generation it ran under (so its failure
 /// only evicts state of that generation).
 #[derive(Debug)]
 pub struct MeteredResolve {
@@ -4181,7 +4279,7 @@ pub struct MeteredResolve {
     pub generation: u64,
 }
 
-/// One `account-hashes` page, what it cost, and the credential generation
+/// One `account-hashes` page, what it cost, and the provider generation
 /// the page was read under: a snapshot built from it is only valid for that
 /// generation.
 #[derive(Debug)]
@@ -5760,9 +5858,11 @@ mod tests {
                 secrets,
                 transport,
                 generation: 1,
+                account_generation: 1,
             }),
             limits: plugin_store_limits(),
             fetches: 0,
+            radar: None,
             call: CallContext::v1(),
         };
         // Credentialed v1 request must dispatch via send_no_redirect so a 302 to

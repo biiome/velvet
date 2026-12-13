@@ -310,7 +310,17 @@ pub const SimFixture = enum {
     playback,
     connection_wall,
     settings,
+    profiles,
+    radar,
 };
+
+const SIM_PROFILES =
+    \\{"action":"profiles","ok":true,"active_id":"household","profiles":[
+    \\  {"id":"household","name":"Everyone","color":"oxblood"},
+    \\  {"id":"profile:alex","name":"Alex","color":"bottle"},
+    \\  {"id":"profile:sam","name":"Sam","color":"ochre"},
+    \\  {"id":"guest","name":"Guest night","color":"teal"}]}
+;
 
 pub const SimClock = struct {
     hour: u8 = 20,
@@ -328,6 +338,14 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             try app.setDiscoveryJson(SIM_DISCOVERY_JSON);
             app.ensureValidBrowseFocus();
         },
+        .profiles => {
+            try app.setHistoryActionJson(SIM_PROFILES);
+            try app.setHomeJson(SIM_HOME_JSON);
+            app.openDrawer();
+            app.drawer_idx = app.drawerSections().len;
+            app.onDpad(.select);
+            app.onDpad(.down);
+        },
         .search => {
             try app.setHomeJson(SIM_SEARCH_HOME_JSON);
             if (app.section != .search) {
@@ -336,7 +354,7 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             }
             app.ensureValidBrowseFocus();
         },
-        .series => {
+        .series, .radar => {
             try app.setHomeJson(SIM_HOME_JSON);
             app.section = .tv_shows;
             app.tab = .continue_watching;
@@ -347,6 +365,15 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
             try app.setSeriesJson(SIM_SERIES_JSON);
             app.series.loading = false;
             app.series.load_failed = false;
+            if (fixture == .radar) {
+                try app.setHistoryActionJson(SIM_PROFILES);
+                try app.setHistoryActionJson(
+                    \\{"action":"radar","ok":true,"media_id":"series:77001","mode":"season","items":[
+                    \\{"media_id":"series:77001","mode":"season","season":1,"summary":"Season 1 · 8 of 8 episodes found · English dub unconfirmed"}]}
+                );
+                app.series_ep_focus = .radar;
+                app.onDpad(.select);
+            }
         },
         .streams => {
             try app.setHomeJson(SIM_HOME_JSON);
@@ -363,6 +390,7 @@ pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock
         },
         .playback => {
             try app.setHomeJson(SIM_HOME_JSON);
+            try app.setHistoryActionJson(SIM_PROFILES);
             app.setPlaybackState(true, false, 1846, 7260, "Constantine", "4K");
         },
         .connection_wall => {
@@ -1694,6 +1722,24 @@ pub fn main(init: std.process.Init) !void {
         sim.settle(20);
         if (!eng.state.chaptersUsable() or eng.state.currentChapterIndex() != 106) return error.WorstCaseChaptersNotLoaded;
         try sim.shot("wave2a-chapter-control-worst.png", .cinema_still, .{ 960, 540 });
+
+        // Exercise the same crowded control row with a roster and both optional pills.
+        eng.setHistoryActionJson(SIM_PROFILES);
+        defer eng.state.household.deinit(allocator);
+        sim.dpad(.right); // Sources
+        sim.dpad(.right); // Watching
+        sim.settle(2);
+        if (eng.state.playback.osd_control != .watching) return error.WatchingUnreachable;
+        try sim.shot("playback-watching.png", .cinema_still, .{ 960, 540 });
+        sim.dpad(.select);
+        sim.dpad(.down);
+        sim.settle(2);
+        try sim.shot("playback-profiles.png", .cinema_still, null);
+        sim.dpad(.select);
+        sim.settle(2);
+        if (eng.state.household.menu != .confirm or eng.state.household.index != 0) return error.MissingSwitchConfirmation;
+        try sim.shot("playback-confirm.png", .cinema_still, null);
+        sim.dpad(.select); // Cancel
         eng.setPlaybackInfoJson("{\"chapters\":[],\"print\":null,\"print_verified\":false}");
         eng.setPlaybackQueueJson("{\"active\":false}");
     }

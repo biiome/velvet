@@ -900,6 +900,63 @@ fn typed_unavailable_answers_are_stored_as_short_lived_misses() {
     );
     let ttl = rows[1].expires_at - now;
     assert!(ttl <= chrono::Duration::minutes(30) && ttl >= chrono::Duration::minutes(29));
+    let mut limited = check;
+    limited.meters.push((
+        "premiumize".into(),
+        velvet_plugins::MeterSnapshot {
+            requests: 1,
+            rate_limited: true,
+            ..Default::default()
+        },
+    ));
+    let (found, rows) = oracle::absorb(&limited, now);
+    assert!(
+        found.is_empty() && rows.is_empty(),
+        "a limit on the first request leaves no answered chunks"
+    );
+}
+
+#[test]
+fn a_late_cache_limit_keeps_hits_but_only_clean_providers_can_report_losses() {
+    use velvet_plugins::{CacheAnswer, MeterSnapshot};
+    // Match the plugin_host fixtures: the guest stops at a 429, or the
+    // host refuses its third chunk after a 503 with Retry-After.
+    for (count, refused, wait) in [(50, 0, 20), (120, 1, 600)] {
+        let hashes: Vec<_> = (1..=count).map(|i| format!("{i:040x}")).collect();
+        let mut partial = vec![CacheAnswer::Unknown; count];
+        partial[..40].fill(CacheAnswer::Ready);
+        // Even a guest claiming a miss cannot withdraw a source in this batch.
+        partial[40] = CacheAnswer::Unavailable;
+        let mut clean = vec![CacheAnswer::Unknown; count];
+        clean[41] = CacheAnswer::Unavailable;
+        let meter = MeterSnapshot {
+            requests: 2,
+            rate_limited: true,
+            retry_after: Some(Duration::from_secs(wait)),
+            refused,
+            ..Default::default()
+        };
+        let check = DebridCacheCheck {
+            hashes: hashes.clone(),
+            outcomes: vec![
+                ("realdebrid".into(), Ok(partial)),
+                ("torbox".into(), Ok(clean)),
+            ],
+            meters: vec![("realdebrid".into(), meter)],
+            ..Default::default()
+        };
+        let (found, rows) = oracle::absorb(&check, Utc::now());
+        assert_eq!(found.len(), 40);
+        assert!(hashes[..40].iter().all(|h| found[h] == "realdebrid"));
+        assert_eq!(rows.len(), 41);
+        assert_eq!(
+            oracle::unavailable_sources(&rows),
+            [("torbox".into(), hashes[41].clone())].into()
+        );
+        let plan = oracle::plan(&hashes, &["realdebrid".into()], &rows);
+        assert_eq!(plan.cached, found);
+        assert_eq!(plan.ask, hashes[40..]);
+    }
 }
 
 #[test]
@@ -1027,15 +1084,69 @@ fn playback(url: &str) -> velvet_plugins::ResolvedPlayback {
 }
 
 #[tokio::test]
+async fn a_loss_forgets_all_matching_selectors_but_not_other_suppliers_or_active_callers() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let generation = state.plugins.provider_generation();
+    let memo = &state.preflight.memo;
+    let key = |provider: &str, selector| {
+        (
+            Some(provider.to_owned()),
+            "a".repeat(32),
+            selector,
+            true,
+            generation,
+        )
+    };
+    let exact = key(
+        "torbox",
+        velvet_plugins::FileSelector::Exact {
+            file_idx: Some(2),
+            provider_file_id: None,
+            file_path: None,
+            byte_length: Some(42),
+        },
+    );
+    let usual = key("torbox", velvet_plugins::FileSelector::Best(None));
+    let backup = key("other", velvet_plugins::FileSelector::Best(None));
+    memo.publish(exact.clone(), playback("old"));
+    memo.publish(backup.clone(), playback("backup"));
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (resume, wait) = tokio::sync::oneshot::channel();
+    let mut active = std::pin::pin!(memo.resolve(usual.clone(), move || async move {
+        start.send(()).unwrap();
+        wait.await.unwrap();
+        Ok(playback("active"))
+    }));
+    tokio::select! {
+        _ = &mut active => panic!("the provider is still running"),
+        result = started => result.unwrap(),
+    }
+    let lost = [("torbox".to_owned(), "0".repeat(40))].into();
+    oracle::forget_sources(&state, generation.wrapping_add(1), &lost);
+    let next = || async { Ok(playback("new")) };
+    assert_eq!(
+        memo.resolve(exact.clone(), next).await.unwrap().direct_url,
+        "old"
+    );
+    oracle::forget_sources(&state, generation, &lost);
+    resume.send(()).unwrap();
+    assert_eq!(active.await.unwrap().direct_url, "active");
+    assert_eq!(memo.resolve(usual, next).await.unwrap().direct_url, "new");
+    assert_eq!(memo.resolve(exact, next).await.unwrap().direct_url, "new");
+    assert_eq!(
+        memo.resolve(backup, next).await.unwrap().direct_url,
+        "backup"
+    );
+}
+
+#[tokio::test]
 async fn identical_plays_share_one_resolve_and_errors_are_not_memoized() {
     let memo = oracle::ResolveMemo::default();
     let calls = Arc::new(AtomicUsize::new(0));
     let key: oracle::ResolveKey = (
         Some("realdebrid".into()),
         "a".repeat(40),
-        Some(0),
-        None,
-        None,
+        velvet_plugins::FileSelector::Best(Some(0)),
         true,
         0,
     );
@@ -1056,7 +1167,13 @@ async fn identical_plays_share_one_resolve_and_errors_are_not_memoized() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let failing: oracle::ResolveKey = (None, "b".repeat(40), None, Some(1), Some(2), true, 0);
+    let failing: oracle::ResolveKey = (
+        None,
+        "b".repeat(40),
+        velvet_plugins::FileSelector::heuristic(None, Some(1), Some(2)),
+        true,
+        0,
+    );
     let attempts = Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
         let attempts = attempts.clone();
@@ -1191,7 +1308,13 @@ fn the_viewers_language_decides_which_tracks_count() {
 async fn an_abandoned_play_still_finishes_its_resolve() {
     let memo = Arc::new(oracle::ResolveMemo::default());
     let finished = Arc::new(AtomicUsize::new(0));
-    let key: oracle::ResolveKey = (None, "c".repeat(40), Some(0), None, None, true, 0);
+    let key: oracle::ResolveKey = (
+        None,
+        "c".repeat(40),
+        velvet_plugins::FileSelector::Best(Some(0)),
+        true,
+        0,
+    );
     let caller = {
         let memo = memo.clone();
         let finished = finished.clone();
@@ -1258,6 +1381,58 @@ fn a_seekhead_with_an_unusable_entry_never_proves_cues_absent() {
 }
 
 #[test]
+fn language_conflicts_only_depend_on_tracks_that_can_satisfy_the_mode() {
+    use velvet_ranker::AudioMode::{DualPreferred, Dub, Original, Sub};
+    let langs = TrackLanguages {
+        audio: Some("fr".into()),
+        original: Some("ja".into()),
+        subtitle: "en".into(),
+    };
+    let original = audio(1, "aac", 2, Some("jpn"), false);
+    let unknown = audio(2, "aac", 2, None, false);
+    let signs = sub(3, "ass", "eng", true);
+    let unknown_sub = sub(4, "srt", "und", false);
+    let check = |row: &ReleaseFactsRow, mode, required, expected| {
+        let (truth, tracks) = truth_and_language_from_facts(row, &langs, MediaKind::Anime, true);
+        assert!(!tracks.complete);
+        assert_eq!(
+            tracks.conflicts(&langs, mode, truth.has_target_audio, required, true),
+            expected,
+            "{mode:?} {required:?} {tracks:?}"
+        );
+    };
+
+    // The untagged soundtrack might be a dub. It cannot supply dialogue subtitles.
+    let mut row = row_with(&[original.clone(), unknown], &[signs]);
+    check(&row, Dub, (true, false), false);
+    check(&row, Sub, (false, false), true);
+    check(&row, DualPreferred, (true, false), false);
+    check(&row, DualPreferred, (true, true), true);
+    row.audio_tracks_json = "malformed".into();
+    check(&row, Sub, (false, false), true);
+    row.evidence = 0;
+    check(&row, Sub, (false, true), false);
+
+    // The untagged subtitle could complete the original + subtitles fallback.
+    // A French commentary cannot fulfill a request for French audio.
+    let mut row = row_with(
+        &[original, audio(2, "aac", 2, Some("fra"), true)],
+        &[unknown_sub],
+    );
+    check(&row, Original, (true, false), true);
+    check(&row, Dub, (true, false), true);
+    check(&row, Sub, (false, true), false);
+    check(&row, DualPreferred, (true, false), false);
+    row.sub_tracks_json = "malformed".into();
+    check(&row, Dub, (false, false), true);
+    row.audio_tracks_json = r#"[{"track_idx":1,"codec":"aac","lang":"ita"}]"#.into();
+    check(&row, DualPreferred, (true, false), true);
+    check(&row, Sub, (false, false), true);
+    row.evidence = 0;
+    check(&row, Dub, (true, false), false);
+}
+
+#[test]
 fn undetermined_tracks_never_prove_a_target_track_is_missing() {
     let langs = TrackLanguages {
         subtitle: "en".into(),
@@ -1317,7 +1492,9 @@ async fn a_failed_play_marks_cache_truth_unknown_and_rejects_older_positives() {
         .await
         .unwrap();
     let started = now - chrono::Duration::minutes(1);
-    oracle::invalidate_ready(&db, &["realdebrid".to_string()], &hash, started).await;
+    db.upsert_debrid_cache_states(&[oracle::play_row("realdebrid", &hash, Some(started))])
+        .await
+        .unwrap();
     let state = |rows: Vec<CacheStateRow>| rows.into_iter().map(|r| r.state).collect::<Vec<_>>();
     let fresh = db
         .fresh_debrid_cache_states(std::slice::from_ref(&hash), now)

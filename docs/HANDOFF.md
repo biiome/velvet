@@ -35,6 +35,10 @@ which `playback_id`.
   is taken at its `device_id`.
 - **Progress is fenced.** `POST /api/v1/progress` takes the usual `WatchProgress` plus
   `playback_id`, `event_seq` and `device_id`:
+  - Current players include `watched_secs` on non-Guest reports. This is cumulative active
+    viewing time for the current playback ID. Pauses, buffering and seeks add no time.
+    Release Radar uses it only after ownership and sequence checks pass. Older clients
+    omit it, so Brain estimates viewing time from consecutive progress reports.
   - A report under the current lease, from the screen that owns it, with a rising `event_seq` is
     applied: `200 {"ok":true,"applied":true}`.
   - A report under a superseded `playback_id`, or from a screen that doesn't own the lease, changes
@@ -46,8 +50,14 @@ which `playback_id`.
     yields over this. Neither reply is a 4xx, so old clients don't retry storms.
   - A `playback_id` the brain has retired, or one already leased to another viewer or screen, never
     acquires a lease.
-  - A report without a `playback_id` (older TVs, direct streams) is a legacy write. It lands only
-    when nobody holds the unit's lease, or when it comes from the screen that does.
+  - Older TVs sometimes omit `playback_id` from progress. Brain checks the reporting device
+    or LAN peer against current and retired leases across viewers. A conflicting viewer,
+    a different active playback ID or a superseded owner prevents the write.
+    An older Android TV can announce a direct stream's local UUID in its first player
+    state. Brain reserves a free unit for that viewer without recording a position.
+    If another screen owns that unit, Brain remembers the rejected UUID so a
+    reconnect or delayed stop cannot claim it for the TV’s default viewer.
+    Reconnecting cannot replace an existing lease or reset its sequence floor.
   - History import (`/api/v1/progress/batch`) skips any unit whose household lease has a newer
     receipt. The check runs inside the import's own write transaction and matches legacy
     `media_id` aliases (`tv:`, `series:`) to their canonical title.
@@ -65,25 +75,33 @@ which `playback_id`.
 
 ## 2. Tonight's audience
 
-A TV's audience is **Everyone** (the household history), a **named viewer** (their own history,
-`viewer:<name>`), or **Guest night**: nothing tonight is saved to history.
+See [Household profiles and Release Radar](PROFILES-AND-RADAR.md) for the viewer controls.
+The room can use **Everyone**, a named profile with a stable `profile_id`, or **Guest night**.
 
-- `POST /api/v1/devices/{device_id}/audience` with `{"audience":{"kind":"guest"}}`,
-  `{"kind":"viewer","name":"Sam"}` or `{"kind":"everyone"}`. The TV must be connected
-  (`409` "that TV is asleep" otherwise).
-- `device_list` carries `audience` when it isn't Everyone. A TV's audience **decays** when the TV
-  disconnects (sleeps) and at the next local 4 AM.
-- **A handoff inherits the audience.** A catch takes the TV's audience. The phone keeps it for
-  that session even past 4 AM, and stores it as `velvet.audience`. A send-back sets the TV's
-  audience to the session's.
-- Guest progress is answered `{"ok":true,"applied":false,"reason":"guest"}` and nothing is written.
-- A named viewer's progress moves only their own playhead. It never touches the household
-  history, the shelf cache or the legacy bridge, and it isn't broadcast as `watch_progress`.
-- A TV credential may set only its own room's audience (`403` otherwise).
-- Changing a TV's audience moves its `room_rev`, so a plan made before the change is stale. The
-  4 AM decay is real the moment anything reads the room: that read clears the audience, moves
-  `room_rev` and sends a fresh `device_list`. A one-minute sweep does the same for rooms nobody
-  reads.
+- `GET /api/v1/profiles?device_id=…` returns the roster, active viewer and TV default.
+  `POST /api/v1/profiles/select` checks the expected viewer and requires an idle TV.
+  A confirmed switch can request a stop first. A TV credential can select only its own room.
+- `device_list` carries the room's `audience`. A temporary selection returns to the TV's
+  default on disconnect or at the next local 4 AM. A saved profile or Guest night stays
+  active until the TV is idle if playback crosses 4 AM, including a TV paused by Catch.
+  The legacy `POST /api/v1/devices/{device_id}/audience`
+  still accepts temporary names (`viewer:<name>`). Import one explicitly to keep its progress.
+- **A handoff inherits the audience.** A catch takes the TV's viewer. The phone keeps it for
+  that session even past 4 AM. Browse follows the selected room. If the TV has switched viewers,
+  select the session's viewer there before sending playback back.
+- Guest progress can renew or end a stream reservation. It never creates a bookmark or
+  history entry. Brain retains a temporary playback ID and title-free markers derived
+  from the TV and, on open LAN, its network address. Deleting a profile also
+  leaves title-free markers for its previous TV sessions. For 12 hours, Brain rejects
+  ambiguous legacy reports even across restarts. This can include anonymous updates
+  from another client at the same address. A new, identified personal play can still
+  establish a lease.
+- A phone sends the expected `viewer_id` with `play_media`. Brain checks the room before
+  forwarding, and the TV checks it again after any pending profile switch.
+- A named viewer's progress moves only their own playhead. Personal `watch_progress` events
+  carry `viewer_id`. An absent viewer ID means Everyone.
+- Changing the viewer advances `room_rev` and makes earlier plans stale. The first read after
+  4 AM applies any reset and sends a fresh `device_list`. A one-minute sweep covers idle rooms.
 
 ## 3. Plan → Commit
 
@@ -229,7 +247,7 @@ The `direct` lane reads the MP4 sample entry: HEVC goes direct only when it is t
   - `Send to Living Room` plans a throw from 5 s back and keeps playing until the TV confirms.
     `Open in …` asks once and lists only players for this platform (Infuse on iOS and macOS, IINA
     on macOS, VLC everywhere).
-  - The room bar opens `Tonight's audience`.
+  - The room bar opens `Who’s watching?`. Older Brains retain `Tonight’s audience`.
 - **TV** (`client-tv/android`). The TV uses the brain's `playback_id` as its session id, and sends
   the wire `media_id` (an anime part's own id, not its franchise) with season and episode in
   `now_playing`. Its progress is fenced with `playback_id`, `event_seq` and

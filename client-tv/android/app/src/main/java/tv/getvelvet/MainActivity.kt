@@ -180,6 +180,7 @@ class MainActivity :
     }
 
     private var homeText: String? = null
+    private var radarHomePending = false
     private var home: JSONObject? = null
     private var searchResults: Pair<String, JSONArray>? = null
     /** Entity Hops from local recall for the query in [searchResults]. */
@@ -286,7 +287,9 @@ class MainActivity :
     private var detailNavGeneration = 0
     private var discoveryCheckGeneration = 0
     private var catalogDiscoveryGeneration = 0
-    private var playPending = false
+    private enum class PendingPlay { AUTOMATIC, MANUAL }
+    private var pendingPlay: PendingPlay? = null
+    private val playPending get() = pendingPlay != null
     private val workSpineByMediaId = HashMap<String, Map<Int, Long>>()
     private val workDetailCache = HashMap<String, JSONObject>()
     private val workSeasonEpisodesCache = HashMap<Pair<String, Int>, JSONArray>()
@@ -473,12 +476,13 @@ class MainActivity :
     private var lastPushedMediaKey = ""
 
     /** Picture › Fit / Fill per film or series for this app run (`true` = Fill). */
-    private val videoFill = VideoFitMemory()
+    private var videoFill = VideoFitMemory()
     private var lastPushedTracksJson = ""
     private var lastTrackCatalog: TrackCatalog.BuiltCatalog? = null
     private var externalSubGeneration = 0
     private var autoExternalSubsTried = false
     private var captionSettings = CaptionSettings()
+    private var viewerPlaybackPrefs: ViewerPlaybackPrefs? = null
     private var bootStartMs = 0L
     private var firstStartLogged = false
     private var firstCachedHomeLogged = false
@@ -559,7 +563,6 @@ class MainActivity :
         wrestlingEnabled = loadWrestlingEnabled()
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
-        brain.preloadCachedHome(brainUrl)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
             engine?.uploadTexture(key, art, priority)?.forEach { artwork.forget(it) } ?: art.release()
         }
@@ -691,6 +694,7 @@ class MainActivity :
 
     private fun loadCaptionSettings(): CaptionSettings {
         val prefs = preferences()
+        viewerPlaybackPrefs?.let { return it.captions(prefs.getBoolean(PREF_REDUCED_MOTION, false)) }
         return CaptionSettings(
             style = CaptionStyle.fromWire(prefs.getString(PREF_SUB_STYLE, null)) ?: CaptionStyle.MINIMAL,
             color = CaptionColor.fromWire(prefs.getString(PREF_SUB_COLOR, null)) ?: CaptionColor.WHITE,
@@ -713,7 +717,14 @@ class MainActivity :
 
     /** Persists [settings] and makes them the in-memory source of truth ([captionSettings]). */
     private fun saveCaptionSettings(settings: CaptionSettings) {
+        if (captionSettings.language != settings.language) onPlaybackPolicyChanged()
         captionSettings = settings
+        viewerPlaybackPrefs?.let {
+            preferences().edit().putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion).apply()
+            it.change(settings)
+            sendViewerPreferences(it)
+            return
+        }
         preferences().edit()
             .putString(PREF_SUB_STYLE, settings.style.wire)
             .putString(PREF_SUB_COLOR, settings.color.wire)
@@ -755,7 +766,7 @@ class MainActivity :
         } else {
             prefs.getBoolean(PREF_ADAPTIVE_COLOR, false)
         }
-        return PlaybackSettings(
+        val device = PlaybackSettings(
             audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
                 ?: AudioOutputSetting.AUTO,
             volumeLeveling = prefs.getBoolean(PREF_VOLUME_LEVELING, false),
@@ -773,25 +784,33 @@ class MainActivity :
             adaptiveColor = adaptiveColor,
             hideWatched = prefs.getBoolean(PREF_HIDE_WATCHED, false),
         )
+        return viewerPlaybackPrefs?.playback(device) ?: device
     }
 
     private fun savePlaybackSettings(settings: PlaybackSettings) {
+        if (loadPlaybackSettings().audioLang != settings.audioLang) onPlaybackPolicyChanged()
         val editor = preferences().edit()
-            .putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
-            .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
-            .putBoolean(PREF_AUDIO_LANG_DEFAULT_V2, true)
-            .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
             .putBoolean(PREF_TRAILER_SOUND, settings.trailerSound)
-            .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
-            .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
             .putBoolean(PREF_MATCH_FRAME_RATE, settings.matchFrameRate)
-            .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
             .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
             .putBoolean(PREF_HIDE_WATCHED, settings.hideWatched)
+        val personal = viewerPlaybackPrefs
+        if (personal == null) {
+            editor.putBoolean(PREF_VOLUME_LEVELING, settings.volumeLeveling)
+                .putString(PREF_AUDIO_LANG, settings.audioLang.wire)
+                .putBoolean(PREF_AUDIO_LANG_DEFAULT_V2, true)
+                .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
+                .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
+                .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
+                .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
+        } else {
+            personal.change(settings)
+            sendViewerPreferences(personal)
+        }
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -799,6 +818,63 @@ class MainActivity :
             editor.putString(PREF_AUDIO_OUTPUT, audioOverride)
         }
         editor.apply()
+    }
+
+    private fun syncViewerPlaybackPrefs() {
+        val scope = brain.viewer ?: return
+        if (scope.profileId != null) {
+            val household = scope.viewerId == ViewerScope.HOUSEHOLD
+            // onViewerLeaving clears the old viewer. A same-room reconnect may keep using
+            // its settings while we reconcile any write whose acknowledgement was lost.
+            val keep = viewerPlaybackPrefs != null || household
+            viewerPlaybackPrefs = ViewerPlaybackPrefs(
+                if (keep) loadPlaybackSettings() else PlaybackSettings(),
+                if (keep) loadCaptionSettings() else CaptionSettings(),
+                scope.guest,
+            )
+            brain.getPlaybackPrefs { result -> result.onSuccess(::adoptViewerPreferences) }
+        } else {
+            viewerPlaybackPrefs = null
+        }
+        applyViewerPreferences()
+    }
+
+    private fun sendViewerPreferences(prefs: ViewerPlaybackPrefs) {
+        val patch = prefs.nextPatch() ?: return
+        brain.postPlaybackPrefs(patch) { result ->
+            if (prefs !== viewerPlaybackPrefs) return@postPlaybackPrefs
+            val before = prefs.effectiveLanguages
+            val usedLocale = prefs.deviceAudioConfirmed
+            prefs.finish(patch, result.getOrNull())
+            if (before != prefs.effectiveLanguages || usedLocale != prefs.deviceAudioConfirmed) onPlaybackPolicyChanged()
+            applyViewerPreferences()
+            sendViewerPreferences(prefs)
+        }
+    }
+
+    private fun adoptViewerPreferences(reply: JSONObject) {
+        val prefs = viewerPlaybackPrefs ?: return
+        val before = prefs.effectiveLanguages.takeIf { prefs.hasReply }
+        prefs.adopt(reply)
+        if (before != null && before != prefs.effectiveLanguages) onPlaybackPolicyChanged()
+        applyViewerPreferences()
+    }
+
+    private fun applyViewerPreferences() {
+        val pb = loadPlaybackSettings()
+        val sub = loadCaptionSettings()
+        captionSettings = sub
+        seekStepSecs = pb.seekStep.secs.toDouble()
+        skipSegmentsMode = pb.skipSegments
+        subtitles.setSettings(sub)
+        playback.updateTrackPreferences(
+            volumeLeveling = pb.volumeLeveling,
+            audioLang = pb.audioLang,
+            subtitleDefaultMode = sub.defaultMode,
+            subtitleLang = sub.language,
+        )
+        playback.setForcedOverlayEnabled(sub.translateForeign)
+        syncSettingsToEngine()
     }
 
     private fun loadNavSound(): NavSound =
@@ -1495,52 +1571,77 @@ class MainActivity :
         }
     }
 
-    private fun switchBrain(next: String, notice: String? = "Brain: $next") {
-        enrollmentDialog?.dismiss()
-        brainUrlDialog?.dismiss()
+    override fun onViewerLeaving() {
+        select.reset()
         stopEverything()
-        brainUrl = next
-        // Nothing from the old brain may survive into the new one.
-        saveLightsOutRev(0L)
-        preferences().edit().remove(PREF_LIGHTS_OUT_SYNCED).remove(PREF_WRESTLING_ENABLED).apply()
-        wrestlingEnabled = false
-        wrestlingRev = 0L
-        wrestlingCategories = null
-        wrestlingDiscoveryGeneration++
-        lastDiscoveryJson = null
+        clearPlaybackQueueOverlay()
+        resetSubtitleSync()
+        externalSubGeneration++
+        lastTrackCatalog = null
+        lastPushedTracksJson = ""
+        yielded.clear()
+        originalTimingFiles.clear()
+        videoFill = VideoFitMemory()
+        forcedWatchedSession = null
+        lastPushedMediaKey = ""
+        lastDeviceStateKey = ""
+        trackNote = null
+        trackNoteUntil = 0L
+        hideNotice.run()
+        viewerPlaybackPrefs = null
+        radarHomePending = false
         homeText = null
         home = null
         searchResults = null
+        searchEntities = null
+        pendingInitialArtPlan = null
         sources = null
+        inFlightFeedKey = null
         mediaIndex.clear()
         browsedItems.clear()
+        recentSelfRemovals.clear()
         workSpineByMediaId.clear()
         workDetailCache.clear()
         workSeasonEpisodesCache.clear()
         episodeProgress.clear()
         responses.clear()
         recentFocusPrefetchAtMs.clear()
-        cancelFocusPrefetch()
         resetHistoryInFlight()
         shownSeries = null
+        wallGeneration++
         seriesRefreshGeneration++
         detailNavGeneration++
-        discoveryCheckGeneration++
-        catalogDiscoveryGeneration++
-        animeDiscoveryPending = false
+        interruptPendingDiscovery()
         discoveryLoaded = false
         baseDiscoveryRaw = null
-        animeDiscoveryPending = false
         animeDiscoveryInterrupted = false
+        lastDiscoveryJson = null
+        wrestlingDiscoveryGeneration++
+        wrestlingCategories = null
         feedGeneration++
         feedAppendGeneration++
         seriesGeneration++
         seasonGeneration++
+        artwork.reset(brainUrl)
         engine?.setDiscoveryJson(JSONObject().put("categories", JSONArray()).toString())
         engine?.setHomeJson(JSONObject().put("brain_name", "").put("rails", JSONArray()).toString())
+        updateFallback { it.copy(library = null, playback = null) }
+        syncPlayback()
+    }
+
+    private fun switchBrain(next: String, notice: String? = "Brain: $next") {
+        enrollmentDialog?.dismiss()
+        brainUrlDialog?.dismiss()
+        onViewerLeaving()
+        brainUrl = next
+        saveLightsOutRev(0L)
+        preferences().edit().remove(PREF_LIGHTS_OUT_SYNCED).remove(PREF_WRESTLING_ENABLED).apply()
+        wrestlingEnabled = false
+        wrestlingRev = 0L
+        engine?.setHistoryActionJson(ViewerProfiles.failure(reset = true), viewerChanged = true)
         engine?.setPairingJson("{}")
         lastBrainStatus = null
-        syncSettingsToEngine()
+        applyViewerPreferences()
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         brainReachable = false
         brainFailed = false
@@ -1756,7 +1857,7 @@ class MainActivity :
                 fallbackSeek.commit()
                 playback.pause()
             }
-            RemoteKey.STOP -> if (firstDown) stopEverything()
+            RemoteKey.STOP -> if (firstDown) stopRequested()
             // Taps climb the progressive skip ladder; holding scrubs steadily (throttled by SCRUB_REPEAT_STRIDE).
             RemoteKey.FAST_FORWARD -> if (down) {
                 if (event.repeatCount == 0 || event.repeatCount % SCRUB_REPEAT_STRIDE == 0) {
@@ -1913,6 +2014,12 @@ class MainActivity :
         lastInputAt = SystemClock.elapsedRealtime()
     }
 
+    private fun stopRequested() {
+        // Unlike leaving the old viewer, an explicit Stop cancels the incoming Play too.
+        brain.pendingRoomPlay.cancel()
+        stopEverything()
+    }
+
     private fun stopEverything() {
         playbackSessionId = ""
         fallbackSeek.reset()
@@ -1981,7 +2088,7 @@ class MainActivity :
     }
 
     private fun finishPendingPlay() {
-        playPending = false
+        pendingPlay = null
         episodeAdvanceTarget = null
         replacingEpisodePlayback = false
         forcedWatchedSession = null
@@ -2165,7 +2272,9 @@ class MainActivity :
                 )
             }
             is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
-            is EngineCommand.PlayNextEpisode -> if (command.binge && (playbackSessionId.isEmpty() || command.playbackId != playbackSessionId)) {
+            is EngineCommand.PlayNextEpisode -> if (
+                playbackSessionId.isEmpty() || (command.binge || command.playbackId != null) && command.playbackId != playbackSessionId
+            ) {
                 // A binge pressed on an item that is no longer the live one (a queued duplicate
                 // after the successor started): acting on it would mark the successor watched
                 // and restart it, so it is dropped outright. Ids are never logged.
@@ -2220,12 +2329,14 @@ class MainActivity :
             is EngineCommand.RestoreHistory -> restoreHistory(command)
             is EngineCommand.MarkWatched -> markWatched(command)
             is EngineCommand.SetSaved -> setSaved(command)
+            is EngineCommand.SelectProfile -> brain.selectProfile(command)
+            is EngineCommand.SetRadar -> brain.setRadar(command)
             is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
             is EngineCommand.OpenConnection -> openConnection(command)
             is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
             is EngineCommand.SetWrestlingEnabled -> setWrestlingEnabledFromTv(command.enabled)
             is EngineCommand.SetVideoFit -> setVideoFitFromTv(command.fill)
-            EngineCommand.StopPlayback -> stopEverything()
+            EngineCommand.StopPlayback -> stopRequested()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
     }
@@ -2357,12 +2468,21 @@ class MainActivity :
         this.home = home
         val rails = home.optJSONArray("rails")?.objects().orEmpty()
         val items = rails.flatMap { it.optJSONArray("items")?.objects().orEmpty() }
+        if (!cached) episodeProgress.rememberArrivals(rails, home.str("generated_at"), progressGate)
         // Continue Watching comes first and carries progress; later duplicates must not erase it.
         mediaIndex.clear()
         for (item in items + searchResults?.second?.objects().orEmpty() + browsedItems.values) {
             val id = item.str("id") ?: continue
             val known = mediaIndex[id]
-            if (known == null || (known.isNull("progress") && !item.isNull("progress"))) mediaIndex[id] = item
+            if (known == null || (known.isNull("progress") && !item.isNull("progress"))) {
+                mediaIndex[id] = item
+            } else if (known.longOrNull("work_id")?.takeIf { it > 0L } == null &&
+                item.longOrNull("work_id")?.takeIf { it > 0L } != null &&
+                MediaIds.isNativeWork(id)
+            ) {
+                // A duplicate arrival can supply the part's identity without replacing Continue Watching.
+                known.put("work_id", item.get("work_id"))
+            }
         }
         // Retry discovery when the home catalog refreshes.
         if (!cached && !discoveryLoaded) loadDiscovery()
@@ -2418,9 +2538,34 @@ class MainActivity :
         if (preferences().getBoolean(PREF_BRAIN_REPIN, false)) {
             preferences().edit().remove(PREF_BRAIN_REPIN).apply()
         }
-        // Every verified (re)connect revalidates; loadDiscovery() applies only a changed catalog.
+        syncViewerPlaybackPrefs()
+        syncHouseholdPrefs()
+        syncWrestlingSettings()
         loadDiscovery()
         scheduleBrainUpdateCheck()
+    }
+
+    override fun onProfiles(json: String, viewerChanged: Boolean) {
+        engine?.setHistoryActionJson(json, viewerChanged)
+    }
+
+    override fun onPlaybackPolicyChanged() {
+        playbackQueue?.forgetPreResolved()
+        // An unrelated rename also broadcasts profiles_changed. A named source or explicit
+        // picker choice already retired automatic fallbacks and pins when it started. Keep
+        // its request (including an adopted Prepare Play) until a real switch or cancellation.
+        if (pendingPlay == PendingPlay.MANUAL) {
+            cancelPreparePlay()
+            return
+        }
+        clearPreparedPlay()
+        val pending = playPending
+        cancelPendingPlay()
+        if (pending) closeResumePromptOverlay()
+    }
+
+    override fun onRadar(json: String) {
+        engine?.setHistoryActionJson(json)
     }
 
     // ---- Manual Brain address (Settings › Remote & Brain › Brain address) ----------------
@@ -2660,12 +2805,14 @@ class MainActivity :
     override fun onRemoteConnected() {
         lastDeviceStateKey = ""
         syncPlayback()
-        syncHouseholdPrefs()
-        syncWrestlingSettings()
     }
 
     override fun onRemoteCommand(command: RemoteCommand) {
+        if (brain.pendingRoomPlay.hold(command)) return
+        if (!command.acceptedFor(brain.viewer)) return
         when (command) {
+            RemoteCommand.ProfilesChanged -> brain.onProfilesChanged()
+            is RemoteCommand.DeviceAudience -> brain.onDeviceAudience(command)
             is RemoteCommand.Dpad -> onInput(command.action, command.repeat)
             // A native franchise id with a season past the first names a spine part (a plan's
             // "season 2" of the work); a part's own wire id always comes with season 1.
@@ -2686,10 +2833,18 @@ class MainActivity :
             is RemoteCommand.SkipSegment -> remoteSkipSegment(command)
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
             is RemoteCommand.SavedChanged -> handleExternalSavedChanged(command)
+            is RemoteCommand.RadarChanged -> {
+                if (brain.viewer?.canMonitor != true) return
+                // Home includes Radar. During playback keep the detail state current and defer
+                // the larger rail refresh until browsing resumes, coalescing later changes.
+                radarHomePending = playPending || playback.mode == VelvetPlaybackController.Mode.MEDIA
+                if (radarHomePending) brain.refreshRadar() else brain.refreshHome()
+            }
             is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
             is RemoteCommand.WatchedChanged -> onWatchedChanged(command)
             is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
+            is RemoteCommand.PlaybackPrefs -> adoptViewerPreferences(command.prefs)
             is RemoteCommand.WrestlingPrefs -> adoptWrestlingEnabled(command.enabled, command.rev)
             is RemoteCommand.Control -> {
                 touchOsd()
@@ -2798,7 +2953,14 @@ class MainActivity :
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
-        if (event.scope == "season") episodeProgress.forget(tmdbId)
+        if (event.scope == "season") {
+            if (MediaIds.isNativeWork(event.mediaId)) {
+                val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
+                episodeProgress.forgetWork(event.mediaId, workId)
+            } else {
+                episodeProgress.forget(tmdbId)
+            }
+        }
         val snapshot = playback.snapshot()
         if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
         brain.refreshHome()
@@ -2945,18 +3107,30 @@ class MainActivity :
         artPlanForHit: (JSONObject) -> List<ArtRequest>,
         done: (Result<VelvetBrainClient.ParsedPayload>) -> Unit,
     ) {
-        if (key == null) return fetch(done)
-        val hit = responses.get(key)
+        val hit = key?.let(responses::get)
         if (hit != null) {
             val json = JSONObject(hit)
             return done(Result.success(VelvetBrainClient.ParsedPayload(hit, json, artPlanForHit(json))))
         }
-        val asked = responses.revision
-        fetch { result ->
-            // Before [done], which edits the parsed object.
-            result.onSuccess { payload -> titles(payload)?.let { responses.put(key, payload.raw, it, asked) } }
-            done(result)
+        val owner = brain.viewer
+        fun read() {
+            val asked = responses.revision
+            val saved = brain.savedRevision
+            fetch { result ->
+                if (owner !== brain.viewer) return@fetch
+                // A stale raw page would undo a Saved change in Zig even if the cache refused
+                // to keep it. Re-read once per change, including uncached Saved pages.
+                if (saved != brain.savedRevision) {
+                    read()
+                    return@fetch
+                }
+                if (key != null) result.onSuccess { payload ->
+                    titles(payload)?.let { responses.put(key, payload.raw, it, asked) }
+                }
+                done(result)
+            }
         }
+        read()
     }
 
     /** Only an answer with something in it: an empty one should be asked for again. */
@@ -2978,6 +3152,7 @@ class MainActivity :
     }
 
     private fun loadFeed(command: EngineCommand.LoadFeed) {
+        if (!command.append && command.feed.startsWith("saved_")) brain.refreshRadar()
         if (!command.append) detailNavGeneration++
         // A new feed also orphans the old one's next page. An append never orphans a first page.
         val appendGeneration = ++feedAppendGeneration
@@ -3140,11 +3315,11 @@ class MainActivity :
                             .put("season", targetSeason)
                             .put("episode", targetEpisode),
                     )
-                    return bound.copy(item = updated)
+                    return episodeProgress.apply(bound.copy(item = updated))
                 }
             }
         }
-        return bound
+        return episodeProgress.apply(bound)
     }
 
     private fun workTitles(requestedId: String, body: JSONObject): Set<String>? {
@@ -3549,7 +3724,7 @@ class MainActivity :
         brain.postMarkWatched(wireCommand, wireCommand.workId) { result ->
             if (generation != historyGeneration) return@postMarkWatched
             result.onSuccess {
-                applyLocalMark(command)
+                applyLocalMark(command, wireCommand)
                 engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = true))
             }.onFailure { err ->
                 Log.w(TAG, "Mark watched (${command.scope}) failed for ${command.mediaId}: ${err.message}")
@@ -3574,7 +3749,9 @@ class MainActivity :
         brain.postSetSaved(command) { result ->
             if (generation != historyGeneration) return@postSetSaved
             result.onSuccess {
+                updateSaved(command.mediaId, command.saved)
                 engine?.setHistoryActionJson(EnginePayloads.setSavedResult(command, ok = true))
+                brain.refreshRadar()
             }.onFailure { err ->
                 Log.w(TAG, "Set saved (${command.saved}) failed for ${command.mediaId}: ${err.message}")
                 engine?.setHistoryActionJson(EnginePayloads.setSavedResult(command, ok = false))
@@ -3584,11 +3761,37 @@ class MainActivity :
     }
 
     private fun handleExternalSavedChanged(command: RemoteCommand.SavedChanged) {
+        updateSaved(command.mediaId, command.saved)
         engine?.setHistoryActionJson(EnginePayloads.externalSavedChanged(command.mediaId, command.saved))
+        brain.refreshRadar()
+    }
+
+    override fun onRadarSaved(mediaId: String) = updateSaved(mediaId, true)
+
+    private fun updateSaved(mediaId: String, saved: Boolean) {
+        seriesRefreshGeneration++
+        cancelFocusPrefetch()
+        val search = searchResults?.second?.objects().orEmpty()
+        val target = LocalHistoryCleaner.resolveTarget(mediaId, mediaIndex, browsedItems, search)
+        responses.invalidate(target.titleTag)
+        fun patch(item: JSONObject, key: String? = null) {
+            if (LocalHistoryCleaner.matchesSavedItem(key, item, target)) item.put("saved", saved)
+        }
+        mediaIndex.forEach { (key, item) -> patch(item, key) }
+        browsedItems.forEach { (key, item) -> patch(item, key) }
+        search.forEach { patch(it) }
+        workDetailCache.forEach { (key, detail) -> detail.optJSONObject("item")?.let { patch(it, key) } }
+        home?.let { catalog ->
+            catalog.optJSONArray("rails")?.objects()?.forEach { rail ->
+                rail.optJSONArray("items")?.objects()?.forEach { patch(it) }
+            }
+            homeText = catalog.toString()
+        }
+        brain.onSavedChanged(homeText)
     }
 
     /** Local indexes follow a confirmed mark so a later Play / Resume never sees stale progress. */
-    private fun applyLocalMark(command: EngineCommand.MarkWatched) {
+    private fun applyLocalMark(command: EngineCommand.MarkWatched, wire: EngineCommand.MarkWatched) {
         val echo = JSONObject()
             .put("percent", if (command.watched) 100.0 else 0.0)
             .put("position_secs", 0.0)
@@ -3601,6 +3804,10 @@ class MainActivity :
                 echo.put("season", command.season).put("episode", command.episode)
                 episodeProgress.remember(tmdbId, command.season, command.episode, echo)
                 if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
+                    if (wire.episode != null) {
+                        val report = JSONObject(echo.toString()).put("season", 1)
+                        episodeProgress.rememberWork(wire.mediaId, wire.workId, wire.episode, report)
+                    }
                     workSeasonEpisodesCache[command.mediaId to command.season]
                         ?.objects()
                         ?.firstOrNull { it.optInt("episode", -1) == command.episode }
@@ -3608,7 +3815,8 @@ class MainActivity :
                 }
             }
             // The Brain just rewrote the whole season; its next answer is the truth.
-            else -> episodeProgress.forget(tmdbId)
+            else -> if (MediaIds.isNativeWork(wire.mediaId)) episodeProgress.forgetWork(wire.mediaId, wire.workId)
+                else episodeProgress.forget(tmdbId)
         }
         responses.invalidate(ResponseCache.titleTag(command.kind, tmdbId, command.mediaId))
     }
@@ -3710,6 +3918,21 @@ class MainActivity :
         }
     }
 
+    private fun PlayContext.tvResolveRequest(): JSONObject {
+        // Stored profiles and per-work overrides are authoritative on the Brain. Sending local
+        // settings (including a locale-derived subtitle language) would silently override them.
+        val locale = java.util.Locale.getDefault().language
+        if (brain.viewer?.hasStoredProfile == true) {
+            // Only a confirmed Device default explicitly delegates the language to this TV.
+            val audio = locale.takeIf { viewerPlaybackPrefs?.deviceAudioConfirmed == true }
+            return resolveRequest(profile.deviceId, preferredAudioLang = audio)
+        }
+        val audio = loadPlaybackSettings().audioLang.takeUnless { it == AudioLanguagePref.ORIGINAL }
+            ?.preferredLanguages(locale, originalLanguage)?.firstOrNull()
+        val subtitle = captionSettings.language.preferredLanguages(locale).firstOrNull()
+        return resolveRequest(profile.deviceId, audio, subtitle)
+    }
+
     private fun resolveContext(
         context: PlayContext,
         requestId: Int?,
@@ -3721,16 +3944,6 @@ class MainActivity :
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
-        val pbPrefs = loadPlaybackSettings()
-        val localeLang = java.util.Locale.getDefault().language
-        // In Original mode, leave preferred_audio_lang unset so Brain ranks using authoritative
-        // hydrated/catalog original_language rather than a sparse client guess.
-        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
-            null
-        } else {
-            pbPrefs.audioLang.preferredLanguages(localeLang, context.originalLanguage).firstOrNull()
-        }
-        val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val resumeSecs = if (!unsolicited && !overVideo) context.resumeSecs().takeIf { it > 0.0 } else null
         val progress = if (resumeSecs != null) context.item?.optJSONObject("progress") else null
@@ -3754,14 +3967,14 @@ class MainActivity :
             percent = percent,
         )
         val call = brain.resolveStreams(
-            context.resolveRequest(profile.deviceId, prefAudio, prefSub),
+            context.tvResolveRequest(),
             engineMeta,
             prefetch = prefetch,
         ) { result ->
             if (!isCurrent()) return@resolveStreams
             result
                 .onSuccess { resolved ->
-                    val enriched = context.withOriginalLanguage(resolved.json.str("original_language"))
+                    val enriched = context.withResolveResponse(resolved.json)
                     done(resolveId, enriched, resolved)
                 }
                 .onFailure { failed(it.message ?: "unknown error") }
@@ -3800,8 +4013,8 @@ class MainActivity :
                     attach(resolveId, ctx, resolved)
                 } else {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
-                    resolved.json.optJSONArray("candidates")?.optJSONObject(0)?.let { top ->
-                        playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"))
+                    resolved.json.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)?.let { top ->
+                        playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"), brain.viewer)
                     }
                     Unit
                 }
@@ -3873,7 +4086,7 @@ class MainActivity :
         cancelPending(closeEnginePicker = !fromEngine, preservePrepared = preservePrepared)
         val generation = playGeneration
         val isCurrent = { generation == playGeneration }
-        playPending = true
+        pendingPlay = if (streamId == null) PendingPlay.AUTOMATIC else PendingPlay.MANUAL
         if (markPreviousEpisodeWatched != null) {
             episodeAdvanceTarget = key
             replacingEpisodePlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA
@@ -3996,8 +4209,7 @@ class MainActivity :
             StreamPayloads.findCandidate(response, null, streamId)
         } else {
             val primary = response.optJSONObject("auto_play")?.takeIf(StreamPayloads::isAutoPlayEligible)
-            val all = response.optJSONArray("candidates")?.objects().orEmpty()
-            for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, all, MAX_AUTO_FALLBACKS)) {
+            for (cand in StreamPayloads.selectAutoPlayFallbacks(primary, response, MAX_AUTO_FALLBACKS)) {
                 autoPlayFallbacks.addLast(cand)
             }
             autoPlayContext = context
@@ -4015,7 +4227,6 @@ class MainActivity :
                 generation,
                 startSecs,
                 pin = confirmingPin,
-                manualChoice = streamId != null,
                 pickerJson = resolved.engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
@@ -4197,7 +4408,8 @@ class MainActivity :
             showNotice("That source is no longer available")
             return
         }
-        val context = resolved?.context?.takeIf { candidate != null } ?: playback.session?.context
+        val context = resolved?.context?.takeIf { candidate != null }?.let(episodeProgress::apply)
+            ?: playback.session?.context
         val initialStart = resolved?.initialStartSecs?.takeIf { candidate != null }
         if (initialStart != null) sources = resolved.copy(initialStartSecs = null)
         cancelPending(closeEnginePicker = false)
@@ -4228,15 +4440,17 @@ class MainActivity :
             else -> 0.0
         }
 
-        if (candidate != null && context != null) {
-            playPending = true
+        val launch = candidate ?: command.url.takeIf {
+            brain.viewer?.profileId != null && BrainUrls.isHttp(it)
+        }?.let { JSONObject().put("direct_url", it) }
+        if (launch != null && context != null) {
+            pendingPlay = PendingPlay.MANUAL
             playCandidate(
-                candidate,
+                launch,
                 context,
                 generation,
                 startAt,
                 badge = command.badge,
-                manualChoice = true,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 protectedSkipOffsetSecs = protectedSkipOffsetSecs,
             )
@@ -4266,7 +4480,6 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
         pin: CreditsPin? = null,
         pickerJson: String = "",
-        manualChoice: Boolean = false,
     ) {
         fun start(
             url: String,
@@ -4306,7 +4519,9 @@ class MainActivity :
         }
 
         val direct = candidate.str("direct_url")?.takeIf { BrainUrls.isHttp(it) }
-        if (direct != null) {
+        // A profile-aware Brain registers direct sources too. The returned playback id fences
+        // progress against future viewer switches and the lease keeps the stream alive.
+        if (direct != null && brain.viewer?.profileId == null) {
             brainPlayReplyAtMs = SystemClock.elapsedRealtime()
             start(direct)
             return
@@ -4316,8 +4531,8 @@ class MainActivity :
         val candFileIdx = candidate.intOrNull("file_idx")
         // Pre-show SurfaceView and kick off background disk-capsule read in parallel with Brain RTT.
         playback.preShowVideoSurface()
-        playback.prefetchCapsuleAsync(candInfoHash, candFileIdx)
-        val ignitionHints = playback.peekPlayHints(candInfoHash, candFileIdx, startAtSecs)
+        playback.prefetchCapsuleAsync(candInfoHash, candFileIdx, brain.viewer)
+        val ignitionHints = playback.peekPlayHints(candInfoHash, candFileIdx, startAtSecs, brain.viewer)
         val confirming = pin?.takeIf {
             it.remainingMs() > 0 && it.scope.file == PinFileKey.automatic(candidate) &&
                 it.scope.target == PinTarget.from(context)
@@ -4330,7 +4545,7 @@ class MainActivity :
                 startSecs = startAtSecs,
                 skipHeadBytes = ignitionHints.skipHeadBytes,
                 resumeByteOffset = ignitionHints.resumeByteOffset,
-                manualChoice = manualChoice,
+                manualChoice = pendingPlay == PendingPlay.MANUAL,
             ).apply {
                 if (confirming != null) {
                     if (!SeasonPlayback.bound(candidate)) remove("season_choice")
@@ -4361,7 +4576,14 @@ class MainActivity :
             }
             // Even an unbound learning offer can become stale after an account
             // change. No other source from that list may spend a playback grab.
-            val conflict = (result.exceptionOrNull() as? BrainHttpFailure)?.code == "PIN_CONFLICT"
+            val failure = result.exceptionOrNull() as? BrainHttpFailure
+            if (failure?.profileConflict == "profile_changed") {
+                // A room change invalidates the entire resolve list, including direct fallbacks.
+                cancelPendingPlay()
+                closeResumePromptOverlay()
+                return@playStream
+            }
+            val conflict = failure?.code == "PIN_CONFLICT"
             if (conflict || ((confirming != null || bound) && (url == null || invalidBinding))) {
                 // An ambiguous commit must not re-roll another file or acquire another playhead.
                 lease?.release(brain::releasePlaybackLease)
@@ -4429,7 +4651,7 @@ class MainActivity :
         val next = autoPlayFallbacks.removeFirstOrNull() ?: return false
         val startSecs = autoFallbackPosition.startSecs
         Log.i(TAG, "Auto-falling back to next ranked stream ${next.str("id")} for ${context.title}")
-        playPending = true
+        pendingPlay = PendingPlay.AUTOMATIC
         if (!resumePromptOpen) showNotice("Trying next source…", persist = true)
         playCandidate(
             next,
@@ -4448,6 +4670,7 @@ class MainActivity :
         startAtSecs: Double,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ): Boolean {
+        session.viewer = brain.viewer
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
         if (!resumed || !startOrAdopt(session, startAtSecs)) {
             session.lease?.release(brain::releasePlaybackLease)
@@ -4555,8 +4778,9 @@ class MainActivity :
         prepareToFirstFrameMs: Long,
         stageSummary: String,
     ) {
+        val session = playback.session
         main.post {
-            if (isDestroyed) return@post
+            if (isDestroyed || session !== playback.session) return@post
             flushDeferredChapterProbe()
             val nowMs = SystemClock.elapsedRealtime()
             val clickMs = playClickAtMs
@@ -5191,10 +5415,14 @@ class MainActivity :
 
     private fun markPlayingEpisodeWatched(mediaId: String) {
         val active = playback.session ?: return
+        if (active.viewer?.guest == true) return
         val context = active.context ?: return
         if (MediaIds.normalize(context.mediaId) != MediaIds.normalize(mediaId)) return
 
         val snap = playback.snapshot()
+        // Mark the requested episode now. Its final report will include
+        // any additional viewing while the successor is opening.
+        playback.watchedForOutcome(SystemClock.elapsedRealtime(), active)
         forcedWatchedSession = active
         reportProgress(
             active,
@@ -5305,14 +5533,6 @@ class MainActivity :
         queue.markPreResolveInFlight(nxt.season, nxt.episode)
         val requestedAtMs = SystemClock.elapsedRealtime()
         val ctx = episodeProgress.apply(queue.buildContextFor(nxt.season, nxt.episode))
-        val pbPrefs = loadPlaybackSettings()
-        val localeLang = java.util.Locale.getDefault().language
-        val prefAudio = if (pbPrefs.audioLang == AudioLanguagePref.ORIGINAL) {
-            null
-        } else {
-            pbPrefs.audioLang.preferredLanguages(localeLang, ctx.originalLanguage).firstOrNull()
-        }
-        val prefSub = captionSettings.language.preferredLanguages(localeLang).firstOrNull()
         val resolveId = ++nextResolveId
         val engineMeta = StreamPayloads.EngineMeta(
             mediaId = ctx.mediaId,
@@ -5323,10 +5543,10 @@ class MainActivity :
             resolveId = resolveId,
             unsolicited = true,
         )
-        brain.resolveStreams(ctx.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
+        brain.resolveStreams(ctx.tvResolveRequest(), engineMeta) { result ->
             if (gen != playbackQueueGeneration || playbackQueue !== queue || printGen != queue.printGeneration) return@resolveStreams
             result.onSuccess { resolved ->
-                val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
+                val enriched = ctx.withResolveResponse(resolved.json)
                 queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId, requestedAtMs)
                 pushPlaybackQueueJson(queue, playback.snapshot().durationSecs.takeIf { it > 0.0 } ?: snapshot.durationSecs)
                 prefetchNextSegments(queue, nxt.season, nxt.episode, resolved, gen)
@@ -5505,7 +5725,9 @@ class MainActivity :
 
     /** The synced sidecar just loaded, so its timing decision is frozen: ask now rather than wait out the interval. */
     override fun onExternalSubtitleLoaded(catalogId: String) {
+        val session = playback.session
         main.post {
+            if (session == null || session !== playback.session) return@post
             val loadedSyncId = playback.externalTrack(catalogId)?.syncId
             val activeSyncId = lastTrackCatalog?.subtitleTracks
                 ?.firstOrNull { it.selected && it.external }
@@ -5574,7 +5796,7 @@ class MainActivity :
         playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
 
         val localeLang = java.util.Locale.getDefault().language
-        val langs = captionSettings.language.preferredLanguages(localeLang)
+        val langs = context.subtitleLanguages(captionSettings.language, localeLang)
             .mapNotNull { TrackCatalog.baseLanguage(it) }
             .ifEmpty { listOf("en") }
             .distinct()
@@ -5669,6 +5891,10 @@ class MainActivity :
         main.post { syncPlayback() }
     }
 
+    /** Unscoped sessions are only valid for an older Brain, never for a named profile. */
+    private fun owns(session: VelvetPlaybackController.Session): Boolean =
+        session.viewer?.let { it === brain.viewer } ?: (brain.viewer?.profileId == null)
+
     override fun onMediaClosing(
         session: VelvetPlaybackController.Session,
         positionSecs: Double,
@@ -5676,6 +5902,7 @@ class MainActivity :
         ended: Boolean,
         firstFrameRendered: Boolean,
     ) {
+        if (!owns(session)) return
         discardStage()
         session.lease?.release(brain::releasePlaybackLease)
         // The engine drops its geometry when playback stops; keep the sticky copy in step.
@@ -5692,13 +5919,16 @@ class MainActivity :
         resetPlaybackInfo()
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
-        if (ended || (firstFrameRendered && !wasForcedWatched)) {
-            reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended, playbackStopped = true)
+        if (session.viewer?.guest == true || ended || firstFrameRendered || wasForcedWatched) {
+            reportProgress(
+                session, positionSecs, durationSecs, ended, refreshAfter = true,
+                forceWatched = ended || wasForcedWatched, playbackStopped = true,
+            )
         }
         val queue = playbackQueue
         if (ended && queue != null) {
             queue.ended = true
-            queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
+            if (session.viewer?.guest != true) queue.markEpisodeWatchedLocal(queue.currentSeason, queue.currentEpisode)
             playbackOverlayPostEpisode = true
             engine?.setPlaybackOverlayNeedsArt(true)
             artwork.setPaused(false)
@@ -5775,7 +6005,7 @@ class MainActivity :
         watchedSecs: Double? = null,
         durationSecs: Double? = null,
     ) {
-        if (playbackOutcomeReported || session == null) return
+        if (playbackOutcomeReported || session == null || !owns(session) || session.viewer?.guest == true) return
         val playbackId = session.brainPlaybackId
         val infoHash = session.infoHash
         if (playbackId.isNullOrBlank() && infoHash.isNullOrBlank()) return
@@ -5784,6 +6014,7 @@ class MainActivity :
         val body = JSONObject()
             .put("result", result)
             .put("device_id", profile.deviceId)
+        session.viewer?.profileId?.let { body.put("viewer_id", it) }
         if (!playbackId.isNullOrBlank()) body.put("playback_id", playbackId)
         session.lease?.let { body.put("lease_id", it.id) }
         if (!infoHash.isNullOrBlank()) body.put("info_hash", infoHash)
@@ -5810,6 +6041,7 @@ class MainActivity :
         failedSession: VelvetPlaybackController.Session?,
         errorCode: Int,
     ) {
+        if (failedSession != null && !owns(failedSession)) return
         if (mode == VelvetPlaybackController.Mode.TRAILER) {
             endTrailer()
             if (!lastTrailerMuted) showNotice("Trailer unavailable")
@@ -5847,9 +6079,12 @@ class MainActivity :
         durationSecs: Double,
         ended: Boolean = false,
         refreshAfter: Boolean = false,
-        forceWatched: Boolean = false,
+        forceWatched: Boolean = session === forcedWatchedSession,
         playbackStopped: Boolean = false,
     ) {
+        if (!owns(session)) return
+        val guest = session.viewer?.guest == true
+        if (guest && session.lease == null && session.brainPlaybackId.isNullOrBlank()) return
         val context = session.context ?: return
         // Another screen owns this title now: the TV's position is stale, so nothing is written.
         if (yielded.isYielded(yieldKey(session))) return
@@ -5857,25 +6092,35 @@ class MainActivity :
             session.protectedBookmarkSecs,
             BOOKMARK_PROTECT_SECS + session.protectedSkipOffsetSecs,
         )
-        if (protectUntil > 0.0 && !ended && !forceWatched && positionSecs < protectUntil) {
+        if (!guest && protectUntil > 0.0 && !ended && !forceWatched && positionSecs < protectUntil) {
             Log.d(
                 TAG,
                 "Preserving prior bookmark (${session.protectedBookmarkSecs.toInt()}s) for ${context.mediaId} at ${positionSecs.toInt()}s (< ${protectUntil.toInt()}s)",
             )
             return
         }
-        val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched) ?: return
-        echoProgressLocally(context, report)
+        val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched, guest = guest)
+            ?: return
+        if (!guest) echoProgressLocally(context, report, localWrite = true)
+        if (playbackStopped) report.put("playback_stopped", true)
+        session.viewer?.profileId?.let { report.put("viewer_id", it) }
+        session.lease?.let { report.put("lease_id", it.id) }
+        val fenced = ProgressReports.fence(report, session.brainPlaybackId, ProgressReports.nextEventSeq(), profile.deviceId)
+        if (guest) {
+            // Renew or release the transient reservation. Never echo a Guest bookmark locally.
+            brain.postProgress(fenced)
+            return
+        }
+        // Only the outgoing report carries this play's measured time, even when it is zero.
+        fenced.put("watched_secs", session.watch.watchedSecs)
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
         // Now, and again once the brain has it: an answer fetched in between may predate it.
         val title = ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId)
         val canonicalKey = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, tmdbId)
-        progressGate.onProgressStarted(canonicalKey)
-        if (playbackStopped) report.put("playback_stopped", true)
-        session.lease?.let { report.put("lease_id", it.id) }
+        progressGate.onProgressStarted(canonicalKey, report)
         brain.postProgress(
-            ProgressReports.fence(report, session.brainPlaybackId, ProgressReports.nextEventSeq(), profile.deviceId),
-            onFinally = { progressGate.onProgressFinished(canonicalKey) },
+            fenced,
+            onFinally = { progressGate.onProgressFinished(canonicalKey, report) },
         ) { ack ->
             responses.invalidate(title)
             if (ack.superseded) {
@@ -5909,7 +6154,7 @@ class MainActivity :
      * Keeps this TV's own copies of [report] (the shelf, the work's episode list, per-episode
      * progress), so replaying right away resumes from it even before the home refresh lands.
      */
-    private fun echoProgressLocally(context: PlayContext, report: JSONObject) {
+    private fun echoProgressLocally(context: PlayContext, report: JSONObject, localWrite: Boolean = false) {
         // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
         val spineSeason = if (context.isNativeWork) {
             if (context.wireWorkId != null || context.wireMediaId != null) {
@@ -5938,7 +6183,7 @@ class MainActivity :
                 ?.put("progress", localEcho)
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
-        episodeProgress.remember(tmdbId, context.season, context.episode, report)
+        episodeProgress.remember(context, report, localWrite)
         responses.invalidate(ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId))
     }
 
@@ -5949,12 +6194,18 @@ class MainActivity :
         syncDisplayCadence(snapshot)
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
-        if (media && snapshot.videoVisible && !playbackOutcomeReported) {
+        if (radarHomePending && !media && !playPending && resumed) {
+            radarHomePending = false
+            brain.refreshHome()
+        }
+        if (media && snapshot.videoVisible) {
             if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
                 playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)
             }
             val watchedSecs = playback.watchedForOutcome(now, snapshot.session)
-            if (watchedSecs != null && PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)) {
+            if (!playbackOutcomeReported && watchedSecs != null &&
+                PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)
+            ) {
                 reportPlaybackOutcome(
                     snapshot.session,
                     result = "ok",
@@ -6089,8 +6340,9 @@ class MainActivity :
         if (media) {
             val session = snapshot.session
             val justPaused = snapshot.paused && !wasPaused
-            val periodic = !snapshot.paused && now - lastProgressAt >= PROGRESS_INTERVAL_MS
-            if (session != null && snapshot.videoVisible && (justPaused || periodic)) {
+            val guestLease = session?.viewer?.guest == true && session.lease != null
+            val periodic = (!snapshot.paused || guestLease) && now - lastProgressAt >= PROGRESS_INTERVAL_MS
+            if (session != null && (snapshot.videoVisible || guestLease) && (justPaused || periodic)) {
                 lastProgressAt = now
                 reportProgress(session, snapshot.positionSecs, snapshot.durationSecs)
             }

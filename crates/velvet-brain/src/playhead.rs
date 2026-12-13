@@ -23,10 +23,9 @@ use serde_json::{Value, json};
 use velvet_db::{
     EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead,
     PlayheadKey, ProgressFence,
+    viewer::{GuestMarker, LegacyPlay},
 };
-use velvet_proto::{
-    Audience, AudienceKind, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress,
-};
+use velvet_proto::{Audience, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress};
 
 use crate::watch::{Session, SourceOrigin, SourceRecord};
 use crate::{BrainState, ClientAccess};
@@ -153,7 +152,10 @@ pub(crate) fn speaking_tv(principal: &Principal, claimed: Option<&str>) -> Optio
 pub(crate) fn tv_viewer(state: &BrainState, tv: Option<&str>) -> Option<String> {
     match tv {
         Some(tv) => state.hub.audience(tv).viewer_id(),
-        None => Some(HOUSEHOLD_VIEWER.into()),
+        None => {
+            let id = velvet_db::viewer::current();
+            (id != velvet_proto::profiles::GUEST).then_some(id)
+        }
     }
 }
 
@@ -254,36 +256,261 @@ pub(crate) struct PlayStarted<'a> {
     pub source: Option<ResolvedSource>,
 }
 
-/// Mint the play's `playback_id` and take the lease for its unit. Always returns an id.
+fn legacy_unit(peer: IpAddr, media: &str, season: Option<u16>, episode: Option<u16>) -> String {
+    let title = velvet_db::canonical_history_key(media.trim());
+    velvet_artwork::sha256_hex(format!("{peer}/{season:?}/{episode:?}/{title}").as_bytes())
+}
+
+/// Keep the title/unit digest above in RAM only. A TV can report with just
+/// its device ID or, on open LAN, with nothing but its transport peer.
+fn guest_markers(state: &BrainState, tv: &str, lan_peer: Option<IpAddr>) -> Vec<GuestMarker> {
+    let brain = state.identity_fingerprint();
+    let mut markers = vec![GuestMarker::device(&brain, tv)];
+    if let Some(peer) = lan_peer {
+        markers.push(GuestMarker::peer(&brain, peer));
+    }
+    markers
+}
+
+/// A pre-profile remote can mute an already-playing TV without a new
+/// /streams/play. Only the TV's own lease can identify its LAN peer, never
+/// the phone that changed the audience.
+pub(crate) async fn guard_guest_switch(
+    state: &BrainState,
+    tv: &str,
+    playing: &velvet_proto::NowPlayingState,
+) -> anyhow::Result<()> {
+    let unit = if let Some(id) = playing
+        .playback_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        && let Some(lease) = state.db.playhead_by_playback(id).await?
+        && lease.owner_device.as_deref() == Some(tv)
+    {
+        lease.key
+    } else {
+        // During Catch the TV's play is retired. Look it up by unit so
+        // Undo cannot bypass the switch by restoring its original ID.
+        PlayheadKey::for_media(
+            HOUSEHOLD_VIEWER,
+            &playing.media_id,
+            playing.season,
+            playing.episode,
+        )
+    };
+    state
+        .db
+        .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, None, None)
+        .await
+}
+
+/// The pre-profile Android direct player sent a local UUID over the
+/// socket, up to 15 seconds before its first device-only progress report.
+/// Handle the transition once, never on a playback position tick.
+pub(crate) async fn observe_tv_start(
+    state: &BrainState,
+    start: crate::remote::TvStart,
+    peer: Option<IpAddr>,
+) -> anyhow::Result<()> {
+    let now = start.playing;
+    let tv = &start.device;
+    let unit = PlayheadKey::for_media(
+        start.viewer.as_deref().unwrap_or(velvet_db::viewer::GUEST),
+        &now.media_id,
+        now.season,
+        now.episode,
+    );
+    // Android UUID.randomUUID().toString() is hyphenated. Brain-issued
+    // playback IDs are compact and have already gone through after_play.
+    let Some(id) = now.playback_id.as_deref().filter(|s| {
+        s.len() == 36 && uuid::Uuid::parse_str(s).is_ok_and(|v| v.get_version_num() == 4)
+    }) else {
+        // Never persist an arbitrary now-playing string for Guest. A play
+        // already registered by Brain has its own guard.
+        if start.viewer.is_none()
+            && !now
+                .playback_id
+                .as_deref()
+                .is_some_and(|id| state.watch.guest_play(id))
+        {
+            state
+                .db
+                .guard_guest_unit(&state.identity_fingerprint(), tv, &unit, peer, None)
+                .await?;
+        }
+        return Ok(());
+    };
+    if start.viewer.is_some() && now.media_id.trim().is_empty() {
+        return Ok(());
+    }
+    let owner = LeaseOwner {
+        device: Some(tv.clone()),
+        peer: peer.map(|ip| ip.to_string()),
+        name: state.hub.device(tv).map(|d| d.name).unwrap_or_default(),
+    };
+    state
+        .db
+        .observe_direct_tv_play(
+            &unit,
+            &owner,
+            id,
+            &GuestMarker::device(&state.identity_fingerprint(), tv),
+        )
+        .await
+}
+
+/// Older Android clients can open a URL without ever calling /streams/play.
+/// The first report may be the only evidence of Guest before a restart. Only
+/// the reporting TV (never the remote that selected it) can supply its peer.
+async fn guard_guest_report(
+    state: &BrainState,
+    principal: &Principal,
+    device: Option<&str>,
+    unit: Option<&PlayheadKey>,
+) -> Result<bool, crate::http::ApiError> {
+    if principal.enrolled() && principal.tv.is_none() {
+        return Ok(false);
+    }
+    let tv = speaking_tv(principal, device);
+    let room = crate::profiles::current_device();
+    let Some(tv) = tv.as_deref().or(room.as_deref()) else {
+        return Ok(false);
+    };
+    let guest_at_start = room.is_some() && velvet_db::viewer::current() == velvet_db::viewer::GUEST;
+    if room.as_deref().is_some_and(|room| room != tv)
+        || (!guest_at_start && tv_viewer(state, Some(tv)).is_some())
+    {
+        return Ok(false);
+    }
+    let peer = principal.peer.filter(|_| !principal.enrolled());
+    let result = match unit {
+        Some(unit) => {
+            state
+                .db
+                .guard_guest_unit(&state.identity_fingerprint(), tv, unit, peer, None)
+                .await
+        }
+        None => {
+            state
+                .db
+                .guard_guest_playback(None, &guest_markers(state, tv, peer))
+                .await
+        }
+    };
+    result.map_err(|err| crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err))?;
+    Ok(true)
+}
+
+/// Mint the play's `playback_id` and bind ownership before returning it.
 pub(crate) async fn after_play(
     state: &Arc<BrainState>,
     principal: &Principal,
     play: PlayStarted<'_>,
-) -> String {
+) -> anyhow::Result<String> {
     let playback_id = play
         .attempt_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let tv = speaking_tv(principal, play.claimed_device);
-    if let Some(source) = play.source {
-        state.watch.remember_source(
-            SourceRecord::from_origin(
-                playback_id.clone(),
-                source.origin,
-                source.filename,
-                source.size_bytes,
-                source.info_hash,
-                source.file_key,
-                (play.media_id.map(str::to_owned), play.season, play.episode),
-            )
-            .with_owner_device(tv.clone()),
+    let viewer = if crate::profiles::current_device().is_some() {
+        let id = velvet_db::viewer::current();
+        (id != velvet_proto::profiles::GUEST).then_some(id)
+    } else {
+        tv_viewer(state, tv.as_deref())
+    };
+    // A direct stream can outlive the Brain. Also protect TVs that drop
+    // both IDs, without persisting anything derived from the title.
+    if viewer.is_none() {
+        let room = crate::profiles::current_device();
+        let caller_tv = tv
+            .as_deref()
+            .or(room.as_deref())
+            .filter(|_| !principal.enrolled() || principal.tv.is_some());
+        let peer = principal.peer.filter(|_| !principal.enrolled());
+        let guarded = if let Some(tv) = caller_tv
+            && let Some(media) = play.media_id.map(str::trim).filter(|m| !m.is_empty())
+        {
+            // An anonymous stop can match an earlier TV on this peer,
+            // even if a Catch temporarily displaced it. Mute those IDs
+            // alongside this start before returning a playable link.
+            let unit =
+                PlayheadKey::for_media(velvet_db::viewer::GUEST, media, play.season, play.episode);
+            state
+                .db
+                .guard_guest_unit(
+                    &state.identity_fingerprint(),
+                    tv,
+                    &unit,
+                    peer,
+                    Some(&playback_id),
+                )
+                .await
+        } else {
+            let markers = caller_tv
+                .map(|tv| guest_markers(state, tv, peer))
+                .unwrap_or_default();
+            state
+                .db
+                .guard_guest_playback(Some(&playback_id), &markers)
+                .await
+        };
+        if let Err(error) = guarded {
+            state.preflight.debrid_routes.release_failed_attempt_for(
+                &playback_id,
+                principal.enrolled().then_some(principal.id.as_str()),
+            );
+            return Err(error);
+        }
+    }
+    if play.attempt_id.is_some() {
+        state.preflight.bind_attempt_origin(
+            &playback_id,
+            crate::preflight::AttemptOrigin {
+                viewer: viewer
+                    .clone()
+                    .unwrap_or_else(|| velvet_proto::profiles::GUEST.into()),
+                device: tv.clone().or_else(crate::profiles::current_device),
+                lan_peer: if principal.enrolled() {
+                    None
+                } else {
+                    principal.peer
+                },
+            },
         );
     }
-    let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
-        return playback_id;
+    let legacy_tv = match (&tv, principal.peer, play.media_id) {
+        (Some(device), Some(peer), Some(media)) if !principal.enrolled() => Some((
+            legacy_unit(peer, media, play.season, play.episode),
+            device.clone(),
+            velvet_artwork::sha256_hex(viewer.as_deref().unwrap_or("guest").as_bytes()),
+        )),
+        _ => None,
     };
-    let Some(viewer) = tv_viewer(state, tv.as_deref()) else {
-        return playback_id;
+    state
+        .watch
+        .remember_play(&playback_id, viewer.is_none(), legacy_tv);
+    if let Some(source) = play.source {
+        let mut record = SourceRecord::from_origin(
+            playback_id.clone(),
+            source.origin,
+            source.filename,
+            source.size_bytes,
+            source.info_hash,
+            source.file_key,
+            (play.media_id.map(str::to_owned), play.season, play.episode),
+        )
+        .with_owner_device(tv.clone());
+        record.viewer = viewer
+            .clone()
+            .unwrap_or_else(|| velvet_proto::profiles::GUEST.into());
+        state.watch.remember_source(record);
+    }
+    let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(playback_id);
+    };
+    let Some(viewer) = viewer else {
+        return Ok(playback_id);
     };
     let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
     let mut owner = principal.owner();
@@ -312,7 +539,7 @@ pub(crate) async fn after_play(
         Ok(_) => {}
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
-    playback_id
+    Ok(playback_id)
 }
 
 /// `POST /api/v1/progress` body: the legacy report plus optional fence fields.
@@ -324,7 +551,7 @@ pub(crate) struct ProgressReport {
     pub playback_id: Option<String>,
     #[serde(default)]
     pub event_seq: Option<i64>,
-    /// `household`, `viewer:<name>` or `guest`. Absent: the TV's audience tonight.
+    /// Viewer at the start of playback. Older clients omit this field.
     #[serde(default)]
     pub viewer_id: Option<String>,
     /// Position when a sleep timer stopped playback ("From when you set the timer").
@@ -334,6 +561,9 @@ pub(crate) struct ProgressReport {
     pub device_id: Option<String>,
     #[serde(default)]
     pub playback_stopped: bool,
+    /// Cumulative active viewing for this playback, excluding seeks and pauses.
+    #[serde(default)]
+    pub watched_secs: Option<f64>,
     #[serde(default)]
     pub lease_id: Option<uuid::Uuid>,
 }
@@ -347,11 +577,226 @@ fn parse_viewer(raw: &str) -> Result<Option<String>, ()> {
     if raw == HOUSEHOLD_VIEWER {
         return Ok(Some(raw.into()));
     }
-    let name = raw.strip_prefix("viewer:").ok_or(())?;
-    if name.is_empty() || name.len() > 48 || name.chars().any(|c| c.is_control()) {
-        return Err(());
+    if let Some(id) = raw.strip_prefix("profile:") {
+        let uuid = uuid::Uuid::parse_str(id).map_err(|_| ())?;
+        return Ok(Some(format!("profile:{uuid}")));
     }
-    Ok(Some(format!("viewer:{}", name.to_lowercase())))
+    let name = raw.strip_prefix("viewer:").ok_or(())?;
+    Audience::legacy_viewer_id(name).map(Some).ok_or(())
+}
+
+pub(crate) enum ReportViewer {
+    Save(String),
+    Ignore(&'static str),
+}
+
+/// A marker can only reject a fallback. Prefer a device whenever one
+/// distinguishes TVs sharing a peer.
+fn legacy_marker(
+    state: &BrainState,
+    principal: &Principal,
+    tv: Option<&str>,
+    headers: &HeaderMap,
+    declared: Option<&str>,
+) -> Option<GuestMarker> {
+    if declared.is_some()
+        || headers.contains_key("x-velvet-profile")
+        || (principal.enrolled() && principal.tv.is_none())
+    {
+        return None;
+    }
+    let brain = state.identity_fingerprint();
+    let room = crate::profiles::current_device();
+    match tv.or(room.as_deref()) {
+        Some(tv) => Some(GuestMarker::device(&brain, tv)),
+        None => principal.peer.map(|peer| GuestMarker::peer(&brain, peer)),
+    }
+}
+
+/// An id-less outcome has no lease proof. Progress can additionally check
+/// for a fresh personal lease on the exact unit in its write transaction.
+pub(crate) async fn report_viewer(
+    state: &BrainState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    device: Option<&str>,
+    declared: Option<&str>,
+    playback_id: Option<&str>,
+    unit: Option<&PlayheadKey>,
+) -> Result<ReportViewer, crate::http::ApiError> {
+    let playback_id = playback_id.map(str::trim).filter(|id| !id.is_empty());
+    if playback_id.is_none() && guard_guest_report(state, principal, device, unit).await? {
+        return Ok(ReportViewer::Ignore("guest"));
+    }
+    let attempt = playback_id
+        .filter(|id| id.len() <= 64)
+        .and_then(|id| state.preflight.attempt_origin(id));
+    let viewer = resolve_report_viewer(
+        state,
+        principal,
+        headers,
+        device,
+        declared,
+        playback_id,
+        attempt,
+    )
+    .await?;
+    if matches!(viewer, ReportViewer::Save(_))
+        && playback_id.is_none()
+        && let Some(marker) = legacy_marker(
+            state,
+            principal,
+            speaking_tv(principal, device).as_deref(),
+            headers,
+            declared,
+        )
+        && state
+            .db
+            .legacy_guest_active(&marker)
+            .await
+            .map_err(|err| crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err))?
+    {
+        return Ok(ReportViewer::Ignore("guest"));
+    }
+    Ok(viewer)
+}
+
+/// A report may arrive after the screen has switched profiles. Only an owned
+/// session or lease may override the active room. Both the body and the header
+/// are claims, including an explicit "household".
+async fn resolve_report_viewer(
+    state: &BrainState,
+    principal: &Principal,
+    headers: &HeaderMap,
+    device: Option<&str>,
+    declared: Option<&str>,
+    playback_id: Option<&str>,
+    attempt: Option<Arc<crate::preflight::AttemptOrigin>>,
+) -> Result<ReportViewer, crate::http::ApiError> {
+    use ReportViewer::{Ignore, Save};
+    use velvet_proto::profiles::GUEST;
+    let stale = || Ignore("profile_changed");
+    let invalid = || crate::http::api_error(StatusCode::BAD_REQUEST, "unknown viewer");
+    let parse = |raw: &str| {
+        parse_viewer(raw)
+            .map(|id| id.unwrap_or_else(|| GUEST.into()))
+            .map_err(|_| invalid())
+    };
+    let body = declared.map(parse).transpose()?;
+    let header = crate::profiles::profile_header(headers)?
+        .as_deref()
+        .map(parse)
+        .transpose()?;
+    let tv = speaking_tv(principal, device);
+    let room = crate::profiles::current_device();
+    if let (Some(tv), Some(room)) = (&tv, &room)
+        && tv != room
+    {
+        return Ok(stale());
+    }
+    // Older LAN players report outcomes using only the attempt id. They
+    // have no authority to move progress, but the same screen can finish
+    // reporting its attempt even if its playhead has since been replaced.
+    if let Some(origin) = &attempt
+        && (origin
+            .lan_peer
+            .is_some_and(|peer| principal.peer != Some(peer))
+            || origin.device.as_ref().is_some_and(|d| {
+                tv.as_ref().is_some_and(|id| id != d) || room.as_ref().is_some_and(|id| id != d)
+            }))
+    {
+        return Ok(Ignore("wrong_owner"));
+    }
+    let screen = tv
+        .as_deref()
+        .or_else(|| attempt.as_ref()?.device.as_deref());
+    let active = tv_viewer(state, screen).unwrap_or_else(|| GUEST.into());
+    let pid = playback_id.map(str::trim).filter(|p| !p.is_empty());
+    if pid.is_some_and(|id| id.len() > 64) {
+        return Ok(stale());
+    }
+    let unavailable = |err| crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err);
+    let mut original = attempt.as_ref().map(|origin| origin.viewer.clone());
+    if active == GUEST
+        && body.is_none()
+        && header.is_none()
+        && matches!((screen,pid), (Some(tv),Some(id)) if state.hub.muted_by_guest(tv,id))
+    {
+        return Ok(Ignore("guest"));
+    }
+    if original.is_none()
+        && let Some(id) = pid
+    {
+        if state.watch.guest_play(id) {
+            return Ok(Ignore("guest"));
+        }
+        if let Some(s) = state.watch.session_by_playback_id(id) {
+            if s.owner_principal != principal.id {
+                return Ok(Ignore("wrong_owner"));
+            }
+            original = Some(crate::profiles::viewer_for(&s.meta.audience));
+        } else if let Some(lease) = state
+            .db
+            .playhead_by_playback(id)
+            .await
+            .map_err(unavailable)?
+        {
+            let mut writer = principal.owner();
+            if let Some(tv) = &tv {
+                writer.device = Some(tv.clone());
+            }
+            if !lease
+                .owner()
+                .same_as(writer.device.as_deref(), writer.peer.as_deref())
+            {
+                return Ok(Ignore("superseded"));
+            }
+            original = Some(lease.key.viewer_id);
+        } else if let Some(source) = state.watch.source(id)
+            && source.viewer != active
+        {
+            // A remembered source does not confer ownership of a retired play.
+            return Ok(stale());
+        }
+    }
+    // Older standalone phones could supply a local name without a room.
+    // A named profile id, by contrast, always needs a selected room or a lease.
+    let unleased = original.is_none();
+    let standalone = tv.is_none() && room.is_none() && header.is_none();
+    let viewer = original.unwrap_or_else(|| {
+        body.as_ref()
+            .filter(|id| standalone && id.starts_with("viewer:"))
+            .cloned()
+            .unwrap_or_else(|| active.clone())
+    });
+    if viewer == GUEST || body.as_deref() == Some(GUEST) {
+        return Ok(Ignore("guest"));
+    }
+    if body.is_some_and(|id| id != viewer)
+        || header.is_some_and(|id| id != viewer && id != active)
+        || (viewer.starts_with("profile:")
+            && state
+                .db
+                .stored_profile(&viewer)
+                .await
+                .map_err(unavailable)?
+                .is_none())
+        || (viewer.starts_with("viewer:")
+            && state
+                .db
+                .viewer_retired(&viewer)
+                .await
+                .map_err(unavailable)?)
+    {
+        return Ok(stale());
+    }
+    if unleased
+        && let Some(id) = pid
+        && state.db.playback_retired(id).await.map_err(unavailable)?
+    {
+        return Ok(Ignore("superseded"));
+    }
+    Ok(Save(viewer))
 }
 
 fn ok_reply(applied: bool, reason: Option<&str>, extra: Option<(&str, Value)>) -> Json<Value> {
@@ -363,6 +808,88 @@ fn ok_reply(applied: bool, reason: Option<&str>, extra: Option<(&str, Value)>) -
         body[k] = v;
     }
     Json(body)
+}
+
+/// A live hit can distinguish a known play from a different Guest title
+/// at the same address. With no live evidence (including after restart),
+/// require an unambiguous owner across all viewers of this unit.
+async fn legacy_fence(
+    state: &BrainState,
+    writer: &LeaseOwner,
+    peer: Option<IpAddr>,
+    progress: &WatchProgress,
+    unit: &PlayheadKey,
+    mut marker: GuestMarker,
+) -> Result<(ProgressFence, Option<String>), Box<Response>> {
+    let ignored =
+        |reason: &'static str| Box::new(ok_reply(false, Some(reason), None).into_response());
+    let unavailable = |err| {
+        Box::new(crate::http::api_error(StatusCode::SERVICE_UNAVAILABLE, err).into_response())
+    };
+    let cached = if writer.device.is_none()
+        && let Some(peer) = peer
+    {
+        let key = legacy_unit(peer, &progress.media_id, progress.season, progress.episode);
+        state.watch.legacy_tv_play(&key).map_err(ignored)?
+    } else {
+        None
+    };
+    let origin = if let Some((id, tv)) = cached {
+        marker = GuestMarker::muted_play(&state.identity_fingerprint(), &id);
+        LegacyPlay::Current {
+            playback_id: id,
+            device: Some(tv),
+        }
+    } else {
+        state
+            .db
+            .legacy_play(unit, writer)
+            .await
+            .map_err(unavailable)?
+    };
+    let (recovered_id, device) = match origin {
+        LegacyPlay::Unknown => (None, None),
+        LegacyPlay::Ambiguous => return Err(ignored("profile_changed")),
+        LegacyPlay::Superseded => return Err(ignored("superseded")),
+        LegacyPlay::Current {
+            playback_id,
+            device,
+        } => {
+            let tv = device.filter(|id| !id.starts_with(SCREEN_PREFIX));
+            // A device-only packet cannot resolve a conflict with an
+            // active, differently identified play on this exact unit.
+            if let Some(playing) = tv
+                .as_deref()
+                .and_then(|id| state.hub.device(id)?.now_playing)
+                && playing
+                    .playback_id
+                    .as_deref()
+                    .is_some_and(|id| !id.is_empty() && id != playback_id)
+                && PlayheadKey::for_media(
+                    HOUSEHOLD_VIEWER,
+                    &playing.media_id,
+                    playing.season,
+                    playing.episode,
+                ) == *unit
+            {
+                return Err(ignored("profile_changed"));
+            }
+            if writer.device.is_none()
+                && let Some(tv) = &tv
+                && state.db.tv_enrolled(tv).await.map_err(unavailable)?
+            {
+                return Err(ignored("superseded"));
+            }
+            (Some(playback_id), tv)
+        }
+    };
+    Ok((
+        ProgressFence::UnscopedLegacy {
+            marker,
+            recovered_id,
+        },
+        device,
+    ))
 }
 
 /// Fenced progress: never a 4xx for a superseded writer.
@@ -393,6 +920,21 @@ pub(crate) async fn progress(
         .into_response();
     }
     progress.percent = progress.percent.clamp(0.0, 100.0);
+    let playback_id = report
+        .playback_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+    let unit = playback_id
+        .is_none()
+        .then(|| PlayheadKey::of_progress(HOUSEHOLD_VIEWER, &progress));
+    // Capture Guest before any asynchronous route cleanup. Even an
+    // ignored stop must release its stream reservation below.
+    let direct_guest = if let Some(unit) = &unit {
+        guard_guest_report(&state, &principal, report.device_id.as_deref(), Some(unit)).await
+    } else {
+        Ok(false)
+    };
     if let Some(id) = report.lease_id {
         let caller_owner = principal.enrolled().then_some(principal.id.as_str());
         if report.playback_stopped {
@@ -442,32 +984,71 @@ pub(crate) async fn progress(
     if report.timer_bookmark_secs.is_some() {
         progress.watched = false;
     }
+    match direct_guest {
+        Ok(true) => return ok_reply(false, Some("guest"), None).into_response(),
+        Err(err) => return err.into_response(),
+        Ok(false) => {}
+    }
     let tv = speaking_tv(&principal, report.device_id.as_deref());
-    let viewer = match report.viewer_id.as_deref() {
-        Some(raw) => match parse_viewer(raw) {
-            Ok(viewer) => viewer,
-            Err(()) => {
-                return crate::http::api_error(StatusCode::BAD_REQUEST, "unknown viewer")
-                    .into_response();
-            }
-        },
-        None => tv_viewer(&state, tv.as_deref()),
+    let mut writer = principal.owner();
+    if let Some(tv) = &tv {
+        writer.device = Some(tv.clone());
+    } else if playback_id.is_none() && !principal.enrolled() {
+        // Keep the actual writer, including a peer-only LAN writer, for
+        // the transactional check. A recovered ID is not a credential.
+        writer.device = crate::profiles::current_device();
+    }
+    let (fence, recovered_device) = if let Some(id) = playback_id {
+        (
+            ProgressFence::Lease {
+                playback_id: id.to_owned(),
+                event_seq: report.event_seq,
+            },
+            None,
+        )
+    } else if let Some(unit) = &unit
+        && let Some(marker) = legacy_marker(
+            &state,
+            &principal,
+            tv.as_deref(),
+            &headers,
+            report.viewer_id.as_deref(),
+        )
+    {
+        match legacy_fence(&state, &writer, principal.peer, &progress, unit, marker).await {
+            Ok(legacy) => legacy,
+            Err(reply) => return *reply,
+        }
+    } else {
+        (ProgressFence::Legacy, None)
     };
-    let Some(viewer_id) = viewer else {
-        // Guest night: nothing tonight is saved to history.
-        return ok_reply(false, Some("guest"), None).into_response();
+    let original = match &fence {
+        ProgressFence::UnscopedLegacy { recovered_id, .. } => recovered_id.as_deref(),
+        _ => playback_id,
     };
-    let (origin_adapter, skip_adapter_scrobble) = match report
-        .playback_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|p| !p.is_empty() && p.len() <= 64)
-        .and_then(|pid| {
-            state
-                .watch
-                .source(pid)
-                .or_else(|| state.watch.session_source_by_playback_id(pid))
-        }) {
+    let viewer_id = match resolve_report_viewer(
+        &state,
+        &principal,
+        &headers,
+        recovered_device.as_deref().or(report.device_id.as_deref()),
+        report.viewer_id.as_deref(),
+        original,
+        None,
+    )
+    .await
+    {
+        Ok(ReportViewer::Save(id)) => id,
+        Ok(ReportViewer::Ignore(reason)) => {
+            return ok_reply(false, Some(reason), None).into_response();
+        }
+        Err(error) => return error.into_response(),
+    };
+    let (origin_adapter, skip_adapter_scrobble) = match playback_id.and_then(|pid| {
+        state
+            .watch
+            .source(pid)
+            .or_else(|| state.watch.session_source_by_playback_id(pid))
+    }) {
         Some(src) => match src.origin() {
             SourceOrigin::Adapter { source, .. } => (
                 Some((source.adapter_id.clone(), source.item_uid.clone())),
@@ -479,39 +1060,20 @@ pub(crate) async fn progress(
         },
         None => (None, false),
     };
-    let probe_playback = report.playback_id.clone();
-    let fence = match report
-        .playback_id
-        .map(|p| p.trim().to_string())
-        .filter(|p| !p.is_empty() && p.len() <= 64)
-    {
-        Some(playback_id) => ProgressFence::Lease {
-            playback_id,
-            event_seq: report.event_seq,
-        },
-        None => ProgressFence::Legacy,
-    };
-    let mut writer = principal.owner();
-    match &tv {
-        Some(tv) => writer.device = Some(tv.clone()),
-        // An unauthenticated older TV build on open LAN plays with its device_id but reports
-        // progress without one (or a playback_id): only when there is no credential at all do
-        // we clear `device` and match by peer; an enrolled remote keeps its `screen:` id so it
-        // can never match a TV lease by shared transport peer.
-        None if matches!(fence, ProgressFence::Legacy) && !principal.enrolled() => {
-            writer.device = None
-        }
-        None => {}
-    }
+    let probe_playback = report.playback_id;
     let target = crate::series::progress_series_season(&progress);
-    if let Some((tmdb_id, season)) = target
+    // An unscoped report still has to pass the Guest check in the write
+    // transaction. Don't persist a show-specific air ledger on rejection.
+    let defer_ledger = matches!(fence, ProgressFence::UnscopedLegacy { .. });
+    if !defer_ledger
+        && let Some((tmdb_id, season)) = target
         && !state.air_ledger_covers(tmdb_id, season)
     {
         crate::series::ensure_air_ledger_from_cache(&state, tmdb_id, season).await;
     }
     let household = viewer_id == HOUSEHOLD_VIEWER;
     let write = FencedProgress {
-        viewer_id,
+        viewer_id: viewer_id.clone(),
         progress,
         fence,
         writer,
@@ -520,21 +1082,39 @@ pub(crate) async fn progress(
             .filter(|t| t.is_finite() && *t >= 0.0),
         received_at: chrono::Utc::now(),
     };
-    let outcome = match state.db.apply_fenced_progress(write).await {
-        Ok(outcome) => outcome,
-        Err(err) => {
-            return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
-        }
-    };
+    let outcome =
+        match velvet_db::viewer::scope(viewer_id.clone(), state.db.apply_fenced_progress(write))
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if !household && state.db.viewer_retired(&viewer_id).await.unwrap_or(false) {
+                    return ok_reply(false, Some("profile_changed"), None).into_response();
+                }
+                return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err)
+                    .into_response();
+            }
+        };
     match outcome {
         FenceOutcome::Applied {
-            changed, progress, ..
+            changed,
+            progress,
+            playhead,
         } => {
+            if defer_ledger
+                && let Some((tmdb_id, season)) = target
+                && !state.air_ledger_covers(tmdb_id, season)
+            {
+                crate::series::ensure_air_ledger_from_cache(&state, tmdb_id, season).await;
+            }
             if let Some(id) = probe_playback
                 .as_deref()
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
             {
+                if let Some(session) = state.watch.session_by_playback_id(id) {
+                    session.report_activity(report.playback_stopped);
+                }
                 if report.playback_stopped {
                     state.watch.release_direct_playback(id);
                 }
@@ -544,9 +1124,26 @@ pub(crate) async fn progress(
                         .playback_probe_signal(id, report.playback_stopped);
                 }
             }
-            // Only household history is broadcast (a named viewer's lives on their lease).
+            if changed > 0 {
+                state.hub.broadcast_viewer_progress(&progress, &viewer_id);
+            }
+            if (changed > 0 || report.playback_stopped)
+                && let Some(pid) = probe_playback.as_deref().map(str::trim)
+                && let Err(error) = velvet_db::viewer::scope(
+                    viewer_id.clone(),
+                    state.radar_progress(
+                        pid,
+                        &viewer_id,
+                        &progress,
+                        report.playback_stopped,
+                        report.watched_secs,
+                    ),
+                )
+                .await
+            {
+                tracing::debug!(%error, "could not acknowledge Radar arrival");
+            }
             if changed > 0 && household {
-                state.hub.broadcast_progress(&progress);
                 // Non-blocking opt-in outbound scrobble to Jellyfin/Plex adapters.
                 // Only fired for household progress after Turso commits, never for debrid/local plays.
                 if !skip_adapter_scrobble {
@@ -574,7 +1171,12 @@ pub(crate) async fn progress(
                     crate::series::rebuild_air_ledger(&state, tmdb_id, season).await;
                 });
             }
-            ok_reply(true, None, None).into_response()
+            // The transaction can advance the lease clock past a stored
+            // bookmark. Return that exact receipt, never the device clock.
+            let receipt = playhead
+                .and_then(|lease| lease.receipt_at)
+                .map(|at| ("receipt_at", json!(at)));
+            ok_reply(true, None, receipt).into_response()
         }
         FenceOutcome::Superseded { current } => ok_reply(
             false,
@@ -585,12 +1187,18 @@ pub(crate) async fn progress(
         // The lease is still this writer's; this one report is late or replayed. Never
         // "superseded": that tells a TV it lost the playhead and makes it yield.
         FenceOutcome::OutOfOrder => ok_reply(false, Some("stale"), None).into_response(),
+        FenceOutcome::Guest => ok_reply(false, Some("guest"), None).into_response(),
     }
 }
 
 /// Is `tv` still playing what the session caught (its exact `playback_id`, or the same
 /// unit when the TV reports none)? A TV that moved on to another title is left alone.
 fn tv_still_on(state: &BrainState, tv: &str, meta: &crate::watch::SessionMeta) -> bool {
+    if crate::profiles::viewer_for(&state.hub.audience(tv))
+        != crate::profiles::viewer_for(&meta.audience)
+    {
+        return false;
+    }
     let Some(np) = state.hub.device(tv).and_then(|d| d.now_playing) else {
         return false;
     };
@@ -784,13 +1392,22 @@ pub(crate) async fn session_subtitles(
     state: &Arc<BrainState>,
     session: &Session,
 ) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
+    // Watch Here searches the preferred language separately for online
+    // sources so a provider's per-search cap cannot crowd out English.
+    // Sidecars use a single lookup covering both languages.
+    let language = match session.source.origin() {
+        SourceOrigin::Http { .. } | SourceOrigin::Addon { .. } => Some("en"),
+        SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => {
+            session.meta.preferred_subtitle_lang.as_deref()
+        }
+    };
     source_subtitles(
         state,
         &session.source,
         &session.meta.media_id,
         session.meta.season,
         session.meta.episode,
-        session.meta.preferred_subtitle_lang.as_deref(),
+        language,
         session.sync_peer(),
     )
     .await
@@ -850,7 +1467,9 @@ pub(crate) async fn source_subtitles(
     if imdb.is_none() && tmdb.is_none() {
         return Some(Vec::new());
     }
-    let lang = "en".to_string();
+    let lang = preferred_subtitle_lang
+        .and_then(crate::subtitles::normalize_lang_code)
+        .unwrap_or_else(|| "en".into());
     let request = velvet_proto::SubtitleSearchRequest {
         kind,
         imdb_id: imdb,
@@ -888,19 +1507,146 @@ pub(crate) async fn source_subtitles(
     Some(response.subtitles)
 }
 
-/// A remembered audience never outlives its kind's rules: a phone's audience is sticky
-/// (it travels with plans); Guest night is never written.
-pub(crate) fn audience_or_everyone(audience: Option<Audience>) -> Audience {
-    match audience {
-        Some(a) if a.kind == AudienceKind::Viewer && a.viewer_id().is_none() => Audience::default(),
-        Some(a) => a,
-        None => Audience::default(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn progress_reply_uses_the_committed_lease_receipt() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let report: ProgressReport = serde_json::from_value(json!({
+            "media_id": "movie:42", "kind": "movie", "title": "Rewatch",
+            "position_secs": 315.0, "duration_secs": 1200.0, "percent": 26.25,
+            "watched": false, "last_played": "2000-01-01T00:00:00Z",
+            "playback_id": "rewatch", "event_seq": 1, "playback_stopped": true
+        }))
+        .unwrap();
+        // A skewed older bookmark forces the transaction to move the
+        // receipt past both the incoming device time and the wall clock.
+        let mut previous = report.progress.clone();
+        previous.last_played = chrono::Utc::now() + chrono::Duration::days(1);
+        previous.watched = true;
+        state.db.upsert_watch_progress(&previous).await.unwrap();
+        let response = progress(
+            State(state.clone()),
+            None,
+            None,
+            HeaderMap::new(),
+            Json(report),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let reply: Value = serde_json::from_slice(&body).unwrap();
+        let stored = state
+            .db
+            .watch_progress("movie:42", None, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let lease = state
+            .db
+            .playhead_by_playback("rewatch")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply["applied"], true);
+        assert!(stored.last_played > previous.last_played);
+        assert_eq!(reply["receipt_at"], json!(stored.last_played));
+        assert_eq!(lease.receipt_at, Some(stored.last_played));
+        assert_ne!(lease.receipt_at, lease.client_played_at);
+    }
+
+    #[tokio::test]
+    async fn a_restarted_brain_wont_adopt_headerless_guest_progress_into_the_default() {
+        use velvet_proto::profiles::Profile;
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let profile = Profile {
+            id: format!("profile:{}", uuid::Uuid::new_v4()),
+            name: "Sam".into(),
+            ..Profile::everyone()
+        };
+        state
+            .db
+            .store_profile(&velvet_db::profiles::StoredProfile {
+                profile: profile.clone(),
+                playback: Default::default(),
+            })
+            .await
+            .unwrap();
+        state
+            .db
+            .set_profile_default("fire", &profile.id)
+            .await
+            .unwrap();
+        let (conn, _rx) = state.hub.connect().unwrap();
+        state
+            .hub
+            .register_device(conn, velvet_proto::DeviceProfile::fire_tv_aftdct31("fire"));
+        assert!(state.hub.set_audience("fire", Profile::guest().audience()));
+        let principal = Principal {
+            id: "lan:127.0.0.1".into(),
+            tv: None,
+            peer: Some("127.0.0.1".parse().unwrap()),
+            name: "TV".into(),
+        };
+        let pid = after_play(
+            &state,
+            &principal,
+            PlayStarted {
+                media_id: Some("movie:42"),
+                season: None,
+                episode: None,
+                claimed_device: Some("fire"),
+                attempt_id: None,
+                source: None,
+            },
+        )
+        .await
+        .unwrap();
+        let config = state.config.clone();
+        drop(state);
+        let fresh = BrainState::new(config, velvet_plugins::SecretConfig::default())
+            .await
+            .unwrap();
+        fresh.initialize().await.unwrap();
+        assert!(!fresh.watch.guest_play(&pid));
+        assert_eq!(tv_viewer(&fresh, Some("fire")), Some(profile.id));
+        assert!(matches!(
+            report_viewer(
+                &fresh,
+                &principal,
+                &HeaderMap::new(),
+                Some("fire"),
+                None,
+                Some(&pid),
+                None
+            )
+            .await,
+            Ok(ReportViewer::Ignore("superseded"))
+        ));
+        for device in [Some("fire"), None] {
+            assert!(matches!(
+                report_viewer(
+                    &fresh,
+                    &principal,
+                    &HeaderMap::new(),
+                    device,
+                    None,
+                    None,
+                    None
+                )
+                .await,
+                Ok(ReportViewer::Ignore("guest"))
+            ));
+        }
+        assert!(matches!(
+            report_viewer(&fresh, &principal, &HeaderMap::new(), Some("cast"), None, None, None).await,
+            Ok(ReportViewer::Save(id)) if id == HOUSEHOLD_VIEWER
+        ));
+    }
 
     #[test]
     fn viewers_parse_strictly() {

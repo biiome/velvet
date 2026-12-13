@@ -78,7 +78,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/pairing/exchange` | `POST` | Exchange a one-time 6-digit code for a durable bearer with role `remote` or `tv` (TV enrollment also requires `device_id`); rate-limited per IP |
 | `/api/v1/identity/challenge` | `POST` | Sign a client-provided 32-byte hex nonce and the current `require_auth` setting with the persisted Brain P-256 identity key |
 | `/api/v1/ws/ticket` | `POST` | Exchange a `remote` bearer for a single-use WebSocket ticket that expires after 30 seconds |
-| `/api/v1/home` | `GET` | `HomeSnapshot`: warm Continue Watching (16:9) + Movies/TV/Anime rails with `AdaptivePalette` |
+| `/api/v1/home` | `GET` | `HomeSnapshot` with the viewer’s Continue Watching, confirmed Newly Ready titles for this TV and Movies/TV/Anime rails |
 | `/api/v1/discovery` | `GET` | `DiscoveryCatalog`: browse categories, genres, and curated feeds |
 | `/api/v1/feed/{feed}?page=1` | `GET` | `FeedPageResponse`: paginated catalog rail items for a discovery feed |
 | `/api/v1/series/{tmdb_id}` | `GET` | `SeriesDetailResponse`: series metadata, season list, and active season episodes with per-episode progress |
@@ -93,7 +93,10 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for inline hero/detail preview |
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
-| `/api/v1/saved` | `GET`/`POST` | Read (`?section=all\|movies\|tv\|anime\|wrestling&page=1`) or toggle (`SetSavedRequest` → `SetSavedResponse`) the household Saved ("save for later") list and broadcast `saved_changed` over `/ws/remote` (also served live via `/api/v1/feed/saved_*`) |
+| `/api/v1/saved` | `GET`/`POST` | Read (`?section=all\|movies\|tv\|anime\|wrestling&page=1`) or toggle (`SetSavedRequest` → `SetSavedResponse`) the current viewer’s Saved list and broadcast `saved_changed` over `/ws/remote` (also served live via `/api/v1/feed/saved_*`) |
+| `/api/v1/profiles` | `GET`/`POST` | Read the roster, active viewer and room default, or save a profile. Use `POST` on `/select`, `/default` or `/delete` under this path for room selection, a default or confirmed removal. |
+| `/api/v1/radar` | `GET`/`POST` | Read [Release Radar](PROFILES-AND-RADAR.md) for this room or submit `copy`, `season`, `dismiss` or `stop`. A `radar_changed` event asks clients to refresh their own results. |
+| `/api/v1/radar/measurements` | `GET` | Compare all three matching settings on the same current evidence for this viewer and screen. Returns counts only. |
 | `/api/v1/devices/register` | `POST` | Register or update a `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized artwork (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
 | `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; enrolled TVs send an `Authorization: Bearer` header and paired browsers use `?ticket=…`) |
@@ -104,6 +107,50 @@ An enrolled TV may register and report state only for its own bound `device_id`.
 The Brain identity uses P-256 ECDSA with SHA-256. The `/api/v1/identity/challenge` response carries the hex SEC1 public key, the hex DER signature, and `require_auth`. The signed bytes are the ASCII context `velvet-brain-identity-v1` followed by one NUL byte, the 32 decoded nonce bytes, and one byte for the auth flag (`0` or `1`). The pinned fingerprint is SHA-256 of the SEC1 public key.
 
 The Brain omits query strings from request spans. Configure reverse proxies to omit queries on WebSocket routes as well. Use HTTPS/WSS to protect credentials and traffic in transit; on plain HTTP, a live intermediary can relay the challenge and read subsequent traffic.
+
+### Viewer context and automatic playback
+
+Read `GET /api/v1/profiles?device_id=…` for the room’s `active_id` and
+`room_rev`. The two values describe the same room snapshot. On a live
+connection, ignore older room revisions. A playback tick at the same
+revision can update position without changing the viewer. Start from a
+fresh room list after reconnecting because revisions reset on restart.
+On personal requests send `X-Velvet-Device` with the room ID and
+`X-Velvet-Profile` with the expected viewer ID. Brain uses the room to
+choose the viewer. If the viewer changes, handle `409 profile_changed` by
+refreshing the room before showing or submitting more personal data.
+A phone without a selected room uses `household` (Everyone).
+On `profiles_changed`, refresh the roster and discard prepared automatic
+choices if the effective viewer or playback preferences changed. Include
+the original `viewer_id` on `play_media` so a delayed Resume cannot play
+under a different viewer.
+
+Each Radar entry has an opaque `revision`. Echo it with the title when
+sending `dismiss`. On a conflict, reload the entry. A delayed dismissal
+cannot hide a newer season. The `radar_changed` event also fires when a
+match loses its evidence, even if playback is deferring the next check.
+
+For an episodic card on a `newly_ready_*` Home rail, use the card’s own
+`id`, `work_id` and `up_next` for Play, Select and source selection. The
+episode is fixed for a single copy. A whole season points to its first
+unwatched episode or its premiere on replay. A native part uses season 1
+and its own episode numbers on the wire. The card’s `progress` applies
+only to that episode. A null bookmark here leaves other episodes intact,
+including the title’s entry in Continue Watching.
+
+Use the opaque ID as returned. For a legacy `viewer:` ID containing
+non-ASCII characters, send `utf8:` followed by the percent-encoded UTF-8
+ID in the HTTP header only. For example, `viewer:zoë` becomes
+`utf8:viewer%3Azo%C3%AB`. Keep the original ID on the playback session
+for progress and outcome reports, including after a switch or handoff.
+See [playback ownership](HANDOFF.md) and the
+[profile contract](../crates/velvet-proto/src/profiles.rs).
+
+Start automatic playback from `auto_play`. It can point past the first
+candidate. If `auto_fallback_indices` is present, only those zero-based
+positions in `candidates` are eligible for automatic retries. An empty
+array disables retries. Omission preserves the existing fallback behavior.
+The manual source picker keeps the full list.
 
 ## Headless-First & Swappable UI Contract
 

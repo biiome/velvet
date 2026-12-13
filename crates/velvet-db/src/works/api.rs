@@ -6,9 +6,8 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use turso::{Connection, Value as TursoValue};
 use velvet_proto::{
-    EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, HOUSEHOLD_VIEWER, MediaKind,
-    TitleKind, UnitKind, WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag,
-    WorkTitle,
+    EdgeKind, EdgeNodeKind, EntityAlias, EntityEdge, EntityKind, MediaKind, TitleKind, UnitKind,
+    WatchCut, WatchProgress, WatchReceipt, WorkDomain, WorkRecord, WorkTag, WorkTitle,
 };
 
 use super::text::{self, title_tokens};
@@ -495,6 +494,11 @@ impl VelvetDb {
     /// id, work, span). A `user` alias is sticky: automated provenance never
     /// overwrites it. Returns the alias id.
     pub async fn upsert_alias(&self, alias: &EntityAlias) -> Result<i64> {
+        let conn = self.lock_write_conn().await?;
+        Self::upsert_alias_conn(&conn, alias).await
+    }
+
+    async fn upsert_alias_conn(conn: &Connection, alias: &EntityAlias) -> Result<i64> {
         validate_vocab("namespace", &alias.namespace)?;
         ensure!(
             alias.namespace != LEGACY_NAMESPACE,
@@ -522,9 +526,8 @@ impl VelvetDb {
             validate_span(span)?;
         }
         let span_key = span.as_ref().map(span_json).unwrap_or_default();
-        let conn = self.lock_write_conn().await?;
         ensure!(
-            fetch_work(&conn, alias.work_id).await?.is_some(),
+            fetch_work(conn, alias.work_id).await?.is_some(),
             "work {} does not exist",
             alias.work_id
         );
@@ -584,6 +587,82 @@ impl VelvetDb {
                 col_i64(&row, 0)
             }
         }
+    }
+
+    /// Publish a show's replacement spans in one transaction. Return both
+    /// sides of actual changes to confirmed mappings, including works whose
+    /// last link was removed. A user-owned alias may block an automated write.
+    pub async fn reconcile_anime_crosswalk(
+        &self,
+        show: u64,
+        desired: &[EntityAlias],
+    ) -> Result<HashSet<i64>> {
+        let id = show.to_string();
+        ensure!(
+            !desired.is_empty()
+                && desired.iter().all(|a| {
+                    a.namespace == "tmdb"
+                        && a.entity_kind == "tv"
+                        && a.external_id == id
+                        && a.provenance == "crosswalk"
+                        && a.state == AliasState::Confirmed
+                }),
+            "invalid anime crosswalk"
+        );
+        self.write_tx("reconcile anime crosswalk", async |conn| {
+            let existing = aliases_for_external_conn(conn, "tmdb", "tv", &id).await?;
+            if desired.iter().all(|a| a.span.is_none())
+                && existing.iter().any(|a| {
+                    a.provenance == "crosswalk"
+                        && a.state == AliasState::Confirmed
+                        && a.span.is_some()
+                })
+            {
+                // An unavailable season listing cannot erase known spans.
+                return Ok(HashSet::new());
+            }
+            let key = |a: &EntityAlias| (a.work_id, canonical_span(a.span));
+            let wanted: HashSet<_> = desired.iter().map(key).collect();
+            let confirmed = |aliases: &[EntityAlias]| {
+                aliases
+                    .iter()
+                    .filter(|a| a.state == AliasState::Confirmed)
+                    .map(key)
+                    .collect::<HashSet<_>>()
+            };
+            let before = confirmed(&existing);
+            for alias in desired {
+                let mut next = alias.clone();
+                if let Some(prior) = existing.iter().find(|a| key(a) == key(alias)) {
+                    if prior.provenance == USER_PROVENANCE
+                        || (prior.provenance == alias.provenance
+                            && prior.state == alias.state
+                            && prior.confidence == alias.confidence)
+                    {
+                        continue;
+                    }
+                    // Older imports may omit the default work episode offset.
+                    // Keep their stored key when refreshing the same mapping.
+                    next.span = prior.span;
+                }
+                Self::upsert_alias_conn(conn, &next).await?;
+            }
+            for alias in existing.iter().filter(|a| a.provenance == "crosswalk") {
+                if !wanted.contains(&key(alias)) {
+                    conn.execute(
+                        "DELETE FROM entity_aliases WHERE alias_id = ?1",
+                        (alias.alias_id,),
+                    )
+                    .await?;
+                }
+            }
+            let after = confirmed(&aliases_for_external_conn(conn, "tmdb", "tv", &id).await?);
+            Ok(before
+                .symmetric_difference(&after)
+                .map(|&(work, _)| work)
+                .collect())
+        })
+        .await
     }
 
     pub async fn delete_alias(&self, alias_id: i64) -> Result<bool> {
@@ -719,10 +798,7 @@ impl VelvetDb {
             let conn = self.lock_conn().await?;
             return Ok(work_shape(&conn, wid).await?.map(|_| wid));
         }
-        if let Some(raw) = id.strip_prefix("al:")
-            && !raw.is_empty()
-            && raw.bytes().all(|b| b.is_ascii_digit())
-        {
+        if let Some(raw) = crate::anilist_raw(id) {
             let conn = self.lock_conn().await?;
             let candidates = aliases_for_external_conn(&conn, "anilist", "anime", raw).await?;
             return Ok(match choose_alias(candidates, None) {
@@ -1424,14 +1500,19 @@ impl VelvetDb {
     // Watch receipts
     // -----------------------------------------------------------------------
 
-    /// Record a receipt (newer `last_played` wins). A household, default-cut,
+    /// Record a receipt (newer `last_played` wins). A managed viewer’s default-cut,
     /// single-unit receipt on a legacy-backed work is in the legacy
     /// projection space and is written through the legacy path (tombstones
     /// apply; `source_print` cannot be stored there and is dropped). Returns
     /// rows changed.
     pub async fn upsert_watch_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         validate_receipt(receipt)?;
+        crate::viewer::scope(receipt.viewer_id.clone(), self.write_receipt(receipt)).await
+    }
+
+    async fn write_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         let conn = self.lock_write_conn().await?;
+        crate::viewer::writable(&conn, &receipt.viewer_id).await?;
         let domain = work_domain(&conn, receipt.work_id)
             .await?
             .ok_or_else(|| anyhow!("work {} does not exist", receipt.work_id))?;
@@ -1439,7 +1520,7 @@ impl VelvetDb {
         let legacy_key = read(&self.cache.works)
             .key_of(receipt.work_id)
             .map(str::to_string);
-        if receipt.viewer_id == HOUSEHOLD_VIEWER
+        if crate::viewer::managed(&receipt.viewer_id)
             && receipt.cut == WatchCut::Default
             && let Some(key) = legacy_key
             && let Some((season, episode)) = coord.to_legacy()
@@ -1454,7 +1535,7 @@ impl VelvetDb {
                         | (UnitKind::Episode, Some(1..), Some(_))
                         | (UnitKind::Special, Some(0), Some(_))
                 ),
-                "household default-cut receipts on legacy-backed work {} must be a film, a seasonal episode, \
+                "default-cut receipts on legacy-backed work {} must be a film, a seasonal episode, \
                  or a season-0 special",
                 receipt.work_id
             );
@@ -1542,13 +1623,14 @@ impl VelvetDb {
         }
     }
 
-    /// Delete a viewer's native receipts of one work. The household's legacy
+    /// Delete a viewer's native receipts of one work. Each managed viewer's legacy
     /// projection is owned by watch history (use `remove_history`) and is
     /// left untouched. Returns rows deleted.
     pub async fn delete_watch_receipts(&self, viewer_id: &str, work_id: i64) -> Result<u64> {
         let conn = self.lock_write_conn().await?;
+        crate::viewer::writable(&conn, viewer_id).await?;
         let legacy = read(&self.cache.works).key_of(work_id).is_some();
-        let sql = if legacy && viewer_id == HOUSEHOLD_VIEWER {
+        let sql = if legacy && crate::viewer::managed(viewer_id) {
             format!(
                 "DELETE FROM watch_receipts WHERE viewer_id = ?1 AND work_id = ?2 AND NOT (cut = 'default' AND {PROJECTION_PREDICATE})"
             )
