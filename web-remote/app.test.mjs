@@ -8496,205 +8496,416 @@ test("Browse category switcher: each section is discretely selectable and the me
   assert.equal(setStyle.get("--thumb-w"), "88.0px");
 });
 
-test("unpaired browser on require_auth=true brain stops reconnecting and prompts for 6-digit pairing", async () => {
+test("Issue #61: fresh unpaired browser on require_auth=true brain detects pairing via WS close without looping", async () => {
   const sockets = [];
-  class MockWebSocket {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSING = 2;
-    static CLOSED = 3;
-    constructor(url) {
-      this.url = String(url);
-      this.readyState = MockWebSocket.CONNECTING;
-      this.listeners = new Map();
-      sockets.push(this);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    emit(type, ev = {}) {
-      if (type === "open") this.readyState = MockWebSocket.OPEN;
-      if (type === "close") this.readyState = MockWebSocket.CLOSED;
-      for (const fn of this.listeners.get(type) || []) fn(ev);
-    }
-    close() { this.readyState = MockWebSocket.CLOSED; }
-    send() {}
-  }
-
-  const fetched = [];
-  let retryScheduled = 0;
+  let pairingProbes = 0;
   const remote = loadRemoteHelpers({
     dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing") {
+        pairingProbes += 1;
+        return jsonReply(200, { brain_name: "Docker Brain", lan_url: "http://192.168.1.50:7420", pair_code: "" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+    },
     globals: {
-      WebSocket: MockWebSocket,
-      setTimeout: (fn, ms, ...args) => {
-        if (ms >= 500 && ms <= 9000) retryScheduled += 1;
-        const timer = setTimeout(fn, ms, ...args);
-        timer.unref?.();
-        return timer;
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 0;
+        listeners = new Map();
+        constructor(u) { this.url = String(u); sockets.push(this); }
+        addEventListener(type, fn) { this.listeners.set(type, fn); }
+        close() {}
       },
     },
-    fetchImpl: async (url) => {
-      fetched.push(String(url));
-      if (String(url) === "/api/v1/pairing") {
-        return { ok: true, status: 200, json: async () => ({ brain_name: "Living Brain", pair_code: "" }) };
-      }
-      if (String(url) === "/api/v1/health") {
-        return { ok: true, status: 200, json: async () => ({ ok: true }) };
-      }
-      return { ok: false, status: 401, json: async () => ({ error: "unauthorized" }) };
-    },
   });
 
   await remote.api.connect();
   assert.equal(sockets.length, 1);
-  // Server rejects unauthenticated /ws/remote with HTTP 401 -> browser emits close without open.
-  sockets[0].emit("close");
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
+  // Simulate HTTP 401 upgrade rejection (browser surfaces only `close`).
+  sockets[0].listeners.get("close")?.();
+  await settle();
 
+  assert.ok(pairingProbes >= 1, "unpaired WS close must probe /api/v1/pairing");
   assert.equal(remote.api.pairingRequired, true);
-  assert.equal(retryScheduled, 0, "must not schedule infinite WebSocket reconnects");
   assert.equal(remote.elementById("link-state").dataset.state, "pairing");
   assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
-  assert.equal(remote.elementById("link-state").getAttribute("role"), "button");
-  assert.equal(remote.elementById("pairing-sheet").open, true, "pairing sheet opens automatically on fresh visit");
-  assert.match(remote.elementById("pair-feedback").textContent, /requires pairing/i);
-  assert.match(remote.elementById("pair-feedback").textContent, /6-digit code/);
-  assert.ok(fetched.includes("/api/v1/pairing"));
+  assert.equal(remote.elementById("pairing-sheet").open, true);
+  assert.equal(remote.elementById("pair-manual").open, true);
+  assert.equal(remote.elementById("pair-feedback").dataset.state, "", "initial pairing prompt uses neutral tone, not error");
+  assert.equal(remote.elementById("pair-feedback").textContent, "This Brain requires pairing.");
 
-  // Subsequent connect() attempts stay quietly on pairing without opening another WebSocket.
+  // Subsequent connect() calls must stay stopped instead of looping WebSockets.
   await remote.api.connect();
-  assert.equal(sockets.length, 1);
+  assert.equal(sockets.length, 1, "must not open another WebSocket while pairing is required");
 });
 
-test("unpaired browser opening #setup on require_auth=true brain shows Pairing needed and Setup note without hijacking Setup", async () => {
-  const sockets = [];
-  class MockWebSocket {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSING = 2;
-    static CLOSED = 3;
-    constructor(url) {
-      this.url = String(url);
-      this.readyState = MockWebSocket.CONNECTING;
-      this.listeners = new Map();
-      sockets.push(this);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    close() { this.readyState = MockWebSocket.CLOSED; }
-    send() {}
-  }
-
+test("Issue #61: #setup?token= on require_auth=true brain keeps Setup unobstructed, shows pairing notice, and stops WS loop", async () => {
+  let wsConstructed = 0;
+  let ticketRequests = 0;
+  const setupPayload = {
+    brain_name: "Unraid Brain",
+    lan_url: "http://192.168.1.50:7420",
+    needs_setup: true,
+    require_auth: true,
+    setup_token_required: true,
+    setup_unlocked: true,
+    slots: [],
+  };
   const remote = loadRemoteHelpers({
     dom: true,
-    globals: { WebSocket: MockWebSocket },
-    fetchImpl: async (url) => {
-      if (String(url) === "/api/v1/setup/status") {
-        return {
-          ok: true,
-          status: 200,
-          headers: new Map([["content-type", "application/json"]]),
-          json: async () => ({
-            brain_name: "Living Brain",
-            needs_setup: false,
-            require_auth: true,
-            setup_token_required: true,
-            setup_unlocked: true,
-            slots: [],
-          }),
-        };
+    href: "http://192.168.1.50:7420/remote#setup?token=setup-tok-123",
+    fetchImpl: async (url, init) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") return jsonReply(200, setupPayload);
+      if (path === "/api/v1/pairing") {
+        const authed = Boolean(init?.headers?.Authorization);
+        return jsonReply(200, {
+          brain_name: "Unraid Brain",
+          lan_url: "http://192.168.1.50:7420",
+          pair_code: authed ? "654321" : "",
+        });
       }
-      if (String(url) === "/api/v1/pairing") {
-        return { ok: true, status: 200, json: async () => ({ brain_name: "Living Brain", pair_code: "" }) };
+      if (path === "/api/v1/pairing/exchange") {
+        return jsonReply(200, { token: "fresh-bearer-1", token_type: "Bearer" });
       }
-      return { ok: true, status: 200, json: async () => ({}) };
+      if (path === "/api/v1/ws/ticket") {
+        ticketRequests += 1;
+        return jsonReply(200, { ticket: "ws-ticket-1" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor(u) { this.url = String(u); wsConstructed += 1; }
+        addEventListener(type, fn) { this.listeners.set(type, fn); }
+        close() {}
+      },
     },
   });
 
-  remote.api.openSetupSheet("setup");
-  assert.equal(remote.elementById("setup-sheet").open, true);
-  await remote.api.loadSetupStatus({ silent: true });
+  await remote.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  await remote.api.connect();
+  await settle();
 
-  assert.equal(remote.api.pairingRequired, true);
+  assert.equal(remote.elementById("setup-sheet").open, true, "Setup sheet stays open");
+  assert.equal(remote.elementById("pairing-sheet").open, false, "must not hijack open Setup sheet with Pairing modal");
   assert.equal(remote.elementById("link-state").dataset.state, "pairing");
   assert.equal(remote.elementById("link-label").textContent, "Pairing needed");
-  assert.equal(remote.elementById("pairing-sheet").open, false, "must not cover an open Setup sheet");
-  assert.equal(remote.elementById("setup-pairing-note").hidden, false, "Setup shows distinct pairing notice");
+  assert.equal(remote.elementById("setup-pairing-notice").hidden, false, "inline pairing notice is shown inside Setup");
+  assert.equal(wsConstructed, 0, "connect() skips WS when setup/status already reported require_auth=true");
 
-  // Calling connect() now avoids opening any unauthenticated WebSocket at all.
-  await remote.api.connect();
-  assert.equal(sockets.length, 0);
-
-  // Clicking the Setup pairing button switches cleanly to the Pairing sheet.
-  remote.elementById("setup-pairing-open").dispatch("click");
+  // Clicking "Pair this browser" switches cleanly from Setup to Pairing focused on manual code entry.
+  remote.elementById("setup-pair-now").dispatch("click");
+  await settle();
   assert.equal(remote.elementById("setup-sheet").open, false);
   assert.equal(remote.elementById("pairing-sheet").open, true);
+  assert.equal(remote.elementById("pair-manual").open, true);
 
-  // Also verify HTML carries the pairing notice and clear 6-digit code instructions.
-  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
-  assert.match(html, /id="setup-pairing-note"/);
-  assert.match(html, /separately from Web Remote pairing/);
-  assert.match(html, /\/api\/v1\/pairing/);
+  // Entering the 6-digit code pairs, clears pairingRequired, hides the notice, and connects via WS ticket.
+  remote.elementById("pair-input").value = "482 913";
+  remote.elementById("pair-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(remote.api.authToken, "fresh-bearer-1");
+  assert.equal(remote.api.pairingRequired, false);
+  assert.equal(remote.elementById("setup-pairing-notice").hidden, true);
+  assert.equal(ticketRequests, 1);
+  assert.equal(wsConstructed, 1);
 });
 
-test("open-LAN brain still schedules reconnect when unauthenticated WebSocket closes before opening", async () => {
-  const sockets = [];
-  class MockWebSocket {
-    static CONNECTING = 0;
-    static OPEN = 1;
-    static CLOSING = 2;
-    static CLOSED = 3;
-    constructor(url) {
-      this.url = String(url);
-      this.readyState = MockWebSocket.CONNECTING;
-      this.listeners = new Map();
-      sockets.push(this);
-    }
-    addEventListener(type, fn) {
-      if (!this.listeners.has(type)) this.listeners.set(type, []);
-      this.listeners.get(type).push(fn);
-    }
-    emit(type, ev = {}) {
-      if (type === "close") this.readyState = MockWebSocket.CLOSED;
-      for (const fn of this.listeners.get(type) || []) fn(ev);
-    }
-    close() { this.readyState = MockWebSocket.CLOSED; }
-    send() {}
-  }
-
-  let retryScheduled = 0;
+test("Issue #61: closing Setup sheet, failed #pair= link, unpaired HTTP 401, and tapping header pill all guide pairing cleanly", async () => {
+  // 1) Closing Setup while unpaired & require_auth=true prompts pairing once; tapping #link-state re-opens it.
   const remote = loadRemoteHelpers({
     dom: true,
+    href: "http://192.168.1.50:7420/remote#setup?token=tok",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  await remote.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  assert.equal(remote.elementById("setup-sheet").open, true);
+  assert.equal(remote.elementById("pairing-sheet").open, false);
+
+  remote.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(remote.elementById("pairing-sheet").open, true, "closing Setup sheet prompts pairing once");
+
+  remote.elementById("pairing-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  remote.elementById("link-state").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("pairing-sheet").open, true, "tapping Pairing needed pill opens pairing sheet");
+  assert.equal(remote.elementById("pair-manual").open, true);
+
+  // 2) Expired/bad #pair= fragment surfaces the exchange error instead of looping silently.
+  const badPair = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#pair=000000",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(403, { error: "invalid pairing code" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+    },
+  });
+  await badPair.api.applyLocationIntent({ fromHashChange: false });
+  await settle();
+  assert.equal(badPair.elementById("pairing-sheet").open, true);
+  assert.equal(badPair.elementById("pair-feedback").textContent, "That code is invalid or expired.");
+
+  // 3) Unpaired HTTP 401 on a control route (without stored token) also transitions to Pairing needed.
+  const http401 = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/home") return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+  });
+  await assert.rejects(() => http401.api.getJson("/api/v1/home"));
+  await settle();
+  assert.equal(http401.api.pairingRequired, true);
+  assert.equal(http401.elementById("link-state").dataset.state, "pairing");
+  assert.equal(http401.elementById("pairing-sheet").open, true);
+});
+
+test("Issue #61 adversarial hardening: single-use 64-hex link, overlapping probes, require_auth disable, Setup deferral, idle card, and #link-state", async () => {
+  // 1) 64-hex single-use pairing link token in #pair= exchanges cleanly via { token } and gates reconnectNow() while in flight.
+  const linkToken = "a".repeat(64);
+  let resolveExchange;
+  let exchangeBody = null;
+  let earlyWsCount = 0;
+  const slowPair = loadRemoteHelpers({
+    dom: true,
+    href: `http://192.168.1.50:7420/remote#pair=${linkToken}`,
+    fetchImpl: (url, init) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") {
+        exchangeBody = JSON.parse(init.body);
+        return new Promise((resolve) => {
+          resolveExchange = () => resolve(jsonReply(200, { token: "tok-from-link", token_type: "Bearer" }));
+        });
+      }
+      if (path === "/api/v1/pairing") return Promise.resolve(jsonReply(200, { brain_name: "Brain", pair_code: "" }));
+      return Promise.resolve(jsonReply(200, {}));
+    },
     globals: {
-      WebSocket: MockWebSocket,
-      setTimeout: (fn, ms, ...args) => {
-        if (ms >= 500 && ms <= 9000) retryScheduled += 1;
-        const timer = setTimeout(fn, ms, ...args);
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        constructor() { earlyWsCount += 1; }
+        addEventListener() {}
+        close() {}
+      },
+    },
+  });
+  const intentPromise = slowPair.api.applyLocationIntent({ fromHashChange: false });
+  // Simulate visibilitychange / online resume arriving mid-exchange.
+  slowPair.api.reconnectNow();
+  await settle();
+  assert.equal(earlyWsCount, 0, "must not open unpaired WebSocket while #pair= exchange is in flight");
+  assert.equal(slowPair.elementById("pairing-sheet").open, false, "must not pop erroneous pairing modal during slow valid exchange");
+  resolveExchange();
+  await intentPromise;
+  assert.deepEqual(exchangeBody, { token: linkToken, role: "remote", device_name: "Web Remote" });
+  assert.equal(slowPair.api.authToken, "tok-from-link");
+
+  // 2) Astra P1 #1: Overlapping WS-close probe + HTTP 401 probe returning 502 preserves reconnect scheduling.
+  let resolveProbe;
+  let scheduledDelays = [];
+  const sockets = [];
+  const overlap = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing") {
+        return new Promise((resolve) => {
+          resolveProbe = () => resolve(jsonReply(502, { error: "bad gateway" }));
+        });
+      }
+      if (path === "/api/v1/home") return Promise.resolve(jsonReply(401, { code: "UNAUTHORIZED", error: "auth" }));
+      return Promise.resolve(jsonReply(200, {}));
+    },
+    globals: {
+      setTimeout: (fn, ms) => {
+        scheduledDelays.push(ms);
+        const timer = setTimeout(fn, ms);
         timer.unref?.();
         return timer;
       },
-    },
-    fetchImpl: async (url) => {
-      if (String(url) === "/api/v1/pairing") {
-        return { ok: true, status: 200, json: async () => ({ brain_name: "Open LAN", pair_code: "482913" }) };
-      }
-      return { ok: true, status: 200, json: async () => ({}) };
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 0;
+        listeners = new Map();
+        constructor() { sockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
     },
   });
+  await overlap.api.connect();
+  scheduledDelays = [];
+  sockets[0].listeners.get("close")?.();
+  await assert.rejects(() => overlap.api.getJson("/api/v1/home"));
+  resolveProbe();
+  await settle();
+  assert.equal(overlap.elementById("link-state").dataset.state, "reconnecting");
+  assert.ok(scheduledDelays.some((ms) => ms >= 500 && ms < 2000), "must preserve WS reconnect timer after overlapping 502 probe");
 
-  await remote.api.connect();
-  assert.equal(sockets.length, 1);
-  sockets[0].emit("close");
-  await new Promise((r) => setImmediate(r));
-  await new Promise((r) => setImmediate(r));
+  // 3) Astra P1 #2: Disabling require_auth recovers on reconnectNow() AND on loadPairing() returning a live code.
+  let openLanNow = false;
+  const openSockets = [];
+  const recover = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: !openLanNow, setup_token_required: !openLanNow, setup_unlocked: openLanNow, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") {
+        return jsonReply(200, { brain_name: "Brain", lan_url: "http://192.168.1.50:7420", pair_code: openLanNow ? "654321" : "" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor() { openSockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
+    },
+  });
+  await recover.api.loadSetupStatus({ silent: true });
+  await settle();
+  assert.equal(recover.api.pairingRequired, true);
+  assert.equal(recover.elementById("idle-title").textContent, "Pair this browser");
+  assert.equal(recover.elementById("idle-pair").hidden, false);
+  assert.equal(recover.elementById("link-state").disabled, false);
+  assert.equal(recover.elementById("link-state").getAttribute("aria-label"), "Pairing needed — pair this browser");
 
-  assert.equal(remote.api.pairingRequired, false);
-  assert.equal(remote.elementById("link-state").dataset.state, "reconnecting");
-  assert.equal(remote.elementById("pairing-sheet").open, false);
-  assert.equal(retryScheduled, 1);
+  // Brain restarts into open-LAN mode -> resume revalidates and reconnects!
+  openLanNow = true;
+  recover.api.reconnectNow();
+  await settle();
+  assert.equal(recover.api.pairingRequired, false, "reconnectNow must clear stale pairingRequired once Brain is open LAN");
+  assert.equal(openSockets.length, 1, "must reconnect WebSocket on open LAN");
+  openSockets[0].listeners.get("open")?.();
+  await settle();
+  assert.equal(recover.elementById("link-state").disabled, true, "#link-state must not be interactive while live");
+  assert.equal(recover.elementById("idle-pair").hidden, true);
+
+  // 4) Astra P2 #3 & #6 + Opus #12: Stale token + #setup?token= and combined #setup?token=&pair=<bad> do not stack Pairing above Setup and preserve error.
+  const combined = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "revoked-tok" },
+    href: `http://192.168.1.50:7420/remote#setup?token=setup-tok&pair=${"f".repeat(64)}`,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(403, { error: "invalid or expired" });
+      if (path === "/api/v1/ws/ticket") return jsonReply(401, { code: "UNAUTHORIZED", error: "revoked" });
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  await combined.api.applyLocationIntent({ fromHashChange: false });
+  await combined.api.connect();
+  await settle();
+  assert.equal(combined.elementById("setup-sheet").open, true);
+  assert.equal(combined.elementById("pairing-sheet").open, false, "revoked token must not stack Pairing above open Setup");
+  assert.equal(combined.elementById("setup-pairing-notice").hidden, false);
+  assert.equal(combined.elementById("setup-token-gate-foot").hidden, true, "must hide redundant gate footer while pairing notice is shown");
+
+  combined.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(combined.elementById("pairing-sheet").open, true, "closing Setup shows deferred pairing prompt");
+  assert.equal(combined.elementById("pair-feedback").dataset.state, "error");
+  assert.match(combined.elementById("pair-feedback").textContent, /expired|revoked/i);
+
+  // 5) Astra P1 #1 + Opus P1 #1: #pair= hash change returning 409 AUTH_NOT_REQUIRED silently transitions to open LAN and reconnects!
+  const openLanSockets = [];
+  const openLanTransition = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote#pair=482913",
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/pairing/exchange") return jsonReply(409, { code: "AUTH_NOT_REQUIRED", error: "pairing disabled" });
+      if (path === "/api/v1/pairing") return jsonReply(200, { brain_name: "Open Brain", lan_url: "http://192.168.1.50:7420", pair_code: "654321" });
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        readyState = 1;
+        listeners = new Map();
+        constructor() { openLanSockets.push(this); }
+        addEventListener(t, fn) { this.listeners.set(t, fn); }
+        close() {}
+      },
+    },
+  });
+  await openLanTransition.api.applyLocationIntent({ fromHashChange: true });
+  await settle();
+  assert.equal(openLanTransition.api.pairingRequired, false);
+  assert.equal(openLanTransition.elementById("pairing-sheet").open, false, "409 AUTH_NOT_REQUIRED must not pop an error modal");
+  assert.equal(openLanSockets.length, 1, "409 AUTH_NOT_REQUIRED must reconnect after clearing pairingExchangeInFlight");
+  await openLanTransition.api.loadPairing();
+  assert.equal(openLanTransition.elementById("pair-manual").hidden, true, "open-LAN pairing sheet hides dead-end manual entry");
+
+  // 6) Astra P2 #3 + Opus nit: failed #pair= hash change while Setup is ALREADY open does not stack Pairing above Setup,
+  // and truncated link tokens get a clear incomplete-link message.
+  const hashWhileSetup = loadRemoteHelpers({
+    dom: true,
+    href: "http://192.168.1.50:7420/remote",
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/setup/status") {
+        return jsonReply(200, { require_auth: true, setup_token_required: true, setup_unlocked: true, needs_setup: false, slots: [] });
+      }
+      return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+    },
+  });
+  hashWhileSetup.api.openSetupSheet("setup");
+  await settle();
+  hashWhileSetup.sandbox.location.hash = `#pair=${"a".repeat(63)}`;
+  await hashWhileSetup.api.applyLocationIntent({ fromHashChange: true });
+  await settle();
+  assert.equal(hashWhileSetup.elementById("setup-sheet").open, true);
+  assert.equal(hashWhileSetup.elementById("pairing-sheet").open, false, "hashchange #pair= failure must not stack above open Setup");
+  hashWhileSetup.elementById("setup-sheet").close();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await settle();
+  assert.equal(hashWhileSetup.elementById("pairing-sheet").open, true);
+  assert.match(hashWhileSetup.elementById("pair-feedback").textContent, /incomplete/i);
 });

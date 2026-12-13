@@ -1015,6 +1015,62 @@ async fn setup_url_uses_the_lan_url_from_the_brain() {
 }
 
 #[tokio::test]
+async fn pair_url_mints_short_lived_links_and_surfaces_auth_errors() {
+    let dir = Scratch::new();
+    let tok = "a".repeat(64);
+    let expected = json!({
+        "brain_name": "Living Room Brain",
+        "pair_url": format!("http://192.168.1.50:7420/remote#pair={tok}"),
+        "expires_in_secs": 300,
+        "single_use": true,
+        "mdns_pair_url": format!("http://velvet.local:7420/remote#pair={tok}"),
+        "tailscale_pair_url": format!("http://100.64.0.9:7420/remote#pair={tok}"),
+    });
+    let reply = expected.clone();
+    let server = Mock::serve(Router::new().route(
+        "/api/v1/pairing/link",
+        post(move || async move { Json(reply) }),
+    ))
+    .await;
+    let json_out = parsed(
+        &dir.run(&["pair-url", "--brain", &server.url, "--json"])
+            .await,
+        0,
+    );
+    assert_eq!(json_out, expected);
+    assert!(json_out.get("pair_code").is_none());
+    assert!(json_out.get("token").is_none());
+
+    let human = dir.run(&["pair-url", "--brain", &server.url]).await;
+    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(human.stdout).unwrap().trim(),
+        format!("http://192.168.1.50:7420/remote#pair={tok}")
+    );
+
+    let open_lan = Mock::serve(Router::new().route(
+        "/api/v1/pairing/link",
+        post(|| async {
+            (
+                axum::http::StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "AUTH_NOT_REQUIRED",
+                    "error": "pairing links are only needed when require_auth is enabled",
+                    "hint": "Authentication is disabled on this Brain; open http://192.168.1.50:7420/remote directly.",
+                })),
+            )
+        }),
+    ))
+    .await;
+    let err = parsed(
+        &dir.run(&["pair-url", "--brain", &open_lan.url, "--json"])
+            .await,
+        1,
+    );
+    assert_eq!(err["code"], "AUTH_NOT_REQUIRED");
+}
+
+#[tokio::test]
 async fn service_print_only_renders_both_platforms_without_writing_files() {
     let dir = Scratch::new();
     let config = "config & unusual % name.toml";
@@ -1499,8 +1555,9 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(list["id"], 2);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     for name in [
+        "velvet_get_pair_url",
         "velvet_plan",
         "velvet_commit",
         "velvet_plan_status",

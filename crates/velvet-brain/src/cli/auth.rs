@@ -8,7 +8,7 @@ use tokio::time::Instant;
 use url::Url;
 use velvet_proto::{
     DeviceAuthPollRequest, DeviceAuthPollResponse, DeviceAuthStartRequest, DeviceAuthStartResponse,
-    DeviceAuthStatus, SetupTokenResponse,
+    DeviceAuthStatus, PairingLinkResponse, SetupTokenResponse,
 };
 
 use super::{BrainClient, Output, brain_target, is_loopback, response_json};
@@ -273,4 +273,62 @@ pub(super) async fn setup_url(cli: &CliOptions, brain: Option<Url>) -> Result<Ou
     }
     let text = url.to_string();
     Ok(Output::new(setup)?.human(text))
+}
+
+fn validate_pair_link_url(raw: &str, label: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("brain returned an invalid {label}");
+    }
+    let url = Url::parse(raw).with_context(|| format!("brain returned an invalid {label}"))?;
+    let token = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("pair="))
+        .unwrap_or("");
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || !url.path().trim_end_matches('/').ends_with("/remote")
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        bail!("brain returned an invalid {label}");
+    }
+    Ok(url.to_string())
+}
+
+pub(super) async fn pair_url(cli: &CliOptions, brain: Option<Url>) -> Result<Output> {
+    let (base, config) = brain_target(cli, brain)?;
+    let client = BrainClient::new(base, config.as_ref())?;
+    let response = client
+        .request(Method::POST, "/api/v1/pairing/link")
+        .send()
+        .await
+        .map_err(|_| {
+            super::CliError::runtime(
+                "brain_unreachable",
+                "could not reach the brain to mint a pairing link",
+                Some("Start velvet-brain serve or verify --brain URL."),
+            )
+        })?;
+    let mut link: PairingLinkResponse = response_json(response, "pairing link request").await?;
+    if link.expires_in_secs == 0 {
+        bail!("brain returned an invalid pairing link expiry");
+    }
+    link.pair_url = validate_pair_link_url(&link.pair_url, "pairing URL")?;
+    link.mdns_pair_url = link
+        .mdns_pair_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| validate_pair_link_url(u, "mDNS pairing URL"))
+        .transpose()?;
+    link.tailscale_pair_url = link
+        .tailscale_pair_url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .map(|u| validate_pair_link_url(u, "Tailscale pairing URL"))
+        .transpose()?;
+    let text = link.pair_url.clone();
+    Ok(Output::new(link)?.human(text))
 }

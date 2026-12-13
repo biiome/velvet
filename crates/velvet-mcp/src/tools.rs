@@ -168,6 +168,36 @@ impl McpServer {
                 )?;
                 Ok(json!({"setup_url":res.setup_url,"expires_in_secs":res.expires_in_secs}))
             }
+            "velvet_get_pair_url" => {
+                let res: PairingLinkResponse = decode(
+                    self.send(self.request(Method::POST, "api/v1/pairing/link"))
+                        .await?,
+                )?;
+                if res.expires_in_secs == 0 {
+                    return Err(invalid_response());
+                }
+                let mut out = json!({
+                    "brain_name": compact_text(&res.brain_name),
+                    "pair_url": validate_pair_link_url(&res.pair_url)?,
+                    "expires_in_secs": res.expires_in_secs,
+                    "single_use": res.single_use,
+                });
+                if let Some(mdns) = res
+                    .mdns_pair_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    out["mdns_pair_url"] = json!(validate_pair_link_url(mdns)?);
+                }
+                if let Some(ts) = res
+                    .tailscale_pair_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                {
+                    out["tailscale_pair_url"] = json!(validate_pair_link_url(ts)?);
+                }
+                Ok(out)
+            }
             "velvet_list_devices" => self.send(self.request(Method::GET, "api/v1/devices")).await,
             "velvet_set_device_audio_profile" => {
                 let req = self
@@ -381,6 +411,29 @@ fn plan_segment(id: &str) -> ToolResult<&str> {
             "Use the plan_id returned by velvet_plan.",
         ))
     }
+}
+
+fn validate_pair_link_url(raw: &str) -> ToolResult<String> {
+    if raw.chars().any(char::is_control) {
+        return Err(invalid_response());
+    }
+    let url = Url::parse(raw).map_err(|_| invalid_response())?;
+    let token = url
+        .fragment()
+        .and_then(|f| f.strip_prefix("pair="))
+        .unwrap_or("");
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || !url.path().trim_end_matches('/').ends_with("/remote")
+        || token.len() != 64
+        || !token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(invalid_response());
+    }
+    Ok(url.to_string())
 }
 
 fn candidate_summary(s: &StreamCandidate) -> Value {

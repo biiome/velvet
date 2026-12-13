@@ -56,6 +56,7 @@ Make onboarding feel calm, intentional, and unmistakably Velvet — quiet home-c
 | --- | --- |
 | OAuth device code (`realdebrid`, `trakt`) | Start with `velvet-brain auth <provider> --no-wait --json`. Share the verification URL and user code, then run `velvet-brain auth poll <provider> <session_id> --json` at the returned interval. |
 | API key (`tmdb`, `premiumize`, `torbox`, `alldebrid`, `mdblist`) | Run `velvet-brain setup-url --json` and give the user the returned link. |
+| Web Remote pairing (`brain.require_auth = true`) | Run `velvet-brain pair-url --json` (or MCP `velvet_get_pair_url`) and give the user one of the returned 5-minute single-use `#pair=…` links (never read or print `admin.token`). |
 | Custom Stremio addon | Use **Stream Sources** on the setup page, or have the user run `velvet-brain addon add <id>` in their own terminal. |
 | Jellyfin, Plex, WebDAV | Use the setup page for public HTTPS servers. For a LAN server, the user runs `velvet-brain adapter add` with `--allow-private-network` on the brain host and enters the credential at the hidden prompt (Step 3). |
 
@@ -75,7 +76,7 @@ Also:
 - `init`, `setup`, `doctor`, `service install`, and `docker compose up` are safe to re-run. Never delete `config/`, `data/`, `velvet.toml`, or `secrets.toml` to "start fresh".
 - **Ask before** installing system packages, using `sudo`, creating services, opening firewall ports, or installing an app on a TV. Explain what and why in one sentence.
 - **Prebuilt beats source.** Install a release binary or the Docker image. Build from source only if the user explicitly wants a development setup.
-- **Run `velvet …` on the brain host** (or through `docker compose exec`), as the same user as the brain. Every time the brain starts it writes a new random admin token to `<data_dir>/admin.token` (mode `0600`, or on Windows readable only by your account). The CLI and `velvet-brain mcp` read it automatically for the configured loopback URL; `setup-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback alone doesn't grant admin access, and proxied requests never do. From another machine the user sets `VELVET_BRAIN_URL` to the target origin and exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and you add `--brain http://<host>:7420`.
+- **Run `velvet …` on the brain host** (or through `docker compose exec`), as the same user as the brain. Every time the brain starts it writes a new random admin token to `<data_dir>/admin.token` (mode `0600`, or on Windows readable only by your account). The CLI and `velvet-brain mcp` read it automatically for the configured loopback URL; `setup-url`, `pair-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback alone doesn't grant admin access, and proxied requests never do. From another machine the user sets `VELVET_BRAIN_URL` to the target origin and exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and you add `--brain http://<host>:7420`.
 - If the user's agent host supports MCP, registering `velvet-brain mcp` gives you typed tools for steps 3–6 (`velvet_doctor`, `velvet_start_device_auth`, `velvet_test_resolve`, …). See [docs/AGENT-SETUP.md § MCP server](https://github.com/getvelvet/velvet/blob/master/docs/AGENT-SETUP.md#mcp-server). The CLI path below works everywhere.
 
 ---
@@ -472,7 +473,7 @@ When the user asks how to reach their home Velvet Brain while traveling (hotel, 
    Mention `https://getvelvet.tv/away` if they want a spare launcher or step-by-step refresher later.
 3. If `tailscale.state` is `"stopped"` or `"not_found"`, offer to start or install Tailscale on the Brain host (ask first). No `velvet.toml` edit is required afterwards — Velvet auto-detects its Tailscale IP and exact MagicDNS `.ts.net` name automatically.
 4. For optional HTTPS without `:7420`, use `tailscale serve --bg 7420` and `velvet-brain config set brain.tailscale_url https://<host>.<tailnet>.ts.net --json`.
-5. If `brain.require_auth = true`, phones pair once on the away origin (ideally tested once at home from **Phone Pairing → Away from home**); TVs enroll with the 8-digit code in `<data_dir>/tv-pairing-code`.
+5. If `brain.require_auth = true`, phones pair once on the away origin (run `velvet-brain pair-url --json` and open `tailscale_pair_url` within 5 minutes, or use **Phone Pairing → Away from home** from an already-paired phone); TVs enroll with the 8-digit code in `<data_dir>/tv-pairing-code`.
 6. Never suggest port-forwarding `7420` to the internet, and never send the user's Tailscale address to any third-party service.
 
 ---
@@ -493,6 +494,7 @@ When the user asks how to reach their home Velvet Brain while traveling (hotel, 
 | `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins` (Linux/macOS) or `%LOCALAPPDATA%\Velvet\plugins` (Windows). Docker: `/data/plugins` persists in `./data`; core plugins auto-refresh from `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
 | `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not private, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user sets `VELVET_BRAIN_URL` to the target origin and renews `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
+| Web Remote shows **Pairing needed** (`brain.require_auth = true`) | Browser has no paired bearer token yet (setup links unlock Brain settings separately) | Run `velvet-brain pair-url --json` (Docker: `docker compose exec velvet velvet pair-url --json`) or MCP `velvet_get_pair_url` and give the user one 5-minute single-use `#pair=…` link |
 | Setup page asks for a token after opening an old link | Link used `?setup_token=…`, which is no longer accepted | Run `velvet setup-url --json` and send the fresh `#setup?token=…` link |
 | `tv sideload … --brain-url` returns `provision_failed` | TV rejected the URL, or the app is too old to have the provisioning receiver | Check the URL is `http(s)://<brain-lan-ip>:7420`, install the latest APK, and retry the `am broadcast` from Step 4 |
 | Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |

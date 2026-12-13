@@ -106,6 +106,17 @@ async fn http(
         ("POST", "/api/v1/setup/token") => {
             json!({"token":"PRIVATE","setup_url":"http://localhost/remote#setup?token=short","expires_in_secs":900})
         }
+        ("POST", "/api/v1/pairing/link") => {
+            let tok = "b".repeat(64);
+            json!({
+                "brain_name": "Velvet Brain",
+                "pair_url": format!("http://192.168.1.50:7420/remote#pair={tok}"),
+                "expires_in_secs": 300,
+                "single_use": true,
+                "mdns_pair_url": format!("http://velvet.local:7420/remote#pair={tok}"),
+                "tailscale_pair_url": format!("http://100.64.0.1:7420/remote#pair={tok}"),
+            })
+        }
         ("GET", "/api/v1/devices") => json!([device()]),
         ("POST", "/api/v1/devices/tv/profile") => {
             json!(velvet_proto::DeviceProfile::fire_tv_aftdct31("tv"))
@@ -223,6 +234,7 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!({"provider":"trakt","session_id":"session"}),
         ),
         ("get_setup_url", json!({})),
+        ("get_pair_url", json!({})),
         ("list_devices", json!({})),
         (
             "set_device_audio_profile",
@@ -271,7 +283,7 @@ async fn all_tools_use_the_brain_wire_contract() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 22);
+    assert_eq!(tools.len(), 23);
     assert_eq!(
         names,
         cases().iter().map(|(n, _)| format!("velvet_{n}")).collect()
@@ -304,6 +316,25 @@ async fn all_tools_use_the_brain_wire_contract() {
             "start_device_auth" => assert_eq!(value["session_id"], "session"),
             "poll_device_auth" => assert_eq!(value["retry_after_secs"], 2),
             "get_setup_url" => assert!(value.get("token").is_none()),
+            "get_pair_url" => {
+                let tok = "b".repeat(64);
+                assert!(value.get("pair_code").is_none());
+                assert!(value.get("token").is_none());
+                assert_eq!(value["expires_in_secs"], 300);
+                assert_eq!(value["single_use"], true);
+                assert_eq!(
+                    value["pair_url"],
+                    format!("http://192.168.1.50:7420/remote#pair={tok}")
+                );
+                assert_eq!(
+                    value["mdns_pair_url"],
+                    format!("http://velvet.local:7420/remote#pair={tok}")
+                );
+                assert_eq!(
+                    value["tailscale_pair_url"],
+                    format!("http://100.64.0.1:7420/remote#pair={tok}")
+                );
+            }
             "list_devices" => assert_eq!(value["items"][0]["telemetry"]["audio_codec"], "ac3"),
             "set_device_audio_profile" => assert_eq!(value["device_id"], "tv"),
             "test_resolve" => {
@@ -817,4 +848,94 @@ async fn import_keeps_confirmed_count_on_incomplete_receipt() {
     assert_eq!(error["code"], "invalid_import_receipt");
     assert_eq!(error["confirmed_imported"], 497, "{error}");
     assert_eq!(error["batch_start"], 500);
+}
+
+#[tokio::test]
+async fn get_pair_url_reloads_rotated_admin_token_after_401_and_surfaces_auth_not_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let token_path = dir.path().join("admin.token");
+    let old_token = "1".repeat(64);
+    let new_token = "2".repeat(64);
+    std::fs::write(&token_path, &old_token).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let expected = new_token.clone();
+    let tok = "c".repeat(64);
+    let link_body = json!({
+        "brain_name": "Restarted Brain",
+        "pair_url": format!("http://192.168.1.50:7420/remote#pair={tok}"),
+        "expires_in_secs": 300,
+        "single_use": true,
+    });
+    let app = Router::new().route(
+        "/api/v1/pairing/link",
+        post(move |headers: HeaderMap| {
+            let expected = expected.clone();
+            let link_body = link_body.clone();
+            async move {
+                let got = headers
+                    .get("x-velvet-admin-token")
+                    .and_then(|v| v.to_str().ok());
+                if got == Some(expected.as_str()) {
+                    (StatusCode::OK, Json(link_body))
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(json!({
+                            "code": "UNAUTHORIZED",
+                            "error": "an admin token or bearer token is required",
+                            "hint": "Reload admin.token",
+                        })),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+    let s = McpServer::new(McpConfig {
+        brain_url: url,
+        admin_token: Some(old_token),
+        admin_token_path: Some(token_path.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    // Simulate a Brain restart rotating admin.token on disk before calling velvet_get_pair_url.
+    std::fs::write(&token_path, &new_token).unwrap();
+    let r = call(&s, "get_pair_url", json!({})).await;
+    handle.abort();
+    assert_eq!(r["result"]["isError"], false, "{r}");
+    assert_eq!(
+        r["result"]["structuredContent"]["pair_url"],
+        format!("http://192.168.1.50:7420/remote#pair={tok}")
+    );
+
+    // Open-LAN Brain returns 409 AUTH_NOT_REQUIRED, surfaced cleanly as a structured tool error.
+    let open_app = Router::new().route(
+        "/api/v1/pairing/link",
+        post(|| async {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "code": "AUTH_NOT_REQUIRED",
+                    "error": "pairing links are only needed when require_auth is enabled",
+                    "hint": "Open /remote directly.",
+                })),
+            )
+        }),
+    );
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let s2 = server(&format!("http://{}", listener2.local_addr().unwrap()));
+    let handle2 = tokio::spawn(async { axum::serve(listener2, open_app).await.unwrap() });
+    let r2 = call(&s2, "get_pair_url", json!({})).await;
+    handle2.abort();
+    assert_eq!(r2["result"]["isError"], true);
+    assert_eq!(
+        r2["result"]["structuredContent"]["code"],
+        "AUTH_NOT_REQUIRED"
+    );
 }

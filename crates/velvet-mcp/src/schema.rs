@@ -123,6 +123,12 @@ pub fn catalog() -> &'static [Value] {
                 &create,
             ),
             tool(
+                "velvet_get_pair_url",
+                "Mint a short-lived (5 min), single-use browser pairing link for a require_auth Brain (open only one URL; expires automatically).",
+                object(json!({}), &[]),
+                &create,
+            ),
+            tool(
                 "velvet_list_devices",
                 "List registered devices with profile and latest telemetry.",
                 object(json!({}), &[]),
