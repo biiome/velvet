@@ -816,6 +816,43 @@ class ProtocolTest {
         assertEquals(true, ext.getBoolean("ok"))
         assertEquals(false, ext.getBoolean("saved"))
 
+        val watchedBroadcast = RemoteCommand.parse(
+            """{"type":"watched_changed","media_id":"movie:42","kind":"movie","scope":"title","watched":true}""",
+            deviceId = "tv-1",
+        ) as RemoteCommand.WatchedChanged
+        assertEquals("movie:42", watchedBroadcast.mediaId)
+        assertEquals("title", watchedBroadcast.scope)
+        assertEquals(true, watchedBroadcast.watched)
+
+        val extWatched = JSONObject(EnginePayloads.externalWatchedChanged(watchedBroadcast.mediaId, watchedBroadcast.watched!!))
+        assertEquals("external_watched", extWatched.getString("action"))
+        assertEquals(true, extWatched.getBoolean("ok"))
+        assertEquals("movie:42", extWatched.getString("media_id"))
+        assertEquals("title", extWatched.getString("scope"))
+        assertEquals(true, extWatched.getBoolean("watched"))
+        assertEquals(false, extWatched.has("latest_progress"))
+
+        val rewatch = JSONObject(
+            EnginePayloads.externalWatchedChanged(
+                "movie:42",
+                watched = false,
+                latestProgress = JSONObject("""{"percent":25.0,"watched":false}"""),
+            ),
+        )
+        assertEquals(false, rewatch.getBoolean("watched"))
+        assertEquals(25.0, rewatch.getJSONObject("latest_progress").getDouble("percent"), 0.0)
+
+        // Normal movie echoes its own ID; an anime franchise film part targets the film part, not the parent franchise.
+        val movieCtx = PlayContext.of("movie:42", null, null, null)
+        assertEquals("movie:42", EnginePayloads.movieWatchedEchoTarget(movieCtx))
+        val filmPartCtx = PlayContext.of("al:10", null, 2, 1).copy(
+            wireMediaId = "al:20",
+            wireKind = "movie",
+        )
+        assertEquals("al:20", EnginePayloads.movieWatchedEchoTarget(filmPartCtx))
+        val epCtx = PlayContext.of("series:99", null, 1, 2)
+        assertEquals(null, EnginePayloads.movieWatchedEchoTarget(epCtx))
+
         assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
         assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))
         assertEquals("feed:trending_movies", ResponseCache.feedCacheKey("trending_movies", page = 1, append = false))

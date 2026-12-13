@@ -761,6 +761,7 @@ sealed interface RemoteCommand {
         val scope: String?,
         val workId: Long?,
         override val viewerId: String? = null,
+        val watched: Boolean? = null,
     ) : Scoped
     data class SearchText(val query: String, override val viewerId: String? = null) : RemoteCommand
     data class HistoryRemoved(val mediaId: String, override val viewerId: String? = null) : Scoped
@@ -854,6 +855,7 @@ sealed interface RemoteCommand {
                     scope = o.str("scope"),
                     workId = o.longOrNull("work_id")?.takeIf { it > 0L },
                     viewerId = viewer,
+                    watched = if (o.opt("watched") is Boolean) o.getBoolean("watched") else null,
                 )
             }
             if (o.str("target_device_id") != deviceId) return null
@@ -1354,6 +1356,26 @@ object EnginePayloads {
         .put("media_id", mediaId)
         .put("saved", saved)
         .toString()
+
+    /** Cross-screen or playback-completed title `watched` update forwarded into the engine. */
+    fun externalWatchedChanged(
+        mediaId: String,
+        watched: Boolean,
+        latestProgress: JSONObject? = null,
+    ): String = JSONObject()
+        .put("action", "external_watched")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("scope", "title")
+        .put("watched", watched)
+        .apply {
+            if (latestProgress != null) put("latest_progress", latestProgress)
+        }
+        .toString()
+
+    /** Target media ID for a movie playback watched echo: the played film itself, never a parent franchise. */
+    fun movieWatchedEchoTarget(context: PlayContext): String? =
+        if (context.effectiveWireKind == "movie") context.effectiveWireMediaId else null
 }
 
 /** `POST /api/v1/saved` answer. */
@@ -2274,18 +2296,21 @@ object LocalHistoryCleaner {
             if (matchesItem(key, item, target)) {
                 item.remove("progress")
                 item.remove("up_next")
+                item.put("watched", false)
             }
         }
         for ((key, item) in browsedItems) {
             if (matchesItem(key, item, target)) {
                 item.remove("progress")
                 item.remove("up_next")
+                item.put("watched", false)
             }
         }
         for (item in searchItems) {
             if (matchesItem(null, item, target)) {
                 item.remove("progress")
                 item.remove("up_next")
+                item.put("watched", false)
             }
         }
         if (MediaIds.isNativeWork(mediaId)) {
@@ -2314,14 +2339,24 @@ object LocalHistoryCleaner {
         val searchItems = searchResults?.objects().orEmpty()
         val target = resolveTarget(mediaId, mediaIndex, browsedItems, searchItems)
         if (latestProgress != null) {
+            val movieWatched = if (target.kind == "movie") latestProgress.optBoolean("watched", false) else null
             for ((key, item) in mediaIndex) {
-                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+                if (matchesItem(key, item, target)) {
+                    item.put("progress", latestProgress)
+                    if (movieWatched != null) item.put("watched", movieWatched)
+                }
             }
             for ((key, item) in browsedItems) {
-                if (matchesItem(key, item, target)) item.put("progress", latestProgress)
+                if (matchesItem(key, item, target)) {
+                    item.put("progress", latestProgress)
+                    if (movieWatched != null) item.put("watched", movieWatched)
+                }
             }
             for (item in searchItems) {
-                if (matchesItem(null, item, target)) item.put("progress", latestProgress)
+                if (matchesItem(null, item, target)) {
+                    item.put("progress", latestProgress)
+                    if (movieWatched != null) item.put("watched", movieWatched)
+                }
             }
             if (target.kind != "movie") {
                 episodeProgress.restore(mediaId, target.workId, target.tmdbId, latestProgress)

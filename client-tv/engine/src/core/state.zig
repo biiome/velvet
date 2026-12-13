@@ -953,6 +953,8 @@ pub const MarkUndo = struct {
     season_progress: []?types.WatchProgress = &.{},
     /// `.episode` / `.season`: the season summary's watched count before the mark.
     season_watched_count: ?u16 = null,
+    /// Title-level `watched` flag before the optimistic mark, when mirrored onto cards.
+    prev_title_watched: ?bool = null,
 
     pub fn clear(self: *MarkUndo, allocator: std.mem.Allocator) void {
         if (self.season_progress.len > 0) allocator.free(self.season_progress);
@@ -1116,6 +1118,7 @@ pub const AppState = struct {
     detail_history_pending_secs: f32 = 0.0,
     detail_history_saved_progress: ?types.WatchProgress = null,
     detail_history_saved_up_next: ?types.UpNextRef = null,
+    detail_history_saved_watched: bool = false,
     /// Latches Detail's dense layout across Remove -> Undo so the focused button never jumps vertically.
     detail_dense_latched: bool = false,
     /// Set when an item was locally spliced out of an active `history_*` feed so next-page fetches reload cleanly instead of skipping an offset boundary item.
@@ -2251,6 +2254,8 @@ pub const AppState = struct {
                 const prev_season = self.series.active_season;
                 const previous_arrival = self.series.arrival;
                 const arrival_cleared = self.series.arrival_cleared;
+                const raw_item_has_progress = d.item.progress != null;
+                const prev_watched = self.currentTitleWatched(if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id);
                 var arrival: ?types.UpNextRef = null;
                 if (self.series.arrivalCard()) |card| {
                     arrival = self.series.arrivalTarget(card, d.seasons);
@@ -2305,6 +2310,36 @@ pub const AppState = struct {
                     self.series.media_id_len = keep_id_len;
                 } else {
                     self.series.setMediaId(d.item.id);
+                }
+                var has_watched_units = false;
+                for (self.series.seasons) |*sn| {
+                    if (sn.watched_count > 0) {
+                        has_watched_units = true;
+                        break;
+                    }
+                }
+                if (!has_watched_units) {
+                    for (self.series.episodes) |*ep| {
+                        if (ep.isWatched()) {
+                            has_watched_units = true;
+                            break;
+                        }
+                    }
+                }
+                // `MediaItem.watched` is omitted on the wire when false. A Brain that stamps
+                // SeriesDetailResponse also attaches `item.progress` whenever the show has any
+                // watched units, so `watched == false` without `item.progress` while seasons or
+                // episodes are watched means an older Brain that did not stamp the detail item.
+                const authoritative_watched = self.series.item.?.watched or raw_item_has_progress or !has_watched_units;
+                if (!authoritative_watched) {
+                    self.series.item.?.watched = prev_watched;
+                } else if (!(self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), self.series.mediaId()))) {
+                    const series_item_watched = self.series.item.?.watched;
+                    const series_item_id = self.series.item.?.id;
+                    self.mirrorTitleWatched(self.series.mediaId(), series_item_watched);
+                    if (!mediaIdsMatch(series_item_id, self.series.mediaId())) {
+                        self.mirrorTitleWatched(series_item_id, series_item_watched);
+                    }
                 }
                 if (previous_arrival == null and arrival != null and arrival.?.season != self.series.active_season) {
                     self.selectSeason(arrival.?.season);
@@ -2589,6 +2624,7 @@ pub const AppState = struct {
         self.detail_history_pending_secs = 0.0;
         self.detail_history_saved_progress = null;
         self.detail_history_saved_up_next = null;
+        self.detail_history_saved_watched = false;
         self.detail_dense_latched = false;
     }
 
@@ -2664,6 +2700,17 @@ pub const AppState = struct {
             }
         }
 
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const wd = if (slot.*) |*wd| wd else continue;
+            for (wd.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                const was = it.isWatched();
+                it.clearHistory();
+                if (was) wd.watched -|= 1;
+            }
+        }
+
         if (active_removed_idx) |rem_idx| {
             self.focused_item_idx -|= removed_before_focus;
             self.clampSelection();
@@ -2690,15 +2737,18 @@ pub const AppState = struct {
         // These copies can outlive Home, including while the viewer is on a
         // connection wall or the requested season has not arrived yet.
         for (self.trail[0..self.trail_len]) |*frame| {
-            if (frame.* == .detail and frame.detail.item.newly_ready_episode and mediaIdsMatch(frame.detail.item.id, media_id))
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id))
                 frame.detail.item.clearHistory();
         }
         if (self.series.item) |*item| {
-            if (item.newly_ready_episode and mediaIdsMatch(self.series.mediaId(), media_id)) {
-                item.clearHistory();
-                self.series.arrival_cleared = self.series.loading;
-                for (self.series.episodes) |*ep| {
-                    if (self.series.isArrivalEpisode(ep)) ep.progress = null;
+            if (mediaIdsMatch(self.series.mediaId(), media_id)) {
+                item.watched = false;
+                if (item.newly_ready_episode) {
+                    item.clearHistory();
+                    self.series.arrival_cleared = self.series.loading;
+                    for (self.series.episodes) |*ep| {
+                        if (self.series.isArrivalEpisode(ep)) ep.progress = null;
+                    }
                 }
             }
         }
@@ -2889,6 +2939,7 @@ pub const AppState = struct {
                     if (detail_matches) {
                         const prev_progress = self.detail_item.?.progress;
                         const prev_up_next = self.detail_item.?.up_next;
+                        const prev_watched = self.detail_item.?.watched;
                         self.detail_item.?.clearHistory();
                         const rid = payload.removal_id orelse "";
                         self.detail_history_error = null;
@@ -2896,6 +2947,7 @@ pub const AppState = struct {
                         if (payload.removed_rows > 0 and rid.len > 0) {
                             self.detail_history_saved_progress = prev_progress;
                             self.detail_history_saved_up_next = prev_up_next;
+                            self.detail_history_saved_watched = prev_watched;
                             self.setDetailHistoryRemovalId(rid);
                             self.detail_history_removed_rows = payload.removed_rows;
                             self.detail_history_state = .removed;
@@ -2909,6 +2961,7 @@ pub const AppState = struct {
                             self.detail_history_state = .idle;
                             self.detail_history_saved_progress = null;
                             self.detail_history_saved_up_next = null;
+                            self.detail_history_saved_watched = false;
                             self.detail_history_removed_rows = 0;
                             self.detail_history_removal_id_len = 0;
                             self.detail_dense_latched = false;
@@ -2939,8 +2992,13 @@ pub const AppState = struct {
                             }
                         }
                         const restored_prog = payload.latest_progress orelse self.detail_history_saved_progress;
+                        const restored_watched = if (restored_prog) |rp|
+                            (if (self.detail_item.?.kind == .movie) rp.watched else self.detail_history_saved_watched and rp.watched)
+                        else
+                            false;
                         if (!self.detail_item.?.newly_ready_episode) self.detail_item.?.up_next = self.detail_history_saved_up_next;
                         self.detail_item.?.setProgress(restored_prog);
+                        self.detail_item.?.watched = restored_watched;
                         self.detail_history_state = .idle;
                         self.detail_history_removal_id_len = 0;
                         self.detail_history_removed_rows = 0;
@@ -2948,22 +3006,15 @@ pub const AppState = struct {
                         self.detail_history_pending_secs = 0.0;
                         self.detail_history_saved_progress = null;
                         self.detail_history_saved_up_next = null;
+                        self.detail_history_saved_watched = false;
                         self.detail_dense_latched = false;
                         self.focusDetailRemoveAction();
                         if (restored_prog) |rp| {
-                            if (self.feed) |*f| {
-                                for (f.items) |*it| {
-                                    if (mediaIdsMatch(it.id, payload.media_id)) it.progress = rp;
-                                }
-                            }
-                            if (self.home) |*h| {
-                                for (h.rails) |*r| {
-                                    for (r.items) |*it| {
-                                        if (mediaIdsMatch(it.id, payload.media_id)) it.setProgress(rp);
-                                    }
-                                }
-                            }
+                            self.mirrorTitleProgress(payload.media_id, rp, restored_watched);
                         }
+                    } else if (payload.latest_progress) |rp| {
+                        const is_movie = std.mem.startsWith(u8, payload.media_id, "movie:");
+                        self.mirrorTitleProgress(payload.media_id, rp, is_movie and rp.watched);
                     }
                     if (self.tab == .history and self.section.isBrowsable()) {
                         if (self.screen_mode == .detail) {
@@ -3005,6 +3056,41 @@ pub const AppState = struct {
                 if (payload.ok) {
                     if (!payload.saved) self.unsaved(payload.media_id);
                     self.applyLocalSavedChange(payload.media_id, payload.saved);
+                }
+            },
+            .external_watched => {
+                if (payload.ok and payload.scope == .title) {
+                    if (self.mark_undo.active and mediaIdsMatch(self.mark_undo.media_id.get(), payload.media_id)) return;
+                    const preserve_existing = payload.latest_progress == null and payload.watched;
+                    const next_prog: ?types.WatchProgress = if (payload.latest_progress) |lp|
+                        lp
+                    else if (payload.watched)
+                        markedProgress(
+                            if (detail_matches) self.detail_item.?.progress else null,
+                            if (detail_matches) self.detail_item.?.runtime_mins else null,
+                            null,
+                            null,
+                        )
+                    else
+                        null;
+                    if (detail_matches and !self.detail_item.?.isEpisodic()) {
+                        if (!preserve_existing or !self.detail_item.?.isWatched()) {
+                            self.detail_item.?.progress = next_prog;
+                        }
+                        self.detail_item.?.watched = payload.watched;
+                        var abuf: types.DetailActions = undefined;
+                        const actions = self.detailActions(&abuf);
+                        if (actions.len == 0) {
+                            self.detail_action_idx = 0;
+                        } else if (self.detail_action_idx >= actions.len) {
+                            self.detail_action_idx = actions.len - 1;
+                        }
+                    }
+                    if (preserve_existing) {
+                        self.mirrorTitleWatchedKeepProgress(payload.media_id, next_prog);
+                    } else {
+                        self.mirrorTitleProgress(payload.media_id, next_prog, payload.watched);
+                    }
                 }
             },
             .external_remove => {
@@ -7363,11 +7449,18 @@ pub const AppState = struct {
         const want = !d.isWatched();
         self.emitMarkWatched(d.id, d.kind, d.title, .title, want, null, null, d.work_id);
         self.mark_undo.clear(self.allocator);
-        self.mark_undo = .{ .active = true, .scope = .title, .watched = want, .progress = d.progress };
+        self.mark_undo = .{
+            .active = true,
+            .scope = .title,
+            .watched = want,
+            .progress = d.progress,
+            .prev_title_watched = d.watched,
+        };
         self.mark_undo.media_id.set(d.id);
         const next: ?types.WatchProgress = if (want) markedProgress(d.progress, d.runtime_mins, null, null) else null;
         d.progress = next;
-        self.mirrorTitleProgress(d.id, next);
+        d.watched = want;
+        self.mirrorTitleProgress(d.id, next, want);
         // `From Beginning` / `Remove from History` may come or go: OK stays on the same button.
         self.focusDetailAction(.mark_watched);
     }
@@ -7490,18 +7583,25 @@ pub const AppState = struct {
         }
     }
 
-    /// Mirrors a title's new progress onto every cached card (Home rails, the Browse feed, the
-    /// Connection Wall and its watched count) so badges change without waiting on the network.
-    fn mirrorTitleProgress(self: *AppState, media_id: []const u8, prog: ?types.WatchProgress) void {
+    /// Mirrors a title's new progress and watched check onto every cached card (Home rails,
+    /// the Browse feed, the Connection Wall and its watched count, and any Detail frames in
+    /// the Back trail) so badges change without waiting on the network.
+    fn mirrorTitleProgress(self: *AppState, media_id: []const u8, prog: ?types.WatchProgress, watched: bool) void {
         if (self.feed) |*f| {
             for (f.items) |*it| {
-                if (mediaIdsMatch(it.id, media_id)) it.progress = prog;
+                if (mediaIdsMatch(it.id, media_id)) {
+                    it.progress = prog;
+                    it.watched = watched;
+                }
             }
         }
         if (self.home) |*h| {
             for (h.rails) |*r| {
                 for (r.items) |*it| {
-                    if (mediaIdsMatch(it.id, media_id)) it.setProgress(prog);
+                    if (mediaIdsMatch(it.id, media_id)) {
+                        it.setProgress(prog);
+                        it.watched = watched;
+                    }
                 }
             }
         }
@@ -7512,11 +7612,145 @@ pub const AppState = struct {
                 if (!mediaIdsMatch(it.id, media_id)) continue;
                 const was = it.isWatched();
                 it.progress = prog;
+                it.watched = watched;
                 const now = it.isWatched();
                 if (now and !was) d.watched +|= 1;
                 if (was and !now) d.watched -|= 1;
             }
         }
+        for (self.trail[0..self.trail_len]) |*frame| {
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id)) {
+                frame.detail.item.setProgress(prog);
+                frame.detail.item.watched = watched;
+            }
+        }
+    }
+
+    /// Mirrors an external `watched = true` broadcast onto cached cards, filling fallback progress
+    /// only when a card is not already watched so a prior `watch_progress` timestamp is preserved.
+    fn mirrorTitleWatchedKeepProgress(self: *AppState, media_id: []const u8, fallback_prog: ?types.WatchProgress) void {
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                if (!it.isWatched()) it.progress = fallback_prog;
+                it.watched = true;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (!mediaIdsMatch(it.id, media_id)) continue;
+                    if (!it.isWatched()) it.setProgress(fallback_prog);
+                    it.watched = true;
+                }
+            }
+        }
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const d = if (slot.*) |*d| d else continue;
+            for (d.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                const was = it.isWatched();
+                if (!was) it.progress = fallback_prog;
+                it.watched = true;
+                const now = it.isWatched();
+                if (now and !was) d.watched +|= 1;
+            }
+        }
+        for (self.trail[0..self.trail_len]) |*frame| {
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id)) {
+                if (!frame.detail.item.isWatched()) frame.detail.item.setProgress(fallback_prog);
+                frame.detail.item.watched = true;
+            }
+        }
+    }
+
+    /// Mirrors a title's `watched` check flag across every cached card without altering progress.
+    fn mirrorTitleWatched(self: *AppState, media_id: []const u8, watched: bool) void {
+        if (self.detail_item) |*d| {
+            if (mediaIdsMatch(d.id, media_id)) d.watched = watched;
+        }
+        if (self.series.item) |*s| {
+            if (mediaIdsMatch(s.id, media_id)) s.watched = watched;
+        }
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) it.watched = watched;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (mediaIdsMatch(it.id, media_id)) it.watched = watched;
+                }
+            }
+        }
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const d = if (slot.*) |*d| d else continue;
+            for (d.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) it.watched = watched;
+            }
+        }
+        for (self.trail[0..self.trail_len]) |*frame| {
+            if (frame.* == .detail and mediaIdsMatch(frame.detail.item.id, media_id)) {
+                frame.detail.item.watched = watched;
+            }
+        }
+    }
+
+    fn currentTitleWatched(self: *const AppState, media_id: []const u8) bool {
+        if (self.series.item) |*s| {
+            if (mediaIdsMatch(s.id, media_id)) return s.watched;
+        }
+        if (self.detail_item) |*d| {
+            if (mediaIdsMatch(d.id, media_id)) return d.watched;
+        }
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) return it.watched;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (mediaIdsMatch(it.id, media_id)) return it.watched;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Best-effort title-level `watched` verdict for the loaded regular final season after an
+    /// episode or season toggle, matching Brain's `title_watched` / `pick_up_next` rule:
+    /// - Marking episode `ep_num` watched makes it the newest watched row; the show is caught up
+    ///   iff every aired episode after `ep_num` in the final regular season is already watched.
+    /// - Marking a whole season watched catches up the show iff the final regular season has aired
+    ///   episodes (all of which were just marked watched).
+    /// - Unmarking clears the checkmark when the last aired episode of the final regular season
+    ///   is now unwatched.
+    fn seriesOptimisticTitleWatched(self: *const AppState, want: bool, marked_episode: ?u16) ?bool {
+        if (self.series.work_native or self.series.active_season == 0 or self.series.seasons.len == 0) return null;
+        for (self.series.seasons) |*s| {
+            if (s.season_number > self.series.active_season) return null;
+        }
+        var last_aired: ?*const types.EpisodeItem = null;
+        for (self.series.episodes) |*e| {
+            if (!self.episodeAired(e)) continue;
+            if (last_aired == null or e.episode >= last_aired.?.episode) last_aired = e;
+        }
+        const last = last_aired orelse return null;
+        if (want) {
+            if (marked_episode) |ep_num| {
+                for (self.series.episodes) |*e| {
+                    if (e.episode > ep_num and self.episodeAired(e) and !e.isWatched()) return false;
+                }
+                return true;
+            }
+            return if (last.isWatched()) true else null;
+        }
+        if (!last.isWatched()) return false;
+        return null;
     }
 
     /// An episode with no (or an unreadable) air date counts as aired; a future date does not.
@@ -7597,6 +7831,10 @@ pub const AppState = struct {
         self.mark_undo.media_id.set(self.series.mediaId());
         ep.progress = if (want) markedProgress(ep.progress, ep.runtime_mins, ep.season, ep.episode) else null;
         self.syncActiveSeasonWatchedCount();
+        if (self.seriesOptimisticTitleWatched(want, ep.episode)) |next_watched| {
+            self.mark_undo.prev_title_watched = self.currentTitleWatched(self.series.mediaId());
+            self.mirrorTitleWatched(self.series.mediaId(), next_watched);
+        }
     }
 
     /// OK on `Mark season watched`: completes (or clears) every aired episode of the loaded season.
@@ -7627,6 +7865,10 @@ pub const AppState = struct {
             }
         }
         self.syncActiveSeasonWatchedCount();
+        if (self.seriesOptimisticTitleWatched(want, null)) |next_watched| {
+            self.mark_undo.prev_title_watched = self.currentTitleWatched(self.series.mediaId());
+            self.mirrorTitleWatched(self.series.mediaId(), next_watched);
+        }
     }
 
     /// The Brain refused a mark: put back exactly what the viewer saw before it.
@@ -7634,15 +7876,20 @@ pub const AppState = struct {
         const u = &self.mark_undo;
         switch (u.scope) {
             .title => {
+                const prev_watched = u.prev_title_watched orelse (if (u.progress) |p| p.watched else false);
                 if (self.detail_item) |*d| {
                     if (mediaIdsMatch(d.id, u.media_id.get())) {
                         d.progress = u.progress;
+                        d.watched = prev_watched;
                         if (self.screen_mode == .detail) self.focusDetailAction(.mark_watched);
                     }
                 }
-                self.mirrorTitleProgress(u.media_id.get(), u.progress);
+                self.mirrorTitleProgress(u.media_id.get(), u.progress, prev_watched);
             },
             .episode, .season => {
+                if (u.prev_title_watched) |prev_watched| {
+                    self.mirrorTitleWatched(u.media_id.get(), prev_watched);
+                }
                 const showing = self.screen_mode == .series_detail and
                     mediaIdsMatch(self.series.mediaId(), u.media_id.get()) and
                     self.series.active_season == u.season;

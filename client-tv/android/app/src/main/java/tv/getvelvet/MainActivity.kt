@@ -2953,6 +2953,9 @@ class MainActivity :
         val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
         val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
         responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
+        if (event.scope == "title" && event.watched != null && (event.kind == "movie" || event.mediaId.startsWith("movie:"))) {
+            engine?.setHistoryActionJson(EnginePayloads.externalWatchedChanged(event.mediaId, event.watched))
+        }
         if (event.scope == "season") {
             if (MediaIds.isNativeWork(event.mediaId)) {
                 val workId = event.workId ?: MediaIds.lookup(mediaIndex, event.mediaId)?.longOrNull("work_id")
@@ -6175,6 +6178,24 @@ class MainActivity :
         mediaIndex[context.mediaId]?.put("progress", localEcho)
         if (context.effectiveWireMediaId != context.mediaId) {
             mediaIndex[context.effectiveWireMediaId]?.put("progress", report)
+        }
+        val watchedTargetId = EnginePayloads.movieWatchedEchoTarget(context)
+        if (watchedTargetId != null) {
+            val watched = report.optBoolean("watched", false)
+            val prevWatched = (mediaIndex[watchedTargetId] ?: browsedItems[watchedTargetId])?.let {
+                if (it.opt("watched") is Boolean) it.getBoolean("watched") else null
+            }
+            mediaIndex[watchedTargetId]?.put("watched", watched)
+            browsedItems[watchedTargetId]?.put("watched", watched)
+            if (prevWatched != watched && (watched || prevWatched == true)) {
+                engine?.setHistoryActionJson(
+                    EnginePayloads.externalWatchedChanged(
+                        watchedTargetId,
+                        watched,
+                        latestProgress = report,
+                    ),
+                )
+            }
         }
         if (context.isNativeWork && spineSeason != null && context.episode != null) {
             workSeasonEpisodesCache[context.mediaId to spineSeason]
