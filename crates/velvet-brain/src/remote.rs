@@ -1207,6 +1207,31 @@ fn target_device_id(event: &RemoteEvent) -> Option<&str> {
     }
 }
 
+impl crate::BrainState {
+    pub(crate) async fn remote_play_allowed(&self, event: &RemoteEvent) -> bool {
+        let RemoteEvent::PlayMedia {
+            target_device_id,
+            media_id,
+            season,
+            episode,
+            stream_id,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        self.check_playback(
+            Some(target_device_id),
+            media_id,
+            *season,
+            *episode,
+            stream_id.as_deref(),
+        )
+        .await
+        .is_ok()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

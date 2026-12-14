@@ -119,7 +119,7 @@ function shell(active = "household", language, WebSocket) {
   const actions = () => feeds.filter(f => f.kind === ABI.FeedKind.history_action).map(f => f.data);
   const start = async () => { await api.connectBrain(address); await flush(); };
   const requests = path => calls.filter(c => c.path === path);
-  return { ...api, el, server, brain, frame, player, storage, calls, feeds, pointers, intervals, timers, actions, requests, start };
+  return { ...api, el, document, server, brain, frame, player, storage, calls, feeds, pointers, intervals, timers, actions, requests, start };
 }
 
 test("resolve this TV's viewer before loading personal data, and project only the engine fields", async () => {
@@ -2548,6 +2548,447 @@ test("a delayed Up Next command can't replace a new session of the same show", a
   await flush();
   assert.equal(requests("streams/resolve").length, 1);
   assert.equal(requests("streams/resolve")[0].headers["X-Velvet-Profile"], sam);
+});
+
+// ---------------------------------------------------------------------------
+// PIN lock, kids badges and blocked content (Issue #39 phases 2-3)
+// ---------------------------------------------------------------------------
+
+const lockedRoster = active_id => ({
+  active_id, default_id: "household", parental_pin_configured: true, parental_pin_length: 6,
+  profiles: [
+    { id: "household", name: "Everyone", color: "oxblood", unrated_policy: "allow", source_policy: { allow_external_sources: true, allow_catalog_search: true } },
+    { id: sam, name: "Sam", color: "bottle", pin_required: true, pin_length: 5, policy_rev: 3 },
+    { id: "profile:kid", name: "Robin", color: "teal", is_kids: true, max_maturity: "tv_y7", unrated_policy: "block" },
+    { id: "profile:teen", name: "Jo", source_policy: { allow_external_sources: false, allow_catalog_search: true } },
+    { id: "guest", name: "Guest", pin_length: 5 },
+  ],
+});
+const failure = (status, body, retryAfter) => ({
+  ok: false, status, headers: { get: name => (name === "Retry-After" && retryAfter != null ? String(retryAfter) : null) },
+  text: async () => JSON.stringify(body),
+});
+
+test("profiles carry kids, lock and restriction flags additively to the engine", async () => {
+  const { start, server, actions } = shell("profile:kid");
+  server.route = req => req.path === "profiles" && response(lockedRoster("profile:kid"));
+  await start();
+  const [reply] = actions();
+  assert.equal(reply.parental_pin_configured, true);
+  assert.equal(reply.parental_pin_length, 6);
+  assert.equal(reply.active_restricted, true);
+  assert.deepEqual(reply.profiles, [
+    { id: "household", name: "Everyone", color: "oxblood" },
+    { id: sam, name: "Sam", color: "bottle", pin_required: true, pin_length: 5 },
+    { id: "profile:kid", name: "Robin", color: "teal", is_kids: true, restricted: true },
+    { id: "profile:teen", name: "Jo", restricted: true },
+    { id: "guest", name: "Guest" },
+  ]);
+});
+
+test("a PIN select posts the digits once, and Brain refusals map to engine PIN replies without switching", async () => {
+  const { start, server, requests, brain, actions, executeCommand } = shell();
+  await start();
+  const replies = [
+    failure(403, { code: "PIN_REQUIRED", error: "PIN required", pin_length: 6 }),
+    failure(403, { code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2 }),
+    failure(429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, 90),
+    failure(429, { code: "PIN_LOCKED", error: "Locked" }),
+  ];
+  server.route = req => req.path === "profiles/select" && replies.shift();
+  await executeCommand(select(sam));
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "required", pin_length: 6 });
+  await executeCommand({ ...select(sam), pin: "12345" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "invalid", attempts_left: 2 });
+  await executeCommand({ ...select(sam), pin: "54321" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "locked", retry_after: 90, attempts_left: 0 });
+  await executeCommand({ ...select(sam), pin: "99999" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false, pin_error: "locked", retry_after: 30 });
+  assert.equal(brain.viewer.id, "household");
+  const bodies = requests("profiles/select").map(c => c.body);
+  assert.equal(bodies[0].pin, undefined);
+  assert.deepEqual(bodies.slice(1).map(b => b.pin), ["12345", "54321", "99999"]);
+  // Only Brain's tagged 429 locks the keypad, as on Android: an untagged 423/429 or a mismatched code is ordinary.
+  for (const reply of [failure(423, { code: "PIN_LOCKED" }), failure(423, { error: "Locked" }, 30),
+    failure(429, { error: "Too many requests" }, 30), failure(403, { code: "PIN_LOCKED" })]) {
+    server.route = req => req.path === "profiles/select" && reply;
+    await executeCommand({ ...select(sam), pin: "13579" });
+    assert.deepEqual(actions().at(-1), { action: "profiles", ok: false });
+  }
+  // Success switches as before, and a non-PIN 403 stays an ordinary failure.
+  server.route = req => req.path === "profiles/select" && req.body.pin !== "24680" && failure(403, { code: "FORBIDDEN" });
+  await executeCommand({ ...select(sam), pin: "11111" });
+  assert.deepEqual(actions().at(-1), { action: "profiles", ok: false });
+  await executeCommand({ ...select(sam), pin: "24680" });
+  assert.equal(brain.viewer.id, sam);
+  assert.ok(!JSON.stringify(actions()).includes("24680"), "the PIN never reaches the engine feed");
+});
+
+for (const [label, reply, expected] of [
+  ["PIN_INVALID", () => failure(403, { code: "PIN_INVALID", error: "Wrong PIN", attempts_left: 2, pin_length: 5 }),
+    { action: "profiles", ok: false, pin_error: "invalid", attempts_left: 2, pin_length: 5 }],
+  ["PIN_LOCKED", () => failure(429, { code: "PIN_LOCKED", error: "Locked", attempts_left: 0 }, 90),
+    { action: "profiles", ok: false, pin_error: "locked", retry_after: 90, attempts_left: 0 }],
+]) {
+  test(`a roster refresh queued during a failing PIN select still settles the keypad (${label})`, async () => {
+    const { start, server, handleWsEvent, brain, executeCommand, actions, requests } = shell();
+    await start();
+    const pending = Promise.withResolvers();
+    server.route = req => req.path === "profiles/select" && pending.promise;
+    const before = requests("profiles").length;
+    const selecting = executeCommand({ ...select(sam), pin: "12345" });
+    handleWsEvent({ type: "profiles_changed" });
+    pending.resolve(reply());
+    await selecting;
+    await flush();
+    const replies = actions().filter(a => a.action === "profiles");
+    const failed = replies.findIndex(a => a.pin_error);
+    assert.ok(failed >= 0, "the PIN failure reaches the engine instead of leaving Checking… up");
+    assert.deepEqual(replies[failed], expected);
+    assert.equal(replies.filter(a => a.pin_error).length, 1);
+    // The queued roster read still runs, after the keypad has its answer.
+    assert.equal(requests("profiles").length, before + 1);
+    assert.ok(replies.slice(failed + 1).some(a => a.ok), "the queued roster lands after the PIN reply");
+    assert.equal(brain.viewer.id, "household");
+    assert.ok(!JSON.stringify(actions()).includes("12345"));
+  });
+}
+
+test("blocked titles show a calm toast instead of a retry error", async () => {
+  const { start, server, el, executeCommand } = shell();
+  await start();
+  server.route = req => /^(series|works|streams)/.test(req.path) &&
+    failure(403, { code: "CONTENT_BLOCKED", error: req.path.startsWith("series") ? "" : "Not on Robin’s profile." });
+  await executeCommand({ cmd: "load_series", tmdb_id: 7 });
+  await flush();
+  assert.equal(el("toast").textContent, "Not available on this profile.");
+  assert.equal(el("toast").hidden, false);
+  await executeCommand({ cmd: "load_work", work_id: 9 });
+  await flush();
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+  el("toast").textContent = "";
+  await executeCommand({ cmd: "play_media", media_id: "movie:7", title: "Night" });
+  await flush();
+  await flush();
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+});
+
+test("profile rows show Kids and lock badges, and the PIN keypad renders counts only", () => {
+  const { el, bindInput, pointers, renderOverlays } = shell();
+  bindInput();
+  const click = target => el("stage").clickHandler({ target });
+  renderOverlays({ choice: { title: "Who’s watching?", rows: [
+    { index: 0, label: "Everyone", selected: true, focused: false },
+    { index: 1, label: "Sam", color: "bottle", locked: true, focused: true },
+    { index: 2, label: "Robin", color: "teal", kids: true },
+  ] }, pin: null });
+  const rows = el("choice-rows").children;
+  assert.equal(rows[1].querySelector(".lock-icon").attributes["aria-hidden"], "true");
+  assert.equal(rows[1].querySelector(".sr-only").textContent, "PIN required");
+  assert.equal(rows[0].querySelector(".sr-only"), null);
+  assert.equal(rows[1].querySelector(".kids-pill"), null);
+  assert.equal(rows[2].querySelector(".kids-pill").textContent, "Kids");
+  assert.equal(rows[2].querySelector(".kids-pill").attributes["data-dye"], "teal");
+  assert.equal(rows[0].querySelector(".lock-icon"), null);
+  assert.ok(el("modal-pin").hidden);
+
+  const pin = {
+    title: "Enter PIN for Sam", color: "bottle", need: 5, entered: 2, focused: 4, pending: false,
+    error: "invalid", error_text: "That PIN didn’t match. 2 tries left.", hint: "", cooldown_s: 0, attempts_left: 2,
+  };
+  renderOverlays({ choice: null, pin });
+  assert.ok(el("modal-choice").hidden);
+  assert.equal(el("modal-pin").hidden, false);
+  assert.equal(el("pin-title").textContent, "Enter PIN for Sam");
+  assert.equal(el("pin-swatch").attributes["data-dye"], "bottle");
+  const dots = el("pin-dots");
+  assert.deepEqual(dots.children.map(d => d.className), ["pin-dot filled", "pin-dot filled", "pin-dot", "pin-dot", "pin-dot"]);
+  assert.equal(dots.attributes["aria-label"], "2 of 5 digits entered");
+  assert.equal(el("pin-status").className, "pin-status error");
+  assert.equal(el("pin-status").textContent, "That PIN didn’t match. 2 tries left.");
+  assert.equal(el("pin-announce").textContent, "That PIN didn’t match. 2 tries left.");
+  const keys = el("pin-keys").children;
+  assert.deepEqual(keys.map(k => k.textContent), ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"]);
+  assert.deepEqual(keys.map(k => +k.dataset.i), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+  assert.ok(keys.every(k => +k.dataset.z === ABI.FocusZone.post_episode_actions + 1));
+  assert.match(keys[4].className, /focused/);
+  assert.match(keys[11].className, /dim/); // ✓ needs every digit of this profile's PIN.
+  assert.doesNotMatch(keys[9].className, /dim/);
+  assert.equal(keys[9].attributes["aria-label"], "Delete");
+  assert.match(keys[12].className, /pin-cancel/);
+  assert.equal(el("pin-hints").textContent, "OK Select · Back Delete");
+  click(keys[7]);
+  assert.deepEqual(pointers.pop(), [ABI.PointerKind.click, ABI.FocusZone.post_episode_actions + 1, 7]);
+
+  renderOverlays({ choice: null, pin: { ...pin, entered: 4 } });
+  assert.match(el("pin-keys").children[11].className, /dim/, "four of five digits cannot submit");
+  renderOverlays({ choice: null, pin: { ...pin, entered: 5 } });
+  assert.doesNotMatch(el("pin-keys").children[11].className, /dim/);
+  renderOverlays({ choice: null, pin });
+
+  renderOverlays({ choice: null, pin: { ...pin, entered: 0, focused: 12, error: "locked", error_text: "Too many tries. Try again in 1:05", cooldown_s: 65 } });
+  assert.equal(el("pin-status").className, "pin-status warn");
+  assert.equal(el("pin-announce").textContent, "Too many tries. Try again in 1:05");
+  // The countdown ticks on screen without re-announcing the live region each second.
+  renderOverlays({ choice: null, pin: { ...pin, entered: 0, focused: 12, error: "locked", error_text: "Too many tries. Try again in 1:04", cooldown_s: 64 } });
+  assert.equal(el("pin-status").textContent, "Too many tries. Try again in 1:04");
+  assert.equal(el("pin-announce").textContent, "Too many tries. Try again in 1:05");
+  assert.ok(keys.slice(0, 12).every(k => /dim/.test(k.className) && k.dataset.i === undefined));
+  assert.equal(keys[12].dataset.i, "12");
+  assert.equal(el("pin-hints").textContent, "OK Select · Back Close");
+  click(keys[4]);
+  assert.equal(pointers.length, 0);
+
+  renderOverlays({ choice: null, pin: { ...pin, error: null, error_text: null, entered: 5, pending: true, hint: "Checking…" } });
+  assert.equal(el("pin-status").textContent, "Checking…");
+  assert.ok(keys.every(k => k.dataset.i === undefined));
+  renderOverlays({ choice: null, pin: null });
+  assert.ok(el("modal-pin").hidden);
+  assert.equal(el("pin-keys").children.length, 0);
+});
+
+test("number keys 0-9 (top row and keypad) reach the engine on first press only", () => {
+  const { state, bindInput, document } = shell();
+  const sent = [];
+  state.core.dpad = (code, repeat) => sent.push([code, repeat]);
+  document.body.getAttribute = name => document.body.attributes[name] ?? null;
+  bindInput();
+  const press = (keyCode, repeat = false) => {
+    let prevented = false;
+    document.keydownHandler({ keyCode, repeat, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  for (let d = 0; d <= 9; d++) assert.ok(press(48 + d));
+  assert.ok(press(96 + 7));
+  assert.ok(press(53, true));
+  assert.ok(press(96 + 7, true));
+  assert.deepEqual(sent, [
+    ...Array.from({ length: 10 }, (_, d) => [ABI.DpadAction["digit_" + d], false]),
+    [ABI.DpadAction.digit_7, false],
+  ]);
+});
+
+test("same-viewer policy_rev changes clear warm Home and response caches while preserving playback and prefs", async () => {
+  const { start, server, state, brain, handleWsEvent, requests } = shell();
+  let kidRev = 1;
+  let kidName = "Robin";
+  let kidCeiling = "pg";
+  let samName = "Sam";
+  const roster = () => response({
+    active_id: "profile:kid",
+    default_id: "profile:kid",
+    active_restricted: kidCeiling !== null,
+    profiles: [
+      { id: "household", name: "Everyone" },
+      { id: sam, name: samName, policy_rev: 0 },
+      { id: "profile:kid", name: kidName, is_kids: kidCeiling !== null, max_maturity: kidCeiling, policy_rev: kidRev },
+      { id: "guest", name: "Guest" },
+    ],
+  });
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "playback/prefs") return response({ rev: 2, audio_lang: "ja", subtitle_lang: "en" });
+    if (req.path === "feed/movies_trending") return response({ items: [{ id: "movie:1", title: "Alpha" }], has_more: false });
+    if (req.path === "feed/series_trending") return response({ items: [{ id: "series:42", title: "Show" }], has_more: false });
+  };
+  await start();
+  // Warm response cache and playback/prefs state for the active viewer.
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.ok(brain.getCachedHome(), "initial Home should be cached");
+  assert.equal(requests("feed/movies_trending").length, 1);
+  assert.equal(requests("feed/series_trending").length, 1);
+  assert.equal(state.playbackPrefs.audio_lang, "ja");
+  assert.equal(state.playbackPrefs.sub_lang, "en");
+  let stopped = 0;
+  state.player = { active: true, stop() { stopped++; } };
+
+  // Name/avatar or unrelated profile edit keeps policy_rev unchanged: caches stay warm and Home is not reloaded.
+  const homesBeforeUnrelated = requests("home").length;
+  kidName = "Robyn";
+  samName = "Samuel";
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  assert.equal(requests("home").length, homesBeforeUnrelated, "name/unrelated edit must not reload Home");
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.equal(requests("feed/movies_trending").length, 1, "warm movie feed cache survives unrelated profile edit");
+  assert.equal(requests("feed/series_trending").length, 1, "warm series feed cache survives unrelated profile edit");
+
+  // Restricted -> restricted policy edit bumps policy_rev (1 -> 2): caches clear and Home reloads without stopping playback.
+  kidCeiling = "g";
+  kidRev = 2;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  assert.equal(requests("home").length, homesBeforeUnrelated + 1, "policy_rev bump must reload Home");
+  assert.equal(stopped, 0, "policy edit must preserve active playback");
+  assert.equal(state.playbackPrefs.audio_lang, "ja");
+  assert.equal(state.playbackPrefs.sub_lang, "en");
+  await brain.getFeedRaw("movies_trending", 0);
+  await brain.getFeedRaw("series_trending", 0);
+  assert.equal(requests("feed/movies_trending").length, 2, "movie feed cache must be invalidated on policy_rev change");
+  assert.equal(requests("feed/series_trending").length, 2, "series feed cache must be invalidated on policy_rev change");
+
+  // Loosening (restricted -> unrestricted) bumps policy_rev (2 -> 3): clears caches and reloads Home again.
+  // A delayed pre-edit feed GET must retry via savedRevision instead of repopulating stale data.
+  let holdFeed = Promise.withResolvers();
+  let feedDeliveries = 0;
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "playback/prefs") return response({ rev: 2, audio_lang: "ja", subtitle_lang: "en" });
+    if (req.path === "feed/movies_trending") {
+      feedDeliveries++;
+      if (feedDeliveries === 1) return holdFeed.promise;
+      return response({ items: [{ id: "movie:fresh", title: "Fresh" }], has_more: false });
+    }
+    if (req.path === "feed/series_trending") return response({ items: [{ id: "series:42", title: "Show" }], has_more: false });
+  };
+  brain.clearResponseCache();
+  const inFlightFeed = brain.getFeedRaw("movies_trending", 0);
+  kidCeiling = null;
+  kidRev = 3;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdFeed.resolve(response({ items: [{ id: "movie:stale", title: "Stale" }], has_more: false }));
+  const finalFeed = JSON.parse(await inFlightFeed);
+  assert.deepEqual(finalFeed.items.map(i => i.id), ["movie:fresh"], "delayed pre-edit feed GET must retry via savedRevision");
+  assert.equal(requests("home").length, homesBeforeUnrelated + 2, "loosening policy_rev must reload Home");
+  const cachedAfter = JSON.parse(await brain.getFeedRaw("movies_trending", 0));
+  assert.deepEqual(cachedAfter.items.map(i => i.id), ["movie:fresh"], "cached feed holds only post-edit data");
+  assert.equal(stopped, 0);
+});
+
+test("same-viewer policy_rev edits deliver retried series and search callbacks while viewer switches retire them", async () => {
+  const { start, server, state, el, handleWsEvent, executeCommand, feeds } = shell("profile:kid");
+  let kidRev = 1;
+  let activeId = "profile:kid";
+  const roster = () => response({
+    active_id: activeId,
+    default_id: "profile:kid",
+    active_restricted: activeId === "profile:kid",
+    profiles: [
+      { id: "household", name: "Everyone", policy_rev: 0 },
+      { id: "profile:kid", name: "Robin", is_kids: true, max_maturity: "pg", policy_rev: kidRev },
+    ],
+  });
+
+  const holdSeries7 = Promise.withResolvers();
+  const holdSeries8 = Promise.withResolvers();
+  const holdSearch = Promise.withResolvers();
+  const holdRecall = Promise.withResolvers();
+  const holdSwitchSeries = Promise.withResolvers();
+  let series7Hits = 0;
+  let series8Hits = 0;
+  let searchHits = 0;
+  let recallHits = 0;
+  let switchSeriesHits = 0;
+
+  server.route = req => {
+    if (req.path === "profiles") return roster();
+    if (req.path === "profiles/select") {
+      activeId = req.body.profile_id;
+      return roster();
+    }
+    if (req.path === "series/7") {
+      series7Hits++;
+      if (series7Hits === 1) return holdSeries7.promise;
+      return response({ item: { id: "series:7", title: "Fresh Series 7" }, episodes: [] });
+    }
+    if (req.path === "series/8") {
+      series8Hits++;
+      if (series8Hits === 1) return holdSeries8.promise;
+      return failure(403, { code: "CONTENT_BLOCKED", error: "Not on Robin’s profile." });
+    }
+    if (req.path === "search") {
+      searchHits++;
+      if (searchHits === 1) return holdSearch.promise;
+      return response([{ id: "movie:fresh-search", kind: "movie", title: "Fresh Search Hit" }]);
+    }
+    if (req.path === "recall") {
+      recallHits++;
+      if (recallHits === 1) return holdRecall.promise;
+      return response({ works: [{ id: "movie:fresh-recall", kind: "movie", title: "Fresh Recall Hit" }], entities: [] });
+    }
+    if (req.path === "series/9") {
+      switchSeriesHits++;
+      if (switchSeriesHits === 1) return holdSwitchSeries.promise;
+      return response({ item: { id: "series:9", title: "Should Not Retry" }, episodes: [] });
+    }
+  };
+
+  await start();
+  feeds.length = 0;
+
+  // 1. In-flight load_series during policy_rev bump retries and reaches core.feed(FK.series).
+  executeCommand({ cmd: "load_series", tmdb_id: 7 });
+  await flush();
+  assert.equal(series7Hits, 1);
+  kidRev = 2;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSeries7.resolve(response({ item: { id: "series:7", title: "Stale Series 7" }, episodes: [] }));
+  await flush();
+  await flush();
+  const series7Feeds = feeds.filter(f => f.kind === ABI.FeedKind.series);
+  assert.equal(series7Hits, 2);
+  assert.ok(series7Feeds.some(f => f.data?.item?.title === "Fresh Series 7"), "retried series must reach Zig core");
+  assert.ok(series7Feeds.every(f => f.data?.item?.title !== "Stale Series 7"), "stale series must never reach Zig core");
+  assert.ok(series7Feeds.every(f => !f.failed));
+
+  // 2. In-flight load_series tightened to 403 CONTENT_BLOCKED settles feedFailed + toast immediately.
+  feeds.length = 0;
+  executeCommand({ cmd: "load_series", tmdb_id: 8 });
+  await flush();
+  assert.equal(series8Hits, 1);
+  kidRev = 3;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSeries8.resolve(response({ item: { id: "series:8", title: "Stale Series 8" }, episodes: [] }));
+  await flush();
+  await flush();
+  assert.equal(series8Hits, 2);
+  assert.ok(feeds.some(f => f.kind === ABI.FeedKind.series && f.failed === true), "tightened series 403 must call feedFailed immediately");
+  assert.equal(el("toast").textContent, "Not on Robin’s profile.");
+
+  // 3. In-flight search + recall during policy_rev bump retries both and delivers fresh search results.
+  feeds.length = 0;
+  executeCommand({ cmd: "search", query: "dune" });
+  await flush();
+  assert.equal(searchHits, 1);
+  assert.equal(recallHits, 1);
+  kidRev = 4;
+  handleWsEvent({ type: "profiles_changed" });
+  await flush();
+  await flush();
+  holdSearch.resolve(response([{ id: "movie:stale-search", kind: "movie", title: "Stale Search Hit" }]));
+  holdRecall.resolve(response({ works: [{ id: "movie:stale-recall", kind: "movie", title: "Stale Recall Hit" }], entities: [] }));
+  await flush();
+  await flush();
+  const homeFeeds = feeds.filter(f => f.kind === ABI.FeedKind.home).map(f => JSON.stringify(f.data));
+  assert.equal(searchHits, 2);
+  assert.equal(recallHits, 2);
+  assert.ok(homeFeeds.some(raw => raw.includes("Fresh Search Hit")), "retried search must reach Zig core");
+  assert.ok(homeFeeds.every(raw => !raw.includes("Stale Search Hit") && !raw.includes("Stale Recall Hit")));
+
+  // 4. Real viewer switch still retires in-flight series without retrying or delivering stale data.
+  feeds.length = 0;
+  executeCommand({ cmd: "load_series", tmdb_id: 9 });
+  await flush();
+  assert.equal(switchSeriesHits, 1);
+  await executeCommand({ cmd: "select_profile", expected_profile_id: "profile:kid", profile_id: "household" });
+  await flush();
+  feeds.length = 0;
+  holdSwitchSeries.resolve(response({ item: { id: "series:9", title: "Stale Pre-Switch" }, episodes: [] }));
+  await flush();
+  await flush();
+  assert.equal(switchSeriesHits, 1, "viewer switch must not retry old viewer's series request");
+  assert.equal(feeds.filter(f => f.kind === ABI.FeedKind.series).length, 0);
+  assert.equal(state.brain.viewer.id, "household");
 });
 
 test("older profile-aware Brains that omit blur_unwatched_episodes do not revert the local toggle", async () => {

@@ -33,6 +33,7 @@ const MAX_RANK_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
+    pub(crate) policy_rev: u64,
     viewer: String,
     media_id: String,
     kind: MediaKind,
@@ -58,6 +59,7 @@ impl ResolveKey {
             .as_ref()
             .and_then(|s| serde_json::to_string(s).ok());
         Self {
+            policy_rev: 0,
             viewer: velvet_db::viewer::current(),
             media_id: req.media_id.trim().to_ascii_lowercase(),
             kind: req.kind,
@@ -83,6 +85,15 @@ impl ResolveKey {
             tmdb: req.ids.tmdb,
             imdb: req.ids.imdb.clone(),
             original_language: req.original_language.clone(),
+        }
+    }
+
+    /// Season reports omit the bitrate cap but retain the policy that ranked
+    /// the sources, even if the viewer is edited during inspection.
+    pub(crate) fn season_query(&self) -> Self {
+        Self {
+            screen_bitrate_mbps: None,
+            ..self.clone()
         }
     }
 

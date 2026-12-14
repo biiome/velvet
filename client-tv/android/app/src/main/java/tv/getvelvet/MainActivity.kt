@@ -1914,6 +1914,10 @@ class MainActivity :
                 fallbackSeek.clearHoldAnchor()
             }
             RemoteKey.NEXT, RemoteKey.PREVIOUS -> Unit // routed above
+            RemoteKey.DIGIT_0, RemoteKey.DIGIT_1, RemoteKey.DIGIT_2, RemoteKey.DIGIT_3, RemoteKey.DIGIT_4,
+            RemoteKey.DIGIT_5, RemoteKey.DIGIT_6, RemoteKey.DIGIT_7, RemoteKey.DIGIT_8, RemoteKey.DIGIT_9,
+            // Digits only drive the engine's PIN keypad: never wake the OSD or resync playback.
+            -> if (firstDown) key.toDigitAction()?.let { engine?.sendDpad(it) }
         }
         return true
     }
@@ -2611,6 +2615,28 @@ class MainActivity :
         if (pending) closeResumePromptOverlay()
     }
 
+    override fun onContentPolicyChanged() {
+        // Active viewer's maturity/source policy_rev changed: invalidate stale
+        // cached responses while keeping playback, playback prefs, and active
+        // request generations intact so savedRevision retries reach the engine.
+        responses.clear()
+        workDetailCache.clear()
+        workSeasonEpisodesCache.clear()
+        recentFocusPrefetchAtMs.clear()
+        cancelFocusPrefetch()
+        searchResults = null
+        searchEntities = null
+        discoveryLoaded = false
+        baseDiscoveryRaw = null
+        animeDiscoveryPending = false
+        animeDiscoveryInterrupted = false
+        lastDiscoveryJson = null
+        wrestlingCategories = null
+        seriesRefreshGeneration++
+        loadDiscovery()
+        fetchWrestlingDiscovery()
+    }
+
     override fun onRadar(json: String) {
         engine?.setHistoryActionJson(json)
     }
@@ -3088,11 +3114,25 @@ class MainActivity :
             return
         }
         val q = query.trim()
+        val owner = brain.viewer
+        val saved = brain.savedRevision
+        var restarted = false
+        fun retryIfStale(): Boolean {
+            if (owner !== brain.viewer || generation != searchGeneration) return true
+            if (saved != brain.savedRevision) {
+                if (!restarted) {
+                    restarted = true
+                    search(q)
+                }
+                return true
+            }
+            return false
+        }
         // Local recall paints first (sub-50 ms); the brain's full search merges in behind it,
         // appending only new titles so the focused poster never moves.
         val paint = SearchPaint()
         brain.recall(q) { result ->
-            if (generation != searchGeneration) return@recall
+            if (retryIfStale()) return@recall
             result.onSuccess { body ->
                 val works = body.optJSONArray("works") ?: JSONArray()
                 val entities = body.optJSONArray("entities") ?: JSONArray()
@@ -3108,7 +3148,7 @@ class MainActivity :
             }
         }
         brain.search(q) { result ->
-            if (generation != searchGeneration) return@search
+            if (retryIfStale()) return@search
             result.onSuccess { results ->
                 for (item in results.objects()) item.str("id")?.let { mediaIndex.putIfAbsent(it, item) }
                 searchResults = q to paint.onRemote(searchResults?.takeIf { it.first == q }?.second, results)
@@ -3116,7 +3156,7 @@ class MainActivity :
                 requestSearchArt(results)
                 if (engine == null) showNotice("${searchResults?.second?.length() ?: 0} results for “$q”")
             }.onFailure {
-                if (paint.shouldNoticeFailure()) showNotice("Search failed: ${it.message}")
+                if (paint.shouldNoticeFailure()) showNotice(contentBlockedNotice(it) ?: "Search failed: ${it.message}")
             }
         }
     }
@@ -3124,13 +3164,23 @@ class MainActivity :
     // ---- Connections (Detail strip and Connection Wall) -----------------------------------
 
     private fun loadConnections(mediaId: String) {
-        brain.fetchMediaConnections(mediaId) { result ->
-            result.onSuccess { list ->
-                engine?.setConnectionsJson(
-                    JSONObject().put("media_id", mediaId).put("connections", list).toString(),
-                )
+        val owner = brain.viewer
+        fun read() {
+            val saved = brain.savedRevision
+            brain.fetchMediaConnections(mediaId) { result ->
+                if (owner !== brain.viewer) return@fetchMediaConnections
+                if (saved != brain.savedRevision) {
+                    read()
+                    return@fetchMediaConnections
+                }
+                result.onSuccess { list ->
+                    engine?.setConnectionsJson(
+                        JSONObject().put("media_id", mediaId).put("connections", list).toString(),
+                    )
+                }
             }
         }
+        read()
     }
 
     /** Local graph first for an instant wall, then the enriched answer; the engine keeps focus. */
@@ -3141,13 +3191,28 @@ class MainActivity :
             engine?.setConnectionWallJson(payload.raw)
             if (engine != null) artwork.prefetchNext(payload.artPlan, newScreen = true)
         }
-        brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = true) { local ->
-            if (generation != wallGeneration) return@fetchConnectionWall
+        cachedFetch(
+            key = null,
+            fetch = { brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = true, done = it) },
+            titles = { null },
+            artPlanForHit = ArtworkPlan::forFeedPage,
+            isCurrent = { generation == wallGeneration },
+        ) { local ->
+            if (generation != wallGeneration) return@cachedFetch
+            val localRevision = brain.savedRevision
             local.onSuccess(::deliver)
-            brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = false) { full ->
-                if (generation != wallGeneration) return@fetchConnectionWall
+            cachedFetch(
+                key = null,
+                fetch = { brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = false, done = it) },
+                titles = { null },
+                artPlanForHit = ArtworkPlan::forFeedPage,
+                isCurrent = { generation == wallGeneration },
+            ) { full ->
+                if (generation != wallGeneration) return@cachedFetch
                 full.onSuccess(::deliver).onFailure {
-                    if (local.isFailure) showNotice("Could not load ${command.name.ifEmpty { "this wall" }}: ${it.message}")
+                    if (local.isFailure || localRevision != brain.savedRevision || contentBlockedNotice(it) != null) {
+                        showNotice(contentBlockedNotice(it) ?: "Could not load ${command.name.ifEmpty { "this wall" }}: ${it.message}")
+                    }
                 }
             }
         }
@@ -3172,6 +3237,7 @@ class MainActivity :
         fetch: ((Result<VelvetBrainClient.ParsedPayload>) -> Unit) -> Unit,
         titles: (VelvetBrainClient.ParsedPayload) -> Set<String>?,
         artPlanForHit: (JSONObject) -> List<ArtRequest>,
+        isCurrent: () -> Boolean = { true },
         done: (Result<VelvetBrainClient.ParsedPayload>) -> Unit,
     ) {
         val hit = key?.let(responses::get)
@@ -3184,9 +3250,9 @@ class MainActivity :
             val asked = responses.revision
             val saved = brain.savedRevision
             fetch { result ->
-                if (owner !== brain.viewer) return@fetch
-                // A stale raw page would undo a Saved change in Zig even if the cache refused
-                // to keep it. Re-read once per change, including uncached Saved pages.
+                if (owner !== brain.viewer || !isCurrent()) return@fetch
+                // A stale raw page would undo a Saved or policy change in Zig even if the cache
+                // refused to keep it. Re-read once per change, including uncached pages.
                 if (saved != brain.savedRevision) {
                     read()
                     return@fetch
@@ -3233,6 +3299,10 @@ class MainActivity :
                 fetch = { brain.fetchFeed(command.feed, command.page, it) },
                 titles = { payload -> payload.titleTags },
                 artPlanForHit = { ArtworkPlan.forFeedPage(it, loadPlaybackSettings().posterSize.columns) },
+                isCurrent = {
+                    replaceGeneration == feedGeneration &&
+                        (!command.append || appendGeneration == feedAppendGeneration)
+                },
             ) { result ->
                 if (replaceGeneration != feedGeneration) return@cachedFetch
                 if (command.append && appendGeneration != feedAppendGeneration) return@cachedFetch
@@ -3245,7 +3315,7 @@ class MainActivity :
                     }
                 }.onFailure {
                     engine?.setFeedJson(EnginePayloads.REQUEST_FAILED, command.append)
-                    showNotice("Could not load titles: ${it.message}")
+                    showNotice(contentBlockedNotice(it) ?: "Could not load titles: ${it.message}")
                 }
             }
         }
@@ -3268,6 +3338,7 @@ class MainActivity :
             fetch = { brain.fetchSeries(command.tmdbId, onResult = it) },
             titles = { payload -> showTitles(command.tmdbId, payload.json) },
             artPlanForHit = ArtworkPlan::forSeries,
+            isCurrent = { generation == seriesGeneration },
         ) { result ->
             if (generation != seriesGeneration) return@cachedFetch
             result.onSuccess { payload ->
@@ -3279,7 +3350,7 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load episodes: ${it.message}")
+                showNotice(contentBlockedNotice(it) ?: "Could not load episodes: ${it.message}")
             }
         }
     }
@@ -3296,6 +3367,7 @@ class MainActivity :
             fetch = { brain.fetchSeason(command.tmdbId, command.season, it) },
             titles = { payload -> showTitles(command.tmdbId, payload.json) },
             artPlanForHit = ArtworkPlan::forSeason,
+            isCurrent = { generation == seasonGeneration },
         ) { result ->
             if (generation != seasonGeneration) return@cachedFetch
             result.onSuccess { payload ->
@@ -3304,7 +3376,7 @@ class MainActivity :
                 if (engine != null) artwork.prefetchNext(payload.artPlan)
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
-                showNotice("Could not load season ${command.season}: ${it.message}")
+                showNotice(contentBlockedNotice(it) ?: "Could not load season ${command.season}: ${it.message}")
             }
         }
     }
@@ -3492,6 +3564,7 @@ class MainActivity :
             fetch = { brain.fetchWorkDetail(command.mediaId, command.workId, onResult = it) },
             titles = { payload -> workTitles(command.mediaId, payload.json) },
             artPlanForHit = ArtworkPlan::forSeries,
+            isCurrent = { generation == seriesGeneration },
         ) { result ->
             if (generation != seriesGeneration) return@cachedFetch
             result.onSuccess { payload ->
@@ -3517,7 +3590,7 @@ class MainActivity :
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
                 Log.w(TAG, "work detail ${command.mediaId} failed", it)
-                showNotice("Couldn’t load this anime right now")
+                showNotice(contentBlockedNotice(it) ?: "Couldn’t load this anime right now")
             }
         }
     }
@@ -3531,8 +3604,14 @@ class MainActivity :
             return
         }
         val partName = workPartName(command.mediaId, command.season)
-        brain.fetchWorkSeason(seasonWorkId, command.season, command.mediaId, partName) { result ->
-            if (generation != seasonGeneration) return@fetchWorkSeason
+        cachedFetch(
+            key = null,
+            fetch = { brain.fetchWorkSeason(seasonWorkId, command.season, command.mediaId, partName, it) },
+            titles = { null },
+            artPlanForHit = ArtworkPlan::forSeason,
+            isCurrent = { generation == seasonGeneration },
+        ) { result ->
+            if (generation != seasonGeneration) return@cachedFetch
             result.onSuccess { payload ->
                 payload.json.optJSONArray("episodes")?.let { eps ->
                     workSeasonEpisodesCache[command.mediaId to command.season] = eps
@@ -3542,7 +3621,7 @@ class MainActivity :
             }.onFailure {
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 Log.w(TAG, "work part ${command.season} of ${command.mediaId} failed", it)
-                showNotice("Couldn’t load this part right now")
+                showNotice(contentBlockedNotice(it) ?: "Couldn’t load this part right now")
             }
         }
     }
@@ -3931,17 +4010,26 @@ class MainActivity :
 
     // ---- Resolve and play -----------------------------------------------------------------
 
+    private fun contentBlockedNotice(error: Throwable): String? =
+        (error as? BrainHttpFailure)?.takeIf { it.isContentBlocked }?.contentBlockedMessage()
+
     private fun withMedia(
         mediaId: String,
         isCurrent: () -> Boolean,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
+        onBlocked: ((BrainHttpFailure) -> Unit)? = null,
         then: (JSONObject?) -> Unit,
     ) {
         if (!isCurrent()) return
         MediaIds.lookup(mediaIndex, mediaId)?.let { return then(it) }
         val call = brain.fetchMedia(mediaId, prefetch = prefetch) { result ->
             if (!isCurrent()) return@fetchMedia
+            val blocked = (result.exceptionOrNull() as? BrainHttpFailure)?.takeIf { it.isContentBlocked }
+            if (blocked != null && onBlocked != null) {
+                onBlocked(blocked)
+                return@fetchMedia
+            }
             val body = result.getOrNull()
             // Tolerate a detail response that wraps the MediaItem.
             val item = when {
@@ -3964,12 +4052,12 @@ class MainActivity :
         overVideo: Boolean,
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
-        failed: (String) -> Unit,
+        failed: (Throwable) -> Unit,
         seasonIsSpine: Boolean = false,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
-        withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall) { item ->
+        withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall, onBlocked = failed) { item ->
             val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
             resolveContext(
                 context,
@@ -4007,7 +4095,7 @@ class MainActivity :
         overVideo: Boolean,
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
-        failed: (String) -> Unit,
+        failed: (Throwable) -> Unit,
         prefetch: Boolean = false,
         onCall: ((Call?) -> Unit)? = null,
     ) {
@@ -4044,7 +4132,7 @@ class MainActivity :
                     val enriched = context.withResolveResponse(resolved.json)
                     done(resolveId, enriched, resolved)
                 }
-                .onFailure { failed(it.message ?: "unknown error") }
+                .onFailure { failed(it) }
         }
         onCall?.invoke(call)
     }
@@ -4180,11 +4268,11 @@ class MainActivity :
             launchFromResolved(resolveId, freshCtx, resolved, generation, initialStart, streamId, startFromBeginning)
         }
 
-        fun failResolved(reason: String) {
+        fun failResolved(error: Throwable) {
             if (!isCurrent()) return
             finishPendingPlay()
             closeResumePromptOverlay()
-            showNotice("Could not resolve streams: $reason")
+            showNotice(contentBlockedNotice(error) ?: "Could not resolve streams: ${error.message ?: "unknown error"}")
         }
 
         val pre = if (markPreviousEpisodeWatched != null && season != null && episode != null) {
@@ -4209,7 +4297,7 @@ class MainActivity :
         }
 
         fun resolveNormally() {
-            withMedia(mediaId, isCurrent) { item ->
+            withMedia(mediaId, isCurrent, onBlocked = ::failResolved) { item ->
                 if (!resumed) {
                     cancelPending()
                     return@withMedia
@@ -4356,7 +4444,7 @@ class MainActivity :
                 answered(resolved.engineJson)
             }
         }
-        val failed = { reason: String ->
+        val failed = { error: Throwable ->
             sources = null
             val targetMediaId = if (targetingDifferentEpisode) command.mediaId else playing?.mediaId ?: command.mediaId
             val targetTitle = if (targetingDifferentEpisode) null else playing?.pickerTitle
@@ -4371,7 +4459,7 @@ class MainActivity :
                     requestId = command.requestId,
                 ),
             )
-            showNotice("Could not load sources: $reason")
+            showNotice(contentBlockedNotice(error) ?: "Could not load sources: ${error.message ?: "unknown error"}")
         }
 
         if (playing != null && !targetingDifferentEpisode) {
@@ -4437,7 +4525,9 @@ class MainActivity :
                     }.toString())
                 }
             },
-            failed = { unavailable() },
+            failed = { error ->
+                contentBlockedNotice(error)?.let(::showNotice) ?: unavailable()
+            },
         )
     }
 
@@ -5352,8 +5442,14 @@ class MainActivity :
         onDone: (() -> Unit)? = null,
     ) {
         val partName = queue.seasonNameFor(season) ?: workPartName(queue.seriesId, season)
-        brain.fetchWorkSeason(workId, season, queue.seriesId, partName) { result ->
-            if (generation != playbackQueueGeneration || playbackQueue !== queue) return@fetchWorkSeason
+        cachedFetch(
+            key = null,
+            fetch = { brain.fetchWorkSeason(workId, season, queue.seriesId, partName, it) },
+            titles = { null },
+            artPlanForHit = ArtworkPlan::forSeason,
+            isCurrent = { generation == playbackQueueGeneration && playbackQueue === queue },
+        ) { result ->
+            if (generation != playbackQueueGeneration || playbackQueue !== queue) return@cachedFetch
             result.onSuccess { payload ->
                 payload.json.optJSONArray("episodes")?.let { eps ->
                     workSeasonEpisodesCache[queue.seriesId to season] = eps

@@ -670,6 +670,58 @@ fn payload_hash(request: &PlanRequest) -> String {
     )
 }
 
+fn catch_stream(source: &crate::watch::SourceRecord) -> String {
+    match source.origin() {
+        crate::watch::SourceOrigin::Local(local) => format!("local:{}", local.file.file_id),
+        crate::watch::SourceOrigin::Adapter { source, .. } => {
+            format!("adapter:{}", source.variant_uid)
+        }
+        _ => String::new(),
+    }
+}
+
+async fn allowed_plan(
+    state: &BrainState,
+    record: &PlanRecord,
+) -> Result<(), crate::http::ApiError> {
+    if record.request.intent == PlanIntent::Stop {
+        return Ok(());
+    }
+    let device = record.device.as_deref();
+    let source = record
+        .source_id
+        .as_deref()
+        .and_then(|id| state.watch.source(id))
+        .map(|s| catch_stream(&s));
+    let stream = source
+        .as_deref()
+        .or_else(|| record.request.media.as_ref()?.stream_id.as_deref());
+    if let Some(id) = &record.media_id {
+        state
+            .check_playback(device, id, record.season, record.episode, stream)
+            .await?;
+    }
+    if let Some(unit) = &record.wire_unit {
+        state
+            .check_playback(device, &unit.media_id, unit.season, unit.episode, stream)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn checked_replay(
+    state: &BrainState,
+    existing: &StoredPlan,
+    request: &PlanRequest,
+) -> Response {
+    if let Ok(record) = serde_json::from_str::<PlanRecord>(&existing.plan_json)
+        && let Err(response) = allowed_plan(state, &record).await
+    {
+        return response.into_response();
+    }
+    replay_plan(existing, request)
+}
+
 async fn create_plan(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
@@ -688,7 +740,7 @@ async fn create_plan(
         // A retry under a known key replays the plan it made before looking at the room
         // again: a catch retried after the TV stopped still gets its plan back.
         match state.db.plan_by_key(&principal.id, key).await {
-            Ok(Some(existing)) => return replay_plan(&existing, &request),
+            Ok(Some(existing)) => return checked_replay(&state, &existing, &request).await,
             Ok(None) => {}
             Err(err) => return internal(err),
         }
@@ -697,6 +749,9 @@ async fn create_plan(
         Ok(record) => record,
         Err(reply) => return reply,
     };
+    if let Err(response) = allowed_plan(&state, &record).await {
+        return response.into_response();
+    }
     let now = Utc::now();
     let stored = StoredPlan {
         plan_id: record.response.plan_id.clone(),
@@ -718,7 +773,7 @@ async fn create_plan(
         Ok(InsertPlan::Inserted(_)) => Json(record.response).into_response(),
         // A concurrent retry under the same key got there first.
         Ok(InsertPlan::Existing(existing) | InsertPlan::Conflict(existing)) => {
-            replay_plan(&existing, &request)
+            checked_replay(&state, &existing, &request).await
         }
         Err(err) => internal(err),
     }
@@ -814,6 +869,11 @@ async fn build_plan(
                     .watch
                     .source_for_media(&owner, from, &title_key, season, episode),
             };
+            let stream = source.as_ref().map(catch_stream);
+            state
+                .check_playback(Some(from), &media_id, season, episode, stream.as_deref())
+                .await
+                .map_err(IntoResponse::into_response)?;
             // A source whose upstream fails the host checks (a loopback or private address,
             // literal or resolved) is never offered: the catch stays on the TV.
             let source = match source {
@@ -945,6 +1005,27 @@ async fn build_plan(
                     .is_none_or(|s| s.owner_principal != principal.id)
             {
                 return Err(bad_request("unknown session"));
+            }
+            if let Some((id, season, episode)) = session
+                .as_ref()
+                .map(|s| (s.meta.media_id.as_str(), s.meta.season, s.meta.episode))
+                .or_else(|| {
+                    request
+                        .media
+                        .as_ref()
+                        .map(|m| (m.media_id.as_str(), m.season, m.episode))
+                })
+            {
+                state
+                    .check_playback(
+                        Some(to),
+                        id,
+                        season,
+                        episode,
+                        request.media.as_ref().and_then(|m| m.stream_id.as_deref()),
+                    )
+                    .await
+                    .map_err(IntoResponse::into_response)?;
             }
             let current = state.hub.audience(to);
             if let Some(s) = &session
@@ -1133,6 +1214,9 @@ pub(crate) async fn commit_plan(
         Ok((_, record)) => record,
         Err(reply) => return reply,
     };
+    if let Err(response) = allowed_plan(&state, &record).await {
+        return response.into_response();
+    }
     if record.response.preview.lane == Some(WatchLane::Unavailable) {
         return conflict(
             "nothing on this screen can play it",
@@ -1197,6 +1281,9 @@ async fn commit_and_dispatch(
         Some(device) => Some(state.hub.commit_lock(device).lock_owned().await),
         None => None,
     };
+    if let Err(response) = allowed_plan(state, &record).await {
+        return response.into_response();
+    }
     // A completed Throw releases the phone session. Validate liveness only
     // for a new commit, after the database has had a chance to replay it.
     let missing_profile = match &record.audience.profile_id {

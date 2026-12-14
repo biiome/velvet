@@ -394,6 +394,32 @@ pub(super) async fn authorize(
     if !scoped_origin_allowed(state, headers, host) {
         return Err(api_error(StatusCode::FORBIDDEN, "untrusted origin"));
     }
+    let path = request.uri().path();
+    let mutation = !matches!(*request.method(), Method::GET | Method::HEAD);
+    let protected =
+        mutation || path.starts_with("/api/v1/setup/") || path.starts_with("/api/v1/admin/");
+    if (protected || headers.contains_key(header::AUTHORIZATION))
+        && let Some(length) = crate::profiles::guardian_length(state).await?
+    {
+        if let Some(EnrolledRole::Tv(id)) = bearer_role(state, headers).await
+            && state.profile_for_device(&id).await.is_restricted()
+        {
+            return Err(crate::profiles::required("household", length));
+        }
+        if protected
+            && !privileged(state, headers)
+            && !crate::profiles::granted(state, headers, "household")
+        {
+            return Err(crate::profiles::required("household", length));
+        }
+        // A parental grant does not replace pairing or authorize minting admin credentials.
+        if protected
+            && !matches!(access, Access::Token)
+            && (!state.config.require_auth || bearer_token_matches(state, headers).await)
+        {
+            return Ok(());
+        }
+    }
     if admin_token_matches(state, headers) {
         return Ok(());
     }
@@ -456,6 +482,10 @@ fn host_from_parts<'a>(headers: &'a HeaderMap, uri: &'a axum::http::Uri) -> Opti
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str))
+}
+
+pub(crate) fn privileged(state: &BrainState, headers: &HeaderMap) -> bool {
+    admin_token_matches(state, headers) || setup_token_header_matches(state, headers)
 }
 
 pub(super) fn admin_token_matches(state: &BrainState, headers: &HeaderMap) -> bool {
@@ -613,6 +643,7 @@ struct DiagnosticsQuery {
 
 async fn diagnostics(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     query: Result<Query<DiagnosticsQuery>, QueryRejection>,
 ) -> Result<Json<DiagnosticsReport>, ApiError> {
     let Query(query) =
@@ -620,13 +651,17 @@ async fn diagnostics(
     if query.probe > 1 {
         return Err(api_error(StatusCode::BAD_REQUEST, "probe must be 0 or 1"));
     }
+    let guardian_locked = crate::profiles::guardian_length(&state).await?.is_some()
+        && !privileged(&state, &headers)
+        && !crate::profiles::granted(&state, &headers, "household");
+    let allow_probe = query.probe == 1 && !guardian_locked;
     let (needs_setup, inputs) = {
         let secrets = state.secrets.read().unwrap_or_else(|e| e.into_inner());
         let inputs = KNOWN_SLOTS
             .iter()
             .map(|spec| {
                 let key = secret_for_slot(spec.name, &secrets);
-                let probe = if query.probe == 1 {
+                let probe = if allow_probe {
                     key.map(|key| (key.to_owned(), configured_trakt_token(spec.name, &secrets)))
                 } else {
                     None
@@ -642,7 +677,7 @@ async fn diagnostics(
         )
     };
     let addons = async {
-        let granted = if query.probe == 1 {
+        let granted = if allow_probe {
             // Diagnostics probes share the addon probe budget, so they
             // cannot bypass the validation rate limit.
             state.take_addon_probes(state.plugins.active_addon_count())
@@ -732,7 +767,7 @@ async fn diagnostics(
                 }
                 None if configured => (
                     ProviderStatus::Unchecked,
-                    (spec.name == "trakt")
+                    (!guardian_locked && spec.name == "trakt")
                         .then(|| state.cached_trakt_account())
                         .flatten(),
                 ),
@@ -744,11 +779,11 @@ async fn diagnostics(
                 label: spec.label.into(),
                 role: spec.role.into(),
                 status,
-                account,
+                account: if guardian_locked { None } else { account },
             }
         }
     }));
-    let adapters_fut = state.adapters.describe_all(&state.db, query.probe == 1);
+    let adapters_fut = state.adapters.describe_all(&state.db, allow_probe);
     let (slots, addons, adapters, ffmpeg) = tokio::join!(slots, addons, adapters_fut, async {
         state.watch.ffmpeg().await.map(|info| info.version.clone())
     });
@@ -855,6 +890,16 @@ async fn setup_status(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let mut status = state.setup_status();
+    let guardian = match crate::profiles::guardian_length(&state).await {
+        Ok(value) => value,
+        Err(err) => return err.into_response(),
+    };
+    if let Some(length) = guardian
+        && let Some(EnrolledRole::Tv(id)) = bearer_role(&state, &headers).await
+        && state.profile_for_device(&id).await.is_restricted()
+    {
+        return crate::profiles::required("household", length).into_response();
+    }
     let host = host_from_parts(&headers, &uri);
     let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
     let first_run_open = first_run_lan_allowed(&state, &headers, host, peer);
@@ -864,16 +909,24 @@ async fn setup_status(
             || setup_token_header_matches(&state, &headers)
             || bearer_token_matches(&state, &headers).await
             || first_run_open);
+    if guardian.is_some() {
+        status.setup_token_required = true;
+        status.setup_unlocked = scoped_origin_allowed(&state, &headers, host)
+            && (privileged(&state, &headers)
+                || crate::profiles::granted(&state, &headers, "household")
+                    && (!state.config.require_auth
+                        || bearer_token_matches(&state, &headers).await));
+    }
     if status.setup_unlocked {
         state.warm_trakt_account_if_missing();
     } else {
         // Never expose cached account identity (username, name, avatar, VIP/private)
-        // or trigger upstream Trakt requests for unauthenticated callers.
+        // or trigger upstream Trakt requests for unauthenticated or PIN-locked callers.
         for slot in &mut status.slots {
             slot.account = None;
         }
     }
-    ([(header::CACHE_CONTROL, "no-store")], Json(status))
+    ([(header::CACHE_CONTROL, "no-store")], Json(status)).into_response()
 }
 
 async fn mint_token(
@@ -1749,6 +1802,7 @@ mod tests {
         assert!(!state.setup_status().needs_setup);
         let Json(report) = diagnostics(
             State(state.clone()),
+            HeaderMap::new(),
             Ok(Query(DiagnosticsQuery { probe: 0 })),
         )
         .await
@@ -1803,11 +1857,14 @@ mod tests {
             .unwrap(),
         );
         let diagnostic = async |probe| {
-            let Json(report) =
-                diagnostics(State(state.clone()), Ok(Query(DiagnosticsQuery { probe })))
-                    .await
-                    .map_err(|error| error.status())
-                    .unwrap();
+            let Json(report) = diagnostics(
+                State(state.clone()),
+                HeaderMap::new(),
+                Ok(Query(DiagnosticsQuery { probe })),
+            )
+            .await
+            .map_err(|error| error.status())
+            .unwrap();
             let wire = serde_json::to_string(&report).unwrap();
             assert!(!wire.contains("SENTINEL") && !wire.contains("other.example.com"));
             report.addons.into_iter().next().unwrap()
@@ -1970,5 +2027,312 @@ mod tests {
 
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guardian_pin_locked_setup_status_omits_trakt_account_even_when_auth_disabled() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-setup-status-guardian-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = crate::BrainConfig {
+            data_dir: dir.join("data"),
+            plugins_dir: dir.join("plugins"),
+            secrets_path: dir.join("secrets.toml"),
+            require_auth: false,
+            enable_mdns: Some(false),
+            prewarm_artwork: false,
+            update_check: false,
+            ..Default::default()
+        };
+        let mut secrets = velvet_plugins::SecretConfig {
+            trakt_client_id: Some("trakt-cid".into()),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-tok".into());
+        let state = Arc::new(BrainState::new(cfg, secrets).await.unwrap());
+        let stored_pin = crate::pin_auth::hash_pin("household", "4829").unwrap();
+        state.db.set_profile_pin(&stored_pin).await.unwrap();
+        state
+            .set_trakt_account(Some(velvet_proto::ProviderAccountInfo {
+                username: "privateuser".into(),
+                name: Some("Private User".into()),
+                slug: Some("privateuser".into()),
+                vip: Some(true),
+                private: Some(true),
+                joined_at: Some("2020-01-01T00:00:00Z".into()),
+                avatar_url: None,
+            }))
+            .await;
+
+        let uri: axum::http::Uri = "/api/v1/setup/status".parse().unwrap();
+        let locked_resp = setup_status(State(state.clone()), None, uri.clone(), HeaderMap::new())
+            .await
+            .into_response();
+        assert_eq!(
+            locked_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let locked_bytes = axum::body::to_bytes(locked_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let locked: SetupStatusResponse = serde_json::from_slice(&locked_bytes).unwrap();
+        assert!(locked.setup_token_required);
+        assert!(!locked.setup_unlocked);
+        let locked_trakt = locked.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert!(locked_trakt.signed_in);
+        assert!(
+            locked_trakt.account.is_none(),
+            "guardian-locked setup/status must omit Trakt account even when require_auth=false"
+        );
+
+        let grant = state.pin_auth.issue_unlock_token("household").unwrap();
+        let mut granted_headers = HeaderMap::new();
+        granted_headers.insert(
+            header::HeaderName::from_static("x-velvet-parental-token"),
+            header::HeaderValue::from_str(&grant.token).unwrap(),
+        );
+        let unlocked_resp = setup_status(State(state.clone()), None, uri, granted_headers)
+            .await
+            .into_response();
+        assert_eq!(
+            unlocked_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let unlocked_bytes = axum::body::to_bytes(unlocked_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let unlocked: SetupStatusResponse = serde_json::from_slice(&unlocked_bytes).unwrap();
+        assert!(unlocked.setup_unlocked);
+        let unlocked_trakt = unlocked.slots.iter().find(|s| s.slot == "trakt").unwrap();
+        assert_eq!(
+            unlocked_trakt.account.as_ref().map(|a| a.username.as_str()),
+            Some("privateuser")
+        );
+
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn guardian_pin_locked_diagnostics_omits_account_and_skips_probes() {
+        let trakt_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let trakt_hits_srv = trakt_hits.clone();
+        let trakt_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let trakt_addr = trakt_listener.local_addr().unwrap();
+        let trakt_router = axum::Router::new().route(
+            "/users/settings",
+            get(move || {
+                let hits = trakt_hits_srv.clone();
+                async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Json(json!({
+                        "user": {
+                            "username": "privateuser",
+                            "name": "Private User",
+                            "vip": true,
+                            "private": true,
+                            "joined_at": "2020-01-01T00:00:00Z",
+                            "ids": { "slug": "privateuser" }
+                        }
+                    }))
+                }
+            }),
+        );
+        let trakt_server = tokio::spawn(async move {
+            let _ = axum::serve(trakt_listener, trakt_router).await;
+        });
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = crate::BrainConfig {
+            data_dir: root.path().join("data"),
+            plugins_dir: root.path().join("plugins"),
+            secrets_path: root.path().join("secrets.toml"),
+            require_auth: false,
+            enable_mdns: Some(false),
+            prewarm_artwork: false,
+            update_check: false,
+            ..Default::default()
+        };
+        std::fs::create_dir(&cfg.plugins_dir).unwrap();
+        let transport = Arc::new(SampleTransport::default());
+        let mut secrets = velvet_plugins::SecretConfig {
+            trakt_client_id: Some("trakt-cid".into()),
+            addons: [(
+                "aio".into(),
+                velvet_plugins::AddonSecret {
+                    url: "https://aio.example.com".into(),
+                    ..Default::default()
+                },
+            )]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        secrets
+            .extra_slots
+            .insert("trakt_access_token".into(), "trakt-tok".into());
+        let mut state = BrainState::new_with_plugin_transport(cfg, secrets, transport.clone())
+            .await
+            .unwrap();
+        state
+            .device_auth
+            .set_trakt_base(format!("http://{trakt_addr}/oauth"));
+        let state = Arc::new(state);
+        let stored_pin = crate::pin_auth::hash_pin("household", "4829").unwrap();
+        state.db.set_profile_pin(&stored_pin).await.unwrap();
+        state
+            .set_trakt_account(Some(velvet_proto::ProviderAccountInfo {
+                username: "privateuser".into(),
+                name: Some("Private User".into()),
+                slug: Some("privateuser".into()),
+                vip: Some(true),
+                private: Some(true),
+                joined_at: Some("2020-01-01T00:00:00Z".into()),
+                avatar_url: None,
+            }))
+            .await;
+
+        // Existing bad-query validation stays intact even when Guardian-locked.
+        let bad = diagnostics(
+            State(state.clone()),
+            HeaderMap::new(),
+            Ok(Query(DiagnosticsQuery { probe: 2 })),
+        )
+        .await
+        .map(|_| ())
+        .expect_err("probe=2 must fail");
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // Guardian-locked caller keeps general diagnostics, omits Trakt account, and skips probes.
+        let Json(locked_cached) = diagnostics(
+            State(state.clone()),
+            HeaderMap::new(),
+            Ok(Query(DiagnosticsQuery { probe: 0 })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(locked_cached.brain_name, state.config.name);
+        let locked_trakt = locked_cached
+            .slots
+            .iter()
+            .find(|s| s.slot == "trakt")
+            .unwrap();
+        assert!(locked_trakt.configured);
+        assert_eq!(locked_trakt.status, ProviderStatus::Unchecked);
+        assert!(locked_trakt.account.is_none());
+
+        let Json(locked_probe) = diagnostics(
+            State(state.clone()),
+            HeaderMap::new(),
+            Ok(Query(DiagnosticsQuery { probe: 1 })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        let locked_probe_trakt = locked_probe
+            .slots
+            .iter()
+            .find(|s| s.slot == "trakt")
+            .unwrap();
+        assert_eq!(locked_probe_trakt.status, ProviderStatus::Unchecked);
+        assert!(locked_probe_trakt.account.is_none());
+        assert_eq!(locked_probe.addons[0].status, ProviderStatus::Unchecked);
+        assert_eq!(
+            trakt_hits.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "guardian-locked diagnostics?probe=1 must skip upstream Trakt probe"
+        );
+        assert_eq!(
+            transport.0.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "guardian-locked diagnostics?probe=1 must skip live addon probes"
+        );
+
+        // Unlocked caller via Guardian grant sees Trakt account and can run probes.
+        let grant = state.pin_auth.issue_unlock_token("household").unwrap();
+        let mut granted_headers = HeaderMap::new();
+        granted_headers.insert(
+            header::HeaderName::from_static("x-velvet-parental-token"),
+            header::HeaderValue::from_str(&grant.token).unwrap(),
+        );
+        let Json(unlocked) = diagnostics(
+            State(state.clone()),
+            granted_headers,
+            Ok(Query(DiagnosticsQuery { probe: 0 })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(
+            unlocked
+                .slots
+                .iter()
+                .find(|s| s.slot == "trakt")
+                .and_then(|s| s.account.as_ref())
+                .map(|a| a.username.as_str()),
+            Some("privateuser")
+        );
+
+        // Privileged caller (setup/admin token) also sees account and runs probes normally.
+        let mut priv_headers = HeaderMap::new();
+        let setup_tok = state.mint_setup_token().unwrap().token;
+        priv_headers.insert(
+            SETUP_HEADER,
+            header::HeaderValue::from_str(&setup_tok).unwrap(),
+        );
+        let Json(privileged_probe) = diagnostics(
+            State(state.clone()),
+            priv_headers,
+            Ok(Query(DiagnosticsQuery { probe: 1 })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        let priv_trakt = privileged_probe
+            .slots
+            .iter()
+            .find(|s| s.slot == "trakt")
+            .unwrap();
+        assert_eq!(priv_trakt.status, ProviderStatus::Ok);
+        assert_eq!(
+            priv_trakt.account.as_ref().map(|a| a.username.as_str()),
+            Some("privateuser")
+        );
+        assert_eq!(trakt_hits.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(privileged_probe.addons[0].status, ProviderStatus::Ok);
+        assert_eq!(transport.0.load(std::sync::atomic::Ordering::Relaxed), 2);
+
+        // Non-Guardian users retain normal diagnostics account display with empty headers.
+        state.db.clear_profile_pin("household").await.unwrap();
+        let Json(open_report) = diagnostics(
+            State(state.clone()),
+            HeaderMap::new(),
+            Ok(Query(DiagnosticsQuery { probe: 0 })),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(
+            open_report
+                .slots
+                .iter()
+                .find(|s| s.slot == "trakt")
+                .and_then(|s| s.account.as_ref())
+                .map(|a| a.username.as_str()),
+            Some("privateuser")
+        );
+
+        trakt_server.abort();
     }
 }

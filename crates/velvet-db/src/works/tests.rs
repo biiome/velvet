@@ -213,6 +213,204 @@ fn catalog_item(id: &str, kind: MediaKind, genres: &[&str]) -> MediaItem {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn parental_evidence_matches_catalog_show_spellings_and_unambiguous_aliases() -> Result<()> {
+    let (db, path) = open("parental-work").await;
+    let wid = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Example", None).await;
+    assert!(db.set_work_certification(wid, Some(" R ")).await?);
+    assert_eq!(db.work_certification(wid).await?.as_deref(), Some("R"));
+    db.upsert_alias(&EntityAlias::new("tmdb", "movie", "7", wid))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "movie", "tt77", wid))
+        .await?;
+    let mut item = catalog_item("anime:7", MediaKind::Anime, &[]);
+    item.certification = Some("TV-PG".into());
+    db.upsert_catalog_item(&item).await?;
+    let page = db
+        .resolve_titles_parental_evidence_batch(&[
+            ("movie:7", None),
+            ("series:7:1:2", None),
+            ("imdb:tt77", None),
+            ("anime:7", None),
+            ("missing", Some(wid)),
+            ("movie:99", None),
+        ])
+        .await?;
+    assert_eq!(
+        page.iter()
+            .map(|p| p.certification.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("R"),
+            Some("TV-PG"),
+            Some("R"),
+            Some("TV-PG"),
+            Some("R"),
+            None
+        ]
+    );
+    assert_eq!(
+        db.resolve_title_parental_evidence("missing", Some(&format!("work:{wid}")))
+            .await?,
+        page[4]
+    );
+    let other = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Other", None).await;
+    db.upsert_alias(&EntityAlias::new("tmdb", "movie", "7", other))
+        .await?;
+    assert_eq!(
+        db.resolve_title_parental_evidence("movie:7", None).await?,
+        TitleParentalEvidence::default()
+    );
+    assert!(db.set_work_certification(wid, None).await?);
+    assert!(db.work_certification(wid).await?.is_none());
+    drop(db);
+    cleanup(&path);
+    Ok(())
+}
+
+#[tokio::test]
+async fn parental_evidence_collects_conflicting_certifications_independent_of_library_order()
+-> Result<()> {
+    for (kids_lib, adult_lib) in [("a-kids", "z-adult"), ("z-kids", "a-adult")] {
+        let (db, path) = open(&format!("parental-conflict-{kids_lib}")).await;
+        let mut catalog = catalog_item("movie:501", MediaKind::Movie, &[]);
+        catalog.certification = Some("G".into());
+        db.upsert_catalog_item(&catalog).await?;
+
+        {
+            let conn = db.lock_write_conn().await?;
+            for (idx, (id, cert, rel)) in [
+                (kids_lib, "G", "kids/Movie.mkv"),
+                (adult_lib, "R", "adult/Movie.mkv"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                conn.execute(
+                    "INSERT INTO local_libraries (library_id, root_path, kind, status)
+                     VALUES (?1, ?2, 'movies', 'online')",
+                    (id, format!("/media/{id}")),
+                )
+                .await?;
+                conn.execute(
+                    "INSERT INTO local_files (
+                        file_id, uid, library_id, rel_path, dev, ino, size_bytes, mtime_ns,
+                        probed_fp, media_kind, title, year, tmdb_id, match_state, indexed_at,
+                        certification
+                     ) VALUES (?1, ?2, ?3, ?4, 1, ?5, 1000, 1, 1, 'movie', 'Conflict Film', 2025, 501, 1, '2026-01-01T00:00:00Z', ?6)",
+                    (
+                        format!("file-{id}"),
+                        format!("loc:{id}"),
+                        id,
+                        rel,
+                        (idx + 1) as i64,
+                        cert,
+                    ),
+                )
+                .await?;
+            }
+        }
+
+        let evidence = db
+            .resolve_title_parental_evidence("movie:501", None)
+            .await?;
+        assert!(
+            evidence.certifications.iter().any(|c| c == "G")
+                && evidence.certifications.iter().any(|c| c == "R"),
+            "expected both G and R for ({kids_lib}, {adult_lib}), got {:?}",
+            evidence.certifications
+        );
+        assert!(evidence.local_libraries.iter().any(|l| l == kids_lib));
+        assert!(evidence.local_libraries.iter().any(|l| l == adult_lib));
+        drop(db);
+        cleanup(&path);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn parental_alias_queries_bind_full_lookup_and_work_indexes_and_guard_imdb_ambiguity()
+-> Result<()> {
+    let (db, path) = open("parental-alias-plan").await;
+    {
+        let conn = db.lock_conn().await?;
+        let page_sql = super::parental::parental_page_sql(2);
+        let page_params: Vec<turso::Value> = (0..14).map(|_| turso::Value::Null).collect();
+        let mut rows = conn
+            .query(format!("EXPLAIN QUERY PLAN {page_sql}"), page_params)
+            .await?;
+        let mut page_plan = String::new();
+        while let Some(row) = rows.next().await? {
+            if let turso::Value::Text(detail) = row.get_value(3)? {
+                page_plan.push_str(&detail);
+                page_plan.push('\n');
+            }
+        }
+        assert!(
+            page_plan.contains("idx_entity_aliases_lookup (namespace=? AND entity_kind=? AND external_id=? AND state=?)"),
+            "parental_page_sql should bind full lookup index prefix, got:\n{page_plan}"
+        );
+
+        let backing_sql = super::parental::read_backing_sql(2, None);
+        let backing_params: Vec<turso::Value> = (0..20).map(|_| turso::Value::Null).collect();
+        let mut rows = conn
+            .query(format!("EXPLAIN QUERY PLAN {backing_sql}"), backing_params)
+            .await?;
+        let mut backing_plan = String::new();
+        while let Some(row) = rows.next().await? {
+            if let turso::Value::Text(detail) = row.get_value(3)? {
+                backing_plan.push_str(&detail);
+                backing_plan.push('\n');
+            }
+        }
+        assert!(
+            backing_plan.contains("idx_entity_aliases_work (work_id=?)"),
+            "read_backing_sql should probe idx_entity_aliases_work by work_id, got:\n{backing_plan}"
+        );
+        assert!(
+            !backing_plan.contains("idx_entity_aliases_identity"),
+            "read_backing_sql must not scan idx_entity_aliases_identity, got:\n{backing_plan}"
+        );
+    }
+
+    // Ambiguous IMDb ID confirmed on both a movie work and a TV work must not
+    // collapse onto either work; an unambiguous IMDb TV alias resolves cleanly.
+    let movie_work = new_work(
+        &db,
+        EntityKind::Movie,
+        WorkDomain::Movie,
+        "Shared Film",
+        None,
+    )
+    .await;
+    let tv_work = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Shared Show", None).await;
+    let solo_tv = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Solo Show", None).await;
+    db.set_work_certification(movie_work, Some("G")).await?;
+    db.set_work_certification(tv_work, Some("R")).await?;
+    db.set_work_certification(solo_tv, Some("TV-14")).await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "movie", "tt900", movie_work))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "tv", "tt900", tv_work))
+        .await?;
+    db.upsert_alias(&EntityAlias::new("imdb", "tv", "tt901", solo_tv))
+        .await?;
+
+    let ambiguous = db
+        .resolve_title_parental_evidence("imdb:tt900", None)
+        .await?;
+    assert_eq!(ambiguous, TitleParentalEvidence::default());
+
+    let unique_tv = db
+        .resolve_title_parental_evidence("imdb:tt901", None)
+        .await?;
+    assert_eq!(unique_tv.certification.as_deref(), Some("TV-14"));
+    assert_eq!(unique_tv.certifications, vec!["TV-14".to_string()]);
+
+    drop(db);
+    cleanup(&path);
+    Ok(())
+}
+
+#[tokio::test]
 async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enforced() {
     let (db, path) = open("engine").await;
     {

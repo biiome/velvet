@@ -43,10 +43,15 @@ impl HttpTransport for Offline {
 
 fn library_fixture() -> (tempfile::TempDir, BrainConfig) {
     // The system temp directory can be inside a protected media root (Windows
-    // AppData or Linux /var/tmp). Keep the fixture under Cargo's test workspace.
-    let target = std::env::current_dir().unwrap().join("target");
-    std::fs::create_dir_all(&target).unwrap();
-    let scratch = tempfile::tempdir_in(target).unwrap();
+    // AppData or Linux /var/tmp). Keep the fixture under Cargo's test workspace
+    // there while preserving the native per-user temp dir on Darwin.
+    let scratch = if cfg!(target_os = "macos") {
+        tempfile::tempdir().unwrap()
+    } else {
+        let target = std::env::current_dir().unwrap().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        tempfile::tempdir_in(target).unwrap()
+    };
     let dir = scratch.path();
     let config = BrainConfig {
         data_dir: dir.join("data"),
@@ -159,6 +164,7 @@ pub(crate) fn disk(unit: u16) -> LocalFileUpdate {
     let id = u64::from(unit) + 1;
     let mut f = LocalFileUpdate {
         file: LocalFile {
+            certification: None,
             file_id: format!("{id:032x}"),
             uid: format!("loc:{id:016x}"),
             library_id: "library".into(),
@@ -309,6 +315,50 @@ async fn check(
         assert_eq!(a.confidence, Confidence::Unknown);
     }
     result
+}
+
+#[tokio::test]
+async fn profile_library_selection_precedes_the_copy_cap() {
+    let (dir, mut cfg) = library_fixture();
+    let mut roots = Vec::new();
+    let mut files = Vec::new();
+    for n in 0..5 {
+        let mut root = cfg.local_libraries[0].clone();
+        root.id = format!("library{n}");
+        root.path = dir.path().join(&root.id);
+        roots.push(LocalLibrary {
+            library_id: root.id.clone(),
+            root_path: root.path.to_string_lossy().into_owned(),
+            kind: "mixed".into(),
+            root: Some((1, n + 1)),
+            status: "online".into(),
+            sentinel_stamp: None,
+            last_scan_at: None,
+            scan_ms: None,
+        });
+        let mut file = disk(0);
+        file.file.library_id = root.id.clone();
+        file.file.file_id = format!("{:032x}", n + 1);
+        file.file.uid = format!("loc:{:016x}", n + 1);
+        file.file.revision.ino = n + 1;
+        file.facts = None;
+        files.push(file);
+        cfg.local_libraries.push(root);
+    }
+    let b = Arc::new(
+        BrainState::new_with_plugin_transport(cfg, SecretConfig::default(), Arc::new(Offline))
+            .await
+            .unwrap(),
+    );
+    b.db.apply_local_scan(&roots, &files, &[]).await.unwrap();
+    let mut p = velvet_proto::profiles::Profile::everyone();
+    p.source_policy.allowed_local_libraries = Some(vec!["library4".into()]);
+    let obs = observe_for_profile(&b, &request(0), &[0], Mode::Copy, false, &p)
+        .await
+        .unwrap();
+    assert_eq!(obs.file_count(), 1);
+    assert_eq!(obs.files[0].hint.hash, files[4].file.uid);
+    assert!(!obs.unknown);
 }
 
 #[tokio::test]
@@ -1471,6 +1521,7 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     let variant = b.adapters.mint_variant_uid(adapter, "video", "movie-file");
     let hash = adapters::variant_facts_hash(&variant, "revision-1");
     let scope = AdapterScope {
+        library_entries: vec![],
         adapter_id: adapter.into(),
         kind: "jellyfin".into(),
         server_id: None,
@@ -1488,6 +1539,8 @@ async fn adapter_candidates_use_the_variant_revision_not_the_item_or_a_display_n
     };
     let update = AdapterItemUpdate {
         item: AdapterItem {
+            certification: None,
+            library_keys: vec![],
             item_uid: item.clone(),
             adapter_id: adapter.into(),
             upstream_id: "item".into(),

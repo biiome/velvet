@@ -8,7 +8,7 @@ use crate::{
 use axum::{
     Extension, Json, Router,
     extract::{Query, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     middleware::Next,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -19,7 +19,10 @@ use std::time::Duration;
 use velvet_db::{EnrolledRole, profiles::StoredProfile, viewer};
 use velvet_proto::{
     Audience, PlaybackAction, PlaybackPrefs, RemoteEvent,
-    profiles::{EVERYONE, GUEST, Profile, Profiles, SourceMatching},
+    profiles::{
+        AdapterSourceSummary, EVERYONE, GUEST, MaturityCeiling, PinUnlockResponse, Profile,
+        Profiles, SourceMatching, SourcePolicy, UnratedPolicy,
+    },
 };
 
 const MAX_NAMED: usize = 16;
@@ -27,6 +30,7 @@ const DEVICE: &str = "x-velvet-device";
 const PROFILE: &str = "x-velvet-profile";
 
 tokio::task_local! {
+    static PIN_CLIENT: String;
     static DEVICE_ID: Option<String>;
 }
 
@@ -202,8 +206,16 @@ async fn run_scoped(state: &BrainState, req: Request, next: Next) -> Result<Resp
             "Guest night does not save personal changes",
         ));
     }
-    let mut response = DEVICE_ID
-        .scope(device, viewer::scope(id, next.run(req)))
+    let client = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|peer| peer.0.ip().to_string())
+        .unwrap_or_default();
+    let mut response = PIN_CLIENT
+        .scope(
+            client,
+            DEVICE_ID.scope(device, viewer::scope(id, next.run(req))),
+        )
         .await;
     if personal {
         response.headers_mut().insert(
@@ -217,6 +229,10 @@ async fn run_scoped(state: &BrainState, req: Request, next: Next) -> Result<Resp
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/profiles", get(list).post(save))
+        .route("/api/v1/profiles/sources", get(sources))
+        .route("/api/v1/profiles/pin", post(set_pin))
+        .route("/api/v1/profiles/unlock", post(unlock))
+        .route("/api/v1/profiles/lock", post(lock))
         .route("/api/v1/profiles/select", post(select))
         .route("/api/v1/profiles/default", post(set_default))
         .route("/api/v1/profiles/delete", post(delete))
@@ -249,31 +265,618 @@ pub(crate) async fn everyone(state: &BrainState) -> anyhow::Result<StoredProfile
     .with_playback(playback))
 }
 
+fn hydrate_pin(profile: &mut Profile, pins: &[(String, u8)]) {
+    profile.pin_length = pins
+        .iter()
+        .find(|(id, _)| *id == profile.id)
+        .map(|(_, len)| *len);
+    profile.pin_required = profile.pin_length.is_some();
+}
+
+impl BrainState {
+    async fn load_viewer(&self, id: &str) -> anyhow::Result<Profile> {
+        let mut profile = match id {
+            GUEST => Profile::guest(),
+            id if id.starts_with("viewer:") => Profile {
+                id: id.into(),
+                ..Profile::everyone()
+            },
+            _ => match self.db.stored_profile(id).await? {
+                Some(stored) => stored.profile,
+                None if id == EVERYONE => Profile::everyone(),
+                None => anyhow::bail!("profile unavailable"),
+            },
+        };
+        hydrate_pin(&mut profile, &self.db.profile_pin_summaries().await?);
+        Ok(profile)
+    }
+    pub async fn profile_for_viewer(&self, id: &str) -> Profile {
+        self.load_viewer(id).await.unwrap_or_else(|_| Profile {
+            id: id.into(),
+            is_kids: true,
+            unrated_policy: UnratedPolicy::Block,
+            source_policy: SourcePolicy {
+                allow_external_sources: false,
+                allow_catalog_search: false,
+                allowed_local_libraries: Some(vec![]),
+                allowed_adapter_libraries: Some(vec![]),
+            },
+            ..Profile::everyone()
+        })
+    }
+    pub async fn active_profile(&self) -> Profile {
+        self.profile_for_viewer(&viewer::current()).await
+    }
+    pub async fn profile_for_device(&self, device_id: &str) -> Profile {
+        self.profile_for_viewer(&active(self, Some(device_id)))
+            .await
+    }
+}
+
+pub(crate) fn blocked() -> ApiError {
+    crate::http::coded_error(
+        StatusCode::FORBIDDEN,
+        "CONTENT_BLOCKED",
+        "Not available on this profile.",
+        None,
+    )
+}
+
+use crate::parental::{self, TitleEvidence};
+use velvet_proto::MediaItem;
+
+// A provider placeholder cannot override a known certificate. On conflicting
+// explicit ratings apply the more restrictive one.
+fn strictest<'a>(a: Option<&'a str>, b: Option<&'a str>) -> Option<&'a str> {
+    if a.and_then(parental::normalize_certification) > b.and_then(parental::normalize_certification)
+    {
+        a
+    } else {
+        b
+    }
+}
+
+fn permitted(profile: &Profile, id: &str, evidence: &TitleEvidence<'_>) -> bool {
+    if id.starts_with("local:")
+        && !evidence
+            .local_libraries
+            .iter()
+            .any(|l| parental::local_library_allowed(profile, l))
+    {
+        return false;
+    }
+    if id.starts_with("adapter:")
+        && !evidence.adapter_libraries.iter().any(|id| {
+            profile
+                .source_policy
+                .allowed_adapter_libraries
+                .as_ref()
+                .is_none_or(|a| a.contains(id))
+        })
+    {
+        return false;
+    }
+    if id.contains("://") && !parental::external_sources_allowed(profile) {
+        return false;
+    }
+    parental::evaluate_title(profile, evidence).is_ok()
+}
+
+impl BrainState {
+    // Content gates don't need verifier summaries or playback preferences.
+    pub(crate) async fn content_profile(&self) -> Result<Profile, ApiError> {
+        let id = viewer::current();
+        if let Some(profile) = self.content_profiles.read().unwrap().get(&id) {
+            return Ok(profile.clone());
+        }
+        match id.as_str() {
+            GUEST => Ok(Profile::guest()),
+            EVERYONE => Ok(Profile::everyone()),
+            _ if id.starts_with("viewer:") => Ok(Profile {
+                id,
+                ..Profile::everyone()
+            }),
+            _ => self
+                .db
+                .stored_profile(&id)
+                .await
+                .map_err(unavailable)?
+                .map(|s| s.profile)
+                .ok_or_else(conflict),
+        }
+    }
+
+    pub(crate) async fn title_mask(
+        &self,
+        p: &Profile,
+        ids: &[(&str, Option<i64>)],
+    ) -> anyhow::Result<Vec<bool>> {
+        if !p.is_restricted() {
+            return Ok(vec![true; ids.len()]);
+        }
+        let batch = self.db.resolve_titles_parental_evidence_batch(ids).await?;
+        Ok(ids
+            .iter()
+            .zip(batch.iter())
+            .map(|((id, _), e)| permitted(p, id, &e.into()))
+            .collect())
+    }
+
+    pub(crate) async fn filter_cards(
+        &self,
+        p: &Profile,
+        mut rows: Vec<&mut Vec<MediaItem>>,
+    ) -> Result<(), ApiError> {
+        if !p.is_restricted() {
+            return Ok(());
+        }
+        let ids: Vec<_> = rows
+            .iter()
+            .flat_map(|r| r.iter().map(|c| (c.id.as_str(), c.work_id)))
+            .collect();
+        let batch = self
+            .db
+            .resolve_titles_parental_evidence_batch(&ids)
+            .await
+            .map_err(unavailable)?;
+        let mut evidence = batch.iter();
+        for row in &mut rows {
+            row.retain(|card| {
+                let mut e =
+                    TitleEvidence::from(evidence.next().expect("one evidence row per card"));
+                e.certification = strictest(card.certification.as_deref(), e.certification);
+                permitted(p, &card.id, &e)
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn require_title(&self, p: &Profile, id: &str) -> Result<(), ApiError> {
+        if !p.is_restricted() {
+            return Ok(());
+        }
+        if self
+            .title_mask(p, &[(id.trim(), None)])
+            .await
+            .map_err(unavailable)?[0]
+        {
+            Ok(())
+        } else {
+            Err(blocked())
+        }
+    }
+    pub(crate) async fn check_media(&self, id: &str) -> Result<(), ApiError> {
+        self.require_title(&self.content_profile().await?, id).await
+    }
+    pub(crate) async fn check_catalog_card(&self, card: &MediaItem) -> Result<(), ApiError> {
+        if let Some(cert) = card
+            .certification
+            .as_deref()
+            .filter(|s| parental::normalize_certification(s).is_some())
+        {
+            let work = match card.work_id {
+                Some(w) => Some(w),
+                None => self
+                    .db
+                    .resolve_legacy_media_id(&card.id)
+                    .await
+                    .map_err(unavailable)?,
+            };
+            if let Some(w) = work {
+                self.db
+                    .set_work_certification(w, Some(cert))
+                    .await
+                    .map_err(unavailable)?;
+            }
+        }
+        self.authorize_card(card).await
+    }
+
+    // Inventory ratings belong to individual copies or episodes. Never
+    // promote one to a work-wide rating merely by opening its detail card.
+    pub(crate) async fn authorize_card(&self, card: &MediaItem) -> Result<(), ApiError> {
+        let p = self.content_profile().await?;
+        if !p.is_restricted() {
+            return Ok(());
+        }
+        let batch = self
+            .db
+            .resolve_titles_parental_evidence_batch(&[(&card.id, card.work_id)])
+            .await
+            .map_err(unavailable)?;
+        let mut e = TitleEvidence::from(&batch[0]);
+        e.certification = strictest(card.certification.as_deref(), e.certification);
+        if permitted(&p, &card.id, &e) {
+            Ok(())
+        } else {
+            Err(blocked())
+        }
+    }
+
+    pub(crate) async fn check_playback(
+        &self,
+        device: Option<&str>,
+        id: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+        stream: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let media = parental::playback_id(id, season, episode);
+        let id = media.as_ref();
+        let viewer = self.content_profile().await?;
+        let mut profiles = vec![viewer];
+        if let Some(d) = device
+            && active(self, Some(d)) != viewer::current()
+        {
+            profiles.push(self.profile_for_device(d).await);
+        }
+        for p in profiles.iter().filter(|p| p.is_restricted()) {
+            self.require_title(p, id).await?;
+            if let Some(source) = stream
+                && !self
+                    .source_allowed(p, source, id)
+                    .await
+                    .map_err(unavailable)?
+            {
+                return Err(blocked());
+            }
+        }
+        Ok(())
+    }
+
+    // Identify the selected file from the inventory. Client display labels
+    // and provider names are never authority for library membership.
+    pub(crate) async fn source_allowed(
+        &self,
+        p: &Profile,
+        source: &str,
+        media: &str,
+    ) -> anyhow::Result<bool> {
+        if !p.is_restricted() {
+            return Ok(true);
+        }
+        let (cert, local, adapter) = if let Some(id) = crate::local::file_id(source) {
+            let Some(file) = self.db.local_file(id).await? else {
+                return Ok(false);
+            };
+            if !parental::local_library_allowed(p, &file.library_id) {
+                return Ok(false);
+            }
+            (file.certification, vec![file.library_id], Vec::new())
+        } else if let Some(uid) = crate::adapters::variant_uid_from_candidate_id(source) {
+            let Some(row) = self.db.adapter_variant(uid).await? else {
+                return Ok(false);
+            };
+            let item = row.item;
+            if !parental::adapter_library_allowed(p, &item.adapter_id, &item.library_keys) {
+                return Ok(false);
+            }
+            let mut keys: Vec<_> = item
+                .library_keys
+                .iter()
+                .map(|k| format!("{}/{k}", item.adapter_id))
+                .collect();
+            keys.push(item.adapter_id);
+            (item.certification, Vec::new(), keys)
+        } else {
+            if !parental::external_sources_allowed(p) {
+                return Ok(false);
+            }
+            (None, Vec::new(), Vec::new())
+        };
+        let title = self.db.resolve_title_parental_evidence(media, None).await?;
+        let evidence = TitleEvidence {
+            certification: strictest(cert.as_deref(), title.certification.as_deref()),
+            certifications: &title.certifications,
+            local_libraries: &local,
+            adapter_libraries: &adapter,
+        };
+        Ok(parental::evaluate_title(p, &evidence).is_ok())
+    }
+}
+
+async fn sources(
+    State(state): State<Arc<BrainState>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // The wire summary adds enabled to the v1 local library summary. Build
+    // only the display fields, never serialize a config, scope or AdapterInfo.
+    let local_libraries: Vec<_> = state
+        .local_configs()
+        .into_iter()
+        .map(|l| {
+            serde_json::json!({
+                "id":l.id, "name":l.name, "kind":l.kind.as_str(), "enabled":l.enabled
+            })
+        })
+        .collect();
+    let scopes = state.db.adapter_scopes().await.map_err(unavailable)?;
+    let mut adapters = Vec::new();
+    for info in state.adapters.describe_all(&state.db, false).await {
+        let libraries = scopes
+            .iter()
+            .find(|s| s.adapter_id == info.id)
+            .map(|s| s.library_entries.clone())
+            .unwrap_or_default();
+        adapters.push(AdapterSourceSummary {
+            id: info.id,
+            name: info.name,
+            kind: info.kind.as_str().into(),
+            libraries,
+        });
+    }
+    adapters.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(Json(
+        serde_json::json!({"local_libraries":local_libraries,"adapters":adapters}),
+    ))
+}
+
+pub(crate) async fn guardian_length(state: &BrainState) -> Result<Option<u8>, ApiError> {
+    Ok(state
+        .db
+        .profile_pin_summaries()
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .find(|(id, _)| id == EVERYONE)
+        .map(|(_, n)| n))
+}
+fn token(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-velvet-parental-token")?.to_str().ok()
+}
+pub(crate) fn granted(state: &BrainState, headers: &HeaderMap, scope: &str) -> bool {
+    token(headers).is_some_and(|t| state.pin_auth.validate_unlock_token(t, scope))
+}
+pub(crate) fn required(id: &str, len: u8) -> ApiError {
+    crate::http::coded_error(
+        StatusCode::FORBIDDEN,
+        "PIN_REQUIRED",
+        "Enter PIN to continue.",
+        None,
+    )
+    .with_fields(serde_json::json!({"pin_target":id,"pin_length":len}))
+}
+fn failure(f: crate::pin_auth::PinCheckFailure, pin_length: u8) -> ApiError {
+    use crate::pin_auth::PinCheckFailure::*;
+    match f {
+        Invalid { attempts_left } => crate::http::coded_error(
+            StatusCode::FORBIDDEN,
+            "PIN_INVALID",
+            "That PIN didn’t match.",
+            None,
+        )
+        .with_fields(serde_json::json!({"attempts_left":attempts_left,"pin_length":pin_length})),
+        Locked { retry_after_secs } => crate::http::coded_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "PIN_LOCKED",
+            "Too many tries.",
+            None,
+        )
+        .with_fields(serde_json::json!({"retry_after":retry_after_secs,"attempts_left":0})),
+    }
+}
+
+async fn check(state: &Arc<BrainState>, id: &str, pin: String) -> Result<(), ApiError> {
+    let stored = state
+        .db
+        .profile_pin(id)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| bad("PIN not configured"))?;
+    let pin_length = stored.pin_len;
+    let client = PIN_CLIENT.try_with(Clone::clone).unwrap_or_default();
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || state.pin_auth.check_pin(&stored, &client, &pin))
+        .await
+        .map_err(|_| bad("PIN check unavailable"))?
+        .map_err(|err| failure(err, pin_length))
+}
+
+async fn guardian(
+    state: &Arc<BrainState>,
+    headers: &HeaderMap,
+    pin: Option<String>,
+) -> Result<(), ApiError> {
+    if let Some(n) = guardian_length(state).await?
+        && !crate::http::admin::privileged(state, headers)
+        && !granted(state, headers, EVERYONE)
+    {
+        check(state, EVERYONE, pin.ok_or_else(|| required(EVERYONE, n))?).await?;
+    }
+    Ok(())
+}
+
+// Both room writers hold the per-TV commit lock and household_write while
+// authorizing and publishing the transition. PIN changes use the same writer.
+pub(crate) async fn transition(
+    state: &Arc<BrainState>,
+    from: &str,
+    to: &str,
+    headers: &HeaderMap,
+    pin: Option<String>,
+) -> Result<(), ApiError> {
+    let from = state.load_viewer(from).await.map_err(unavailable)?;
+    let to = state.load_viewer(to).await.map_err(unavailable)?;
+    if let Some(req) = crate::pin_auth::profile_transition_pin_requirement(
+        &from,
+        &to,
+        guardian_length(state).await?,
+    ) && !granted(state, headers, &req.profile_id)
+    {
+        check(
+            state,
+            &req.profile_id,
+            pin.ok_or_else(|| required(&req.profile_id, req.pin_length))?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct PinChange {
+    profile_id: String,
+    current_pin: Option<String>,
+    new_pin: Option<String>,
+}
+#[derive(Deserialize)]
+struct Unlock {
+    profile_id: Option<String>,
+    pin: String,
+}
+
+async fn set_pin(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
+    Json(change): Json<PinChange>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _guard = state.household_write.lock().await;
+    let id = change.profile_id;
+    if id != EVERYONE {
+        let profile = state
+            .db
+            .stored_profile(&id)
+            .await
+            .map_err(unavailable)?
+            .filter(|_| id.starts_with("profile:"))
+            .ok_or_else(|| bad("choose Everyone or a saved profile"))?;
+        if profile.profile.is_kids && change.new_pin.is_some() {
+            return Err(bad("Kids profiles cannot set a profile PIN"));
+        }
+    }
+    let restricted_tv = matches!(
+        access,
+        Some(Extension(ClientAccess::Enrolled(EnrolledRole::Tv(_))))
+    ) && state.active_profile().await.is_restricted();
+    let guardian = guardian_length(&state).await?;
+    let own = state
+        .db
+        .profile_pin(&id)
+        .await
+        .map_err(unavailable)?
+        .map(|p| p.pin_len);
+    if !granted(&state, &headers, EVERYONE) {
+        if restricted_tv {
+            let len = guardian.ok_or_else(|| required(EVERYONE, 4))?;
+            if id != EVERYONE && own.is_some() {
+                return Err(required(EVERYONE, len));
+            }
+            check(
+                &state,
+                EVERYONE,
+                change.current_pin.ok_or_else(|| required(EVERYONE, len))?,
+            )
+            .await?;
+        } else if !crate::http::admin::privileged(&state, &headers)
+            && !granted(&state, &headers, &id)
+            && let Some(length) = own.or(guardian)
+        {
+            let scope = if own.is_some() { id.as_str() } else { EVERYONE };
+            let pin = change.current_pin.ok_or_else(|| required(scope, length))?;
+            // A named PIN typo must never count against the Guardian.
+            // Guardian overrides use the explicit household grant above.
+            check(&state, scope, pin).await?;
+        }
+    }
+    if let Some(pin) = change.new_pin {
+        if !crate::pin_auth::validate_pin_format(&pin) {
+            return Err(bad("PIN must be 4 to 6 digits"));
+        }
+        let scope = id.clone();
+        let stored = tokio::task::spawn_blocking(move || crate::pin_auth::hash_pin(&scope, &pin))
+            .await
+            .map_err(|_| bad("PIN update unavailable"))?
+            .map_err(unavailable)?;
+        state
+            .db
+            .set_profile_pin(&stored)
+            .await
+            .map_err(unavailable)?;
+    } else {
+        state.db.clear_profile_pin(&id).await.map_err(unavailable)?;
+    }
+    state.pin_auth.revoke_for_profile(&id);
+    state.hub.profiles_changed();
+    Ok(Json(serde_json::json!({"ok":true})))
+}
+async fn unlock(
+    State(state): State<Arc<BrainState>>,
+    Json(req): Json<Unlock>,
+) -> Result<Json<PinUnlockResponse>, ApiError> {
+    // Never mint a grant from a verifier replaced while PBKDF2 was running.
+    let _guard = state.household_write.lock().await;
+    let scope = req.profile_id.as_deref().unwrap_or(EVERYONE);
+    check(&state, scope, req.pin).await?;
+    state
+        .pin_auth
+        .issue_unlock_token(scope)
+        .map(Json)
+        .map_err(unavailable)
+}
+async fn lock(State(state): State<Arc<BrainState>>, headers: HeaderMap) -> StatusCode {
+    if let Some(token) = token(&headers) {
+        state.pin_auth.revoke_unlock_token(token);
+    }
+    StatusCode::NO_CONTENT
+}
+
 async fn all(state: &BrainState) -> Result<Vec<StoredProfile>, ApiError> {
     let mut profiles = state.db.stored_profiles().await.map_err(unavailable)?;
     if let Some(idx) = profiles.iter().position(|p| p.profile.id == EVERYONE) {
-        profiles.swap(0, idx);
+        let everyone = profiles.remove(idx);
+        profiles.insert(0, everyone);
     } else {
         profiles.insert(0, everyone(state).await.map_err(unavailable)?);
+    }
+    let pins = state
+        .db
+        .profile_pin_summaries()
+        .await
+        .map_err(unavailable)?;
+    for p in &mut profiles {
+        hydrate_pin(&mut p.profile, &pins);
     }
     Ok(profiles)
 }
 
 async fn snapshot(state: &BrainState, device: Option<&str>) -> Result<Json<Profiles>, ApiError> {
-    let mut profiles: Vec<_> = all(state).await?.into_iter().map(|s| s.profile).collect();
+    let mut profiles: Vec<_> = {
+        let guard = state.content_profiles.read().unwrap();
+        guard.values().cloned().collect()
+    };
+    profiles.sort_by_cached_key(|p| (p.id != EVERYONE, p.name.to_lowercase()));
+    if profiles.first().is_none_or(|p| p.id != EVERYONE) {
+        profiles.insert(0, everyone(state).await.map_err(unavailable)?.profile);
+    }
+    let pins = state
+        .db
+        .profile_pin_summaries()
+        .await
+        .map_err(unavailable)?;
+    for p in &mut profiles {
+        hydrate_pin(p, &pins);
+    }
     profiles.push(Profile::guest());
     let default_id = device
         .map(|d| viewer_for(&state.hub.default_audience(d)))
         .unwrap_or_else(|| EVERYONE.into());
     let room = device.and_then(|d| state.hub.device(d));
+    let active_id = room
+        .as_ref()
+        .and_then(|d| d.audience.as_ref())
+        .map(viewer_for)
+        .unwrap_or_else(|| EVERYONE.into());
+    let parental_pin_length = profiles[0].pin_length;
     Ok(Json(Profiles {
+        parental_pin_configured: parental_pin_length.is_some(),
+        parental_pin_length,
+        active_restricted: profiles
+            .iter()
+            .any(|p| p.id == active_id && p.is_restricted()),
         profiles,
         default_id,
         room_rev: room.as_ref().map(|d| d.room_rev),
-        active_id: room
-            .and_then(|d| d.audience)
-            .map(|audience| viewer_for(&audience))
-            .unwrap_or_else(|| EVERYONE.into()),
+        active_id,
     }))
 }
 
@@ -292,6 +895,12 @@ pub(crate) async fn restore_defaults(state: &BrainState) -> anyhow::Result<()> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Edit {
+    pin: Option<String>,
+    is_kids: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    max_maturity: Option<Option<MaturityCeiling>>,
+    unrated_policy: Option<UnratedPolicy>,
+    source_policy: Option<SourcePolicy>,
     id: Option<String>,
     name: String,
     avatar: Option<String>,
@@ -308,8 +917,10 @@ struct Edit {
     legacy_name: Option<String>,
 }
 
-fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::<String>::deserialize(d).map(Some)
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(d).map(Some)
 }
 
 fn check_language(language: Option<String>, default: &str) -> Result<String, ApiError> {
@@ -331,9 +942,11 @@ fn viewer_active(state: &BrainState, id: &str) -> bool {
 
 async fn save(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     Json(edit): Json<Edit>,
 ) -> Result<Json<Profile>, ApiError> {
     let _guard = state.household_write.lock().await;
+    guardian(&state, &headers, edit.pin).await?;
     let profiles = all(&state).await?;
     let creating = edit.id.is_none();
     let mut stored = match edit.id.as_deref() {
@@ -356,6 +969,34 @@ async fn save(
     let name = edit.name.trim();
     let name_key = name.to_lowercase();
     let p = &mut stored.profile;
+    let before = p.clone();
+    if let Some(kids) = edit.is_kids {
+        p.is_kids = kids;
+    }
+    if let Some(max) = edit.max_maturity {
+        p.max_maturity = max;
+    } else if p.is_kids && !before.is_kids && p.max_maturity.is_none() {
+        p.max_maturity = Some(MaturityCeiling::Pg);
+    }
+    if let Some(sources) = edit.source_policy {
+        p.source_policy = sources;
+    }
+    if let Some(unrated) = edit.unrated_policy {
+        p.unrated_policy = unrated;
+    } else if p.is_kids && !before.is_kids {
+        p.unrated_policy = UnratedPolicy::AllowInAllowedLibraries;
+    }
+    if p.id == EVERYONE && p.is_restricted() {
+        return Err(bad("Everyone must stay unrestricted"));
+    }
+    let policy_changed = *p != before;
+    if p.is_kids {
+        p.pin_required = false;
+        p.pin_length = None;
+    }
+    if policy_changed {
+        p.policy_rev = p.policy_rev.saturating_add(1);
+    }
     let previous_mode = p.audio_mode.clone();
     let previous_matching = p.source_matching;
     if name.is_empty()
@@ -444,12 +1085,25 @@ async fn save(
         }
         state.db.store_profile(&stored).await.map_err(unavailable)?;
     }
+    if p.is_kids {
+        // The profile transaction has removed the verifier.
+        state.pin_auth.revoke_for_profile(&p.id);
+    }
+    state
+        .content_profiles
+        .write()
+        .unwrap()
+        .insert(p.id.clone(), p.clone());
     state.hub.replace_profile(&p.id, Some(&p));
     state.hub.profiles_changed();
     // Keep already checked arrivals on Home across a rename or avatar edit.
     // Only the preferences used by Radar's matching policy change a judgement.
-    if !creating
-        && (changed || p.audio_mode != previous_mode || p.source_matching != previous_matching)
+    if policy_changed {
+        state.home_payload.lock().unwrap().take();
+    }
+    if policy_changed
+        || (!creating
+            && (changed || p.audio_mode != previous_mode || p.source_matching != previous_matching))
     {
         state.seasons.forget_exact(&p.id);
         state.reassess_radar(Some(&p.id)).await;
@@ -466,6 +1120,7 @@ async fn save(
 
 #[derive(Deserialize)]
 struct Select {
+    pin: Option<String>,
     device_id: String,
     profile_id: String,
     #[serde(default)]
@@ -490,6 +1145,7 @@ async fn lookup(state: &BrainState, id: &str) -> Result<Audience, ApiError> {
 async fn select(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Json(req): Json<Select>,
 ) -> Result<Json<Profiles>, ApiError> {
     let device = &req.device_id;
@@ -509,6 +1165,8 @@ async fn select(
     }
     let audience = lookup(&state, &req.profile_id).await?;
     if before != req.profile_id {
+        let _guard = state.household_write.lock().await;
+        transition(&state, &before, &req.profile_id, &headers, req.pin).await?;
         if state
             .hub
             .device(device)
@@ -534,7 +1192,6 @@ async fn select(
                 return Err(api_error(StatusCode::CONFLICT, "stop_unconfirmed"));
             }
         }
-        let _guard = state.household_write.lock().await;
         if lookup(&state, &req.profile_id).await? != audience
             || !state.hub.switch_if_idle(device, &before, audience)
         {
@@ -548,12 +1205,14 @@ async fn select(
 async fn set_default(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Json(req): Json<Select>,
 ) -> Result<Json<Profiles>, ApiError> {
     validate_room(access.as_ref().map(|e| &e.0), Some(&req.device_id))?;
     // Do not race removal or re-registration between the DB write and the hub update.
     let _update = state.device_updates.lock().await;
     let _guard = state.household_write.lock().await;
+    guardian(&state, &headers, req.pin).await?;
     if req.profile_id == GUEST || state.hub.device(&req.device_id).is_none() {
         return Err(bad("choose a registered TV and a permanent profile"));
     }
@@ -570,6 +1229,7 @@ async fn set_default(
 
 #[derive(Deserialize)]
 struct Delete {
+    pin: Option<String>,
     profile_id: String,
     confirm: bool,
     device_id: Option<String>,
@@ -578,6 +1238,7 @@ struct Delete {
 async fn delete(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Json(req): Json<Delete>,
 ) -> Result<Json<Profiles>, ApiError> {
     let room = validate_room(
@@ -585,6 +1246,7 @@ async fn delete(
         req.device_id.or_else(current_device).as_deref(),
     )?;
     let _guard = state.household_write.lock().await;
+    guardian(&state, &headers, req.pin).await?;
     if !req.confirm || !req.profile_id.starts_with("profile:") {
         return Err(bad("confirm deletion of a named profile"));
     }
@@ -597,6 +1259,12 @@ async fn delete(
         .delete_viewer_data(&req.profile_id, &state.identity_fingerprint())
         .await
         .map_err(unavailable)?;
+    state
+        .content_profiles
+        .write()
+        .unwrap()
+        .remove(&req.profile_id);
+    state.pin_auth.revoke_for_profile(&req.profile_id);
     state.watch.end_viewer_sessions(&req.profile_id).await;
     state.seasons.forget_exact(&req.profile_id);
     state.radar.forget(&req.profile_id);
@@ -610,6 +1278,885 @@ async fn delete(
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    struct Household {
+        _temp: tempfile::TempDir,
+        state: Arc<BrainState>,
+        server: tokio::task::JoinHandle<anyhow::Result<()>>,
+        base: String,
+        client: reqwest::Client,
+        tv: tokio::sync::mpsc::Receiver<String>,
+    }
+    impl Drop for Household {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+    impl Household {
+        async fn new() -> Self {
+            let (_temp, state) = crate::season::radar::tests::brain().await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
+            let server = tokio::spawn(crate::http::serve(listener, state.clone()));
+            let (conn, tv) = state.hub.connect().unwrap();
+            assert!(
+                state
+                    .hub
+                    .register_device(conn, velvet_proto::DeviceProfile::fire_tv_aftdct31("fire"))
+            );
+            Self {
+                _temp,
+                state,
+                server,
+                base,
+                client: reqwest::Client::new(),
+                tv,
+            }
+        }
+        fn post(&self, path: &str, body: Value) -> reqwest::RequestBuilder {
+            self.client
+                .post(format!("{}/{path}", self.base))
+                .header(DEVICE, "fire")
+                .json(&body)
+        }
+        fn get(&self, path: &str) -> reqwest::RequestBuilder {
+            self.client
+                .get(format!("{}/{path}", self.base))
+                .header(DEVICE, "fire")
+        }
+        async fn ok(&self, path: &str, body: Value) -> Value {
+            self.post(path, body)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+        async fn select_kids(&self, library_only: bool) -> String {
+            let profile = self.ok("profiles",json!({
+                "name":"Junior","is_kids":true,"max_maturity":"pg","unrated_policy":"block",
+                "source_policy":{"allow_catalog_search":!library_only,"allow_external_sources":!library_only,"allowed_local_libraries":["library"]}
+            })).await;
+            self.ok(
+                "profiles/select",
+                json!({"device_id":"fire","profile_id":profile["id"]}),
+            )
+            .await;
+            profile["id"].as_str().unwrap().to_owned()
+        }
+        async fn read(&self, path: &str) -> Value {
+            self.get(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap()
+        }
+        async fn kids(&self) -> Value {
+            self.ok(
+                "profiles",
+                json!({"name":"Junior","is_kids":true,"max_maturity":"pg","audio_language":"ja"}),
+            )
+            .await
+        }
+    }
+    async fn expect_blocked(request: reqwest::RequestBuilder) {
+        let reply = request.send().await.unwrap();
+        let status = reply.status();
+        let text = reply.text().await.unwrap();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"code":"CONTENT_BLOCKED","error":"Not available on this profile."})
+        );
+    }
+
+    #[tokio::test]
+    async fn parental_guardian_and_profile_grants_have_distinct_scopes() {
+        let h = Household::new().await;
+        let kids = h.kids().await;
+        let adult = h.ok("profiles", json!({"name":"Parent"})).await;
+        let select = |id: &Value| json!({"device_id":"fire","profile_id":id});
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"new_pin":"8472"}),
+        )
+        .await;
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":adult["id"],"current_pin":"8472","new_pin":"01234"}),
+        )
+        .await;
+        let roster = h.ok("profiles/select", select(&kids["id"])).await;
+        assert_eq!(roster["parental_pin_length"], 4);
+        assert_eq!(roster["active_restricted"], true);
+        assert_eq!(roster["profiles"][0]["pin_required"], true);
+        for (path, body) in [
+            ("profiles/select", select(&json!(GUEST))),
+            ("profiles/select", select(&json!(EVERYONE))),
+            (
+                "devices/fire/audience",
+                json!({"audience":{"kind":"guest"}}),
+            ),
+            ("profiles", json!({"name":"Extra"})),
+            ("profiles/default", select(&kids["id"])),
+            (
+                "profiles/delete",
+                json!({"profile_id":kids["id"],"confirm":true}),
+            ),
+            ("setup/secrets", json!({})),
+            ("admin/reload", json!({})),
+        ] {
+            let reply = h.post(path, body).send().await.unwrap();
+            assert_eq!(reply.status(), 403, "{path}");
+            assert_eq!(
+                reply.json::<Value>().await.unwrap(),
+                json!({"code":"PIN_REQUIRED","error":"Enter PIN to continue.","pin_target":EVERYONE,"pin_length":4}),
+                "{path}"
+            );
+        }
+        let grant = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
+        let token = grant["token"].as_str().unwrap();
+        assert_eq!(grant["scope_profile_id"], EVERYONE);
+        assert_eq!(grant["expires_in_secs"], crate::pin_auth::UNLOCK_TTL_SECS);
+        let parental = "x-velvet-parental-token";
+        let adult_switch = h
+            .post("profiles/select", select(&adult["id"]))
+            .header(parental, token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(adult_switch.status(), 403);
+        let body = adult_switch.json::<Value>().await.unwrap();
+        assert_eq!(body["pin_target"], adult["id"]);
+        assert_eq!(body["pin_length"], 5);
+        assert_eq!(h.get("setup/addons").send().await.unwrap().status(), 403);
+        assert_eq!(
+            h.get("setup/addons")
+                .header(parental, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let tv = "test-only-device".repeat(3);
+        h.state
+            .db
+            .enroll_device(
+                &BrainState::token_hash(&tv).unwrap(),
+                "fire",
+                &EnrolledRole::Tv("fire".into()),
+                "000000",
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            h.get("setup/addons")
+                .header(parental, token)
+                .bearer_auth(&tv)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            h.post(
+                "devices/fire/audience",
+                json!({"audience":{"kind":"guest"}})
+            )
+            .header(parental, token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+            200
+        );
+        assert_eq!(
+            h.post("profiles/lock", json!({}))
+                .header(parental, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        assert_eq!(
+            h.post("profiles", json!({"name":"Extra"}))
+                .header(parental, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let grant = h
+            .ok(
+                "profiles/unlock",
+                json!({"profile_id":adult["id"],"pin":"01234"}),
+            )
+            .await;
+        let token = grant["token"].as_str().unwrap();
+        assert_eq!(
+            h.post("profiles/select", select(&adult["id"]))
+                .header(parental, token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        let guardian = h.ok("profiles/unlock", json!({"pin":"8472"})).await;
+        h.post(
+            "profiles/pin",
+            json!({"profile_id":adult["id"],"new_pin":null}),
+        )
+        .header(parental, guardian["token"].as_str().unwrap())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        assert!(
+            !h.state
+                .pin_auth
+                .validate_unlock_token(token, adult["id"].as_str().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn converting_to_kids_clears_the_pin_and_grants() {
+        let h = Household::new().await;
+        let adult = h.ok("profiles", json!({"name":"Parent"})).await;
+        let id = adult["id"].as_str().unwrap();
+        let pin = json!({"profile_id":id,"new_pin":"12345"});
+        h.ok("profiles/pin", pin.clone()).await;
+        let grant = h
+            .ok("profiles/unlock", json!({"profile_id":id,"pin":"12345"}))
+            .await;
+        let token = grant["token"].as_str().unwrap();
+        assert!(h.state.pin_auth.validate_unlock_token(token, id));
+        h.ok("profiles", json!({"id":id,"name":"Junior","is_kids":true}))
+            .await;
+        assert!(h.state.db.profile_pin(id).await.unwrap().is_none());
+        assert!(!h.state.pin_auth.validate_unlock_token(token, id));
+        let reply = h.post("profiles/pin", pin).send().await.unwrap();
+        assert_eq!(reply.status(), 400);
+        assert_eq!(
+            reply.json::<Value>().await.unwrap()["error"],
+            "Kids profiles cannot set a profile PIN"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_pin_typos_do_not_spend_guardian_attempts() {
+        let h = Household::new().await;
+        let adult = h.ok("profiles", json!({"name":"Parent"})).await;
+        let id = &adult["id"];
+        h.ok("profiles/pin", json!({"profile_id":id,"new_pin":"12345"}))
+            .await;
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"new_pin":"84721"}),
+        )
+        .await;
+        for attempt in 1..=5 {
+            let reply = h
+                .post(
+                    "profiles/pin",
+                    json!({"profile_id":id,"current_pin":"11111","new_pin":null}),
+                )
+                .send()
+                .await
+                .unwrap();
+            if attempt == 5 {
+                assert_eq!(reply.status(), 429);
+            } else {
+                assert_eq!(reply.status(), 403);
+                assert_eq!(reply.json::<Value>().await.unwrap()["pin_length"], 5);
+            }
+        }
+        h.ok("profiles/unlock", json!({"pin":"84721"})).await;
+    }
+
+    #[tokio::test]
+    async fn parental_pin_lockout_is_shared_by_legacy_select_and_unlock() {
+        let h = Household::new().await;
+        let kids = h.kids().await;
+        h.ok(
+            "profiles/pin",
+            json!({"profile_id":EVERYONE,"new_pin":"8472"}),
+        )
+        .await;
+        h.ok(
+            "profiles/select",
+            json!({"device_id":"fire","profile_id":kids["id"]}),
+        )
+        .await;
+        for left in (0..5).rev() {
+            let request = match left {
+                4 => h.post(
+                    "devices/fire/audience",
+                    json!({"audience":{"kind":"everyone"},"pin":"9999"}),
+                ),
+                3 => h.post(
+                    "profiles/select",
+                    json!({"device_id":"fire","profile_id":"guest","pin":"9999"}),
+                ),
+                _ => h.post("profiles/unlock", json!({"pin":"9999"})),
+            };
+            let reply = request.send().await.unwrap();
+            if left == 0 {
+                assert_eq!(reply.status(), 429);
+                let retry = reply.headers()[header::RETRY_AFTER]
+                    .to_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
+                assert!(retry > 0);
+                assert_eq!(
+                    reply.json::<Value>().await.unwrap(),
+                    json!({"code":"PIN_LOCKED","error":"Too many tries.","attempts_left":0,"retry_after":retry})
+                );
+            } else {
+                assert_eq!(reply.status(), 403);
+                assert_eq!(
+                    reply.json::<Value>().await.unwrap(),
+                    json!({"code":"PIN_INVALID","error":"That PIN didn’t match.","attempts_left":left,"pin_length":4})
+                );
+            }
+        }
+        assert_eq!(
+            h.post("profiles/unlock", json!({"pin":"8472"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            429
+        );
+    }
+
+    #[tokio::test]
+    async fn parental_browse_playback_and_remote_enforce_the_same_ceiling() {
+        let mut h = Household::new().await;
+        let kids = h.kids().await;
+        let mut cards = Vec::new();
+        for (n, cert) in ["R", "TV-MA", "PG", "G", "TV-PG", "NR"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = n + 10;
+            let kind = if n == 1 { "series" } else { "movie" };
+            let item:MediaItem=serde_json::from_value(json!({"id":format!("{kind}:{id}"),"kind":kind,"ids":{"tmdb":id},"title":format!("Fixture {id}"),"overview":"","genres":[],"certification":cert,"palette":velvet_proto::AdaptivePalette::default()})).unwrap();
+            h.state.db.upsert_catalog_item(&item).await.unwrap();
+            cards.push(item);
+        }
+        h.state
+            .db
+            .upsert_home_rail(
+                &velvet_proto::HomeRail {
+                    id: "trending_movies".into(),
+                    title: "Fixtures".into(),
+                    section: "movies".into(),
+                    card_style: velvet_proto::CardStyle::Poster,
+                    items: cards.clone(),
+                },
+                0,
+            )
+            .await
+            .unwrap();
+        let household = h
+            .get("home")
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(household.contains("Fixture 10"));
+        let plan = json!({"intent":"play","to":"fire","media":{"media_id":"movie:10"}});
+        let preview = h.ok("plans", plan.clone()).await;
+        h.ok(
+            "profiles/select",
+            json!({"device_id":"fire","profile_id":kids["id"]}),
+        )
+        .await;
+        for path in ["home", "search?q=Fixture"] {
+            let filtered = h
+                .get(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(
+                !filtered.contains("Fixture 10")
+                    && !filtered.contains("Fixture 11")
+                    && !filtered.contains("Fixture 15"),
+                "{path}"
+            );
+            assert!(filtered.contains("Fixture 12"), "{path}");
+        }
+        let profile = h.state.profile_for_device("fire").await;
+        h.state
+            .filter_cards(&profile, vec![&mut cards])
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        assert_eq!(
+            cards.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            ["movie:12", "movie:13", "movie:14"]
+        );
+        for url in [
+            "media/movie:10",
+            "media/series:11",
+            "series/11",
+            "series/11/season/1",
+            "works/by-media/movie:10",
+            "media/movie:10/connections",
+            "trailer/movie/10",
+        ] {
+            expect_blocked(h.get(url)).await;
+        }
+        for (path, body) in [
+            (
+                "saved",
+                json!({"media_id":"movie:10","kind":"movie","saved":true}),
+            ),
+            (
+                "radar",
+                json!({"mode":"copy","media_id":"movie:10","kind":"movie","title":"Fixture"}),
+            ),
+            (
+                "streams/play",
+                json!({"media_id":"movie:10","direct_url":"https://example.invalid/"}),
+            ),
+            (
+                "streams/resolve",
+                json!({"media_id":"movie:10","kind":"movie","ids":{},"title":"Fixture"}),
+            ),
+            (
+                "watch",
+                json!({"media":{"media_id":"series:11","episode":1,"season":1},"screen":{}}),
+            ),
+        ] {
+            expect_blocked(h.post(path, body)).await;
+        }
+        // No viewer headers on LAN or MCP calls. The plan must still check the target.
+        expect_blocked(h.client.post(format!("{}/plans", h.base)).json(&plan)).await;
+        expect_blocked(
+            h.client
+                .post(format!(
+                    "{}/plans/{}/commit",
+                    h.base,
+                    preview["plan_id"].as_str().unwrap()
+                ))
+                .json(&json!({})),
+        )
+        .await;
+        let (remote, _) = h.state.hub.connect().unwrap();
+        while h.tv.try_recv().is_ok() {}
+        for id in ["movie:10", "movie:12"] {
+            let event = RemoteEvent::PlayMedia {
+                target_device_id: "fire".into(),
+                media_id: id.into(),
+                viewer_id: None,
+                stream_id: None,
+                season: None,
+                episode: None,
+                season_pick: None,
+                start_secs: None,
+            };
+            h.state.handle_remote_event(remote, event, None).await;
+        }
+        let mut forwarded = Vec::new();
+        while let Ok(text) = h.tv.try_recv() {
+            if let Ok(RemoteEvent::PlayMedia { media_id, .. }) = serde_json::from_str(&text) {
+                forwarded.push(media_id);
+            }
+        }
+        assert_eq!(forwarded, ["movie:12"]);
+        let prefs = h
+            .state
+            .db
+            .stored_profile(&profile.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .playback;
+        let changed=h.ok("profiles",json!({"id":profile.id,"name":"Junior","max_maturity":null,"source_policy":{"allow_catalog_search":false,"allow_external_sources":false}})).await;
+        assert_eq!(changed["policy_rev"], profile.policy_rev + 1);
+        assert!(changed.get("max_maturity").is_none());
+        assert_eq!(
+            prefs,
+            h.state
+                .db
+                .stored_profile(&profile.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .playback
+        );
+        assert_eq!(
+            h.get("search?q=Fixture")
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap(),
+            json!([])
+        );
+    }
+
+    fn movie(id: u64, cert: &str) -> MediaItem {
+        serde_json::from_value(json!({
+            "id": format!("movie:{id}"),"kind":"movie","ids":{"tmdb":id},
+            "title":format!("Film {id}"),"overview":"","genres":[],"certification":cert,
+            "poster_path":"/poster.jpg","palette":velvet_proto::AdaptivePalette::default()
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn parental_linked_work_rating_survives_file_placeholders_and_milder_ratings() {
+        use crate::season::radar::tests::{disk, publish};
+        use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
+        let h = Household::new().await;
+        let db = &h.state.db;
+        let wid = db
+            .create_work(&WorkRecord::new(
+                EntityKind::Movie,
+                WorkDomain::Movie,
+                "Story",
+            ))
+            .await
+            .unwrap();
+        db.set_work_certification(wid, Some("R")).await.unwrap();
+        let mut copy = disk(0);
+        copy.file.work_id = Some(wid);
+        copy.file.certification = Some("PG".into());
+        publish(&h.state, &[copy]).await;
+        assert_eq!(h.read("media/movie:4321").await["certification"], "PG");
+        assert_eq!(
+            db.work_certification(wid).await.unwrap().as_deref(),
+            Some("R")
+        );
+        h.select_kids(true).await;
+        for rating in ["NR", "PG"] {
+            let mut item = disk(0);
+            item.file.work_id = Some(wid);
+            item.file.certification = Some(rating.into());
+            publish(&h.state, &[item]).await;
+            let evidence = db
+                .resolve_title_parental_evidence("movie:4321", None)
+                .await
+                .unwrap();
+            assert_eq!(evidence.local_libraries, ["library"]);
+            assert!(evidence.certifications.iter().any(|v| v == "R"));
+            expect_blocked(h.get("media/movie:4321")).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn parental_work_detail_uses_confirmed_alias_before_work_rating_exists() {
+        use velvet_proto::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let h = Household::new().await;
+        let db = &h.state.db;
+        db.upsert_catalog_item(&movie(4321, "PG")).await.unwrap();
+        let wid = db
+            .create_work(&WorkRecord::new(
+                EntityKind::Movie,
+                WorkDomain::Movie,
+                "Story",
+            ))
+            .await
+            .unwrap();
+        db.upsert_alias(&EntityAlias::new("tmdb", "movie", "4321", wid))
+            .await
+            .unwrap();
+        h.select_kids(false).await;
+        assert_eq!(db.work_certification(wid).await.unwrap(), None);
+        assert_eq!(
+            db.resolve_title_parental_evidence(&format!("work:{wid}"), None)
+                .await
+                .unwrap()
+                .certifications,
+            ["PG"]
+        );
+        h.read("works/by-media/movie:4321").await;
+        h.read(&format!("works/{wid}")).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn parental_library_only_nfo_cards_open_without_a_catalog() {
+        use std::fs;
+        let h = Household::new().await;
+        let root = &h.state.config.local_libraries[0].path;
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("Fixture (2025).mp4"),
+            crate::preflight::mp4::local_fixture(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("Fixture (2025).nfo"),
+            "<movie><tmdbid>4321</tmdbid><imdbid>tt1004321</imdbid><mpaa>PG</mpaa></movie>",
+        )
+        .unwrap();
+        h.state.scan_local_libraries().await.unwrap();
+        h.select_kids(true).await;
+        let cards = h.read("search?q=Fixture").await;
+        assert_eq!(cards[0]["id"], "movie:4321");
+        assert!(
+            h.state
+                .db
+                .get_catalog_item("movie:4321")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        for id in ["movie:4321", "imdb:tt1004321"] {
+            let detail = h.read(&format!("media/{id}")).await;
+            assert_eq!(detail["id"], id);
+            assert_eq!(detail["title"], cards[0]["title"]);
+            assert_eq!(detail["certification"], "PG");
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn parental_episode_coordinates_select_only_the_requested_rating() {
+        use std::fs;
+        let h = Household::new().await;
+        let root = h.state.config.local_libraries[0].path.join("Story");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("tvshow.nfo"),
+            "<tvshow><tmdbid>4321</tmdbid></tvshow>",
+        )
+        .unwrap();
+        for (n, rating) in [(1, "TV-PG"), (2, "TV-14")] {
+            let stem = format!("Story S01E0{n}");
+            fs::write(
+                root.join(format!("{stem}.mp4")),
+                crate::preflight::mp4::local_fixture(),
+            )
+            .unwrap();
+            fs::write(
+                root.join(format!("{stem}.nfo")),
+                format!("<episodedetails><mpaa>{rating}</mpaa></episodedetails>"),
+            )
+            .unwrap();
+        }
+        h.state.scan_local_libraries().await.unwrap();
+        h.select_kids(true).await;
+        let media = |n| json!({"media_id":"series:4321","kind":"series","title":"Story","ids":{"tmdb":4321},"season":1,"episode":n,"device_id":"fire"});
+        let plan = |n| json!({"intent":"play","to":"fire","media":media(n)});
+        h.ok("plans", plan(1)).await;
+        expect_blocked(h.post("plans", plan(2))).await;
+        let resolved = h.ok("streams/resolve", media(1)).await;
+        let stream = resolved["candidates"][0]["id"].as_str().unwrap();
+        assert!(stream.starts_with("local:"));
+        let mut play = media(1);
+        play["stream_id"] = json!(stream);
+        assert!(h.ok("streams/play", play).await["direct_url"].is_string());
+        for path in ["streams/resolve", "streams/play"] {
+            expect_blocked(h.post(path, media(2))).await;
+        }
+        expect_blocked(h.post(
+            "watch",
+            json!({"media":media(2),"screen":{},"device_id":"fire"}),
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn parental_local_search_counts_titles_instead_of_episodes() {
+        use crate::season::radar::tests::{disk, publish};
+        let h = Household::new().await;
+        let mut files: Vec<_> = (1..=33).map(disk).collect();
+        let last = &mut files[32].file;
+        last.tmdb_id = Some(7777);
+        last.imdb_id = None;
+        last.title = "Another Story".into();
+        for row in &mut files {
+            row.file.certification = Some("PG".into());
+        }
+        publish(&h.state, &files).await;
+        h.select_kids(true).await;
+        let cards = h.read("search?q=Story").await;
+        assert_eq!(cards.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn parental_saved_and_history_paginate_eligible_titles_without_gaps() {
+        use velvet_proto::WatchProgress;
+        let h = Household::new().await;
+        let viewer = h.select_kids(false).await;
+        let db = &h.state.db;
+        let now = chrono::Utc::now();
+        let mut progress = Vec::new();
+        let mut expected = std::collections::BTreeSet::new();
+        viewer::scope(viewer, async {
+            for n in 0..72 {
+                let card = movie(80000 + n, if n < 33 { "PG" } else { "R" });
+                db.upsert_catalog_item(&card).await.unwrap();
+                db.set_saved(&card.id, card.kind, &card.title, None, true)
+                    .await
+                    .unwrap();
+                if n < 33 {
+                    expected.insert(card.id.clone());
+                }
+                progress.push(WatchProgress {
+                    media_id: card.id,
+                    title: card.title,
+                    kind: card.kind,
+                    season: None,
+                    episode: None,
+                    position_secs: 3600.,
+                    duration_secs: Some(3600.),
+                    percent: 100.,
+                    watched: true,
+                    last_played: now + chrono::Duration::seconds(n as i64),
+                });
+            }
+            db.upsert_watch_progress_batch(&progress).await.unwrap();
+        })
+        .await;
+        for route in ["saved", "feed/saved_movies", "feed/history_movies"] {
+            let mut seen = std::collections::BTreeSet::new();
+            for (page, count, more) in [(1, 30, true), (2, 3, false), (3, 0, false)] {
+                let response = h.read(&format!("{route}?page={page}")).await;
+                let items = response["items"].as_array().unwrap();
+                assert_eq!(
+                    (items.len(), response["has_more"].as_bool().unwrap()),
+                    (count, more),
+                    "{route} page {page}"
+                );
+                for card in items {
+                    assert!(
+                        seen.insert(card["id"].as_str().unwrap().to_owned()),
+                        "duplicate in {route}"
+                    );
+                }
+            }
+            assert_eq!(seen, expected, "{route}");
+        }
+
+        // Only the oldest card is still eligible behind two batches of blocked saves.
+        let mut titles: Vec<_> = (0..72)
+            .map(|n| movie(80000 + n, if n == 0 { "PG" } else { "R" }))
+            .collect();
+        db.upsert_catalog_items(&titles).await.unwrap();
+        for route in ["saved", "feed/saved_movies"] {
+            let page = h.read(route).await;
+            assert_eq!(page["items"].as_array().unwrap().len(), 1);
+            assert_eq!(page["items"][0]["id"], "movie:80000");
+            assert_eq!(page["has_more"], false);
+        }
+
+        h.state
+            .wrestling_enabled
+            .store(true, std::sync::atomic::Ordering::Release);
+        for title in &mut titles {
+            crate::wrestling::tag_genre(title);
+        }
+        db.upsert_catalog_items(&titles).await.unwrap();
+        for route in [
+            "saved?section=wrestling",
+            "feed/saved_wrestling",
+            "wrestling/feed/saved_wrestling",
+            "feed/history_wrestling",
+            "wrestling/feed/history_wrestling",
+        ] {
+            let page = h.read(route).await;
+            assert_eq!(page["items"].as_array().unwrap().len(), 1, "{route}");
+            assert_eq!(page["items"][0]["id"], "movie:80000");
+            assert_eq!(page["has_more"], false);
+        }
+    }
+
+    #[tokio::test]
+    async fn parental_unrated_exception_requires_the_selected_library() {
+        use crate::season::radar::tests::{disk, publish};
+        let h = Household::new().await;
+        let file = disk(0);
+        let stream = format!("local:{}", file.file.file_id);
+        publish(&h.state, &[file]).await;
+        let kids = h.kids().await;
+        let mut profile: Profile = serde_json::from_value(kids).unwrap();
+        assert!(h.state.require_title(&profile, "movie:4321").await.is_err());
+        profile.unrated_policy = UnratedPolicy::AllowInAllowedLibraries;
+        assert!(h.state.require_title(&profile, "movie:4321").await.is_err());
+        profile.source_policy.allowed_local_libraries = Some(vec!["library".into()]);
+        assert!(
+            h.state
+                .source_allowed(&profile, &stream, "movie:4321")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !h.state
+                .source_allowed(&profile, "external", "movie:4321")
+                .await
+                .unwrap()
+        );
+        h.ok("profiles",json!({"id":profile.id,"name":"Junior","source_policy":{"allow_catalog_search":false,"allow_external_sources":false,"allowed_local_libraries":["library"]}})).await;
+        h.ok(
+            "profiles/select",
+            json!({"device_id":"fire","profile_id":profile.id}),
+        )
+        .await;
+        for path in ["search?q=Story", "recall?q=Story"] {
+            let body = h
+                .get(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert!(body.contains("Story"), "{path}");
+        }
+        let mut file = disk(0);
+        file.file.certification = Some("R".into());
+        publish(&h.state, &[file]).await;
+        assert!(h.state.require_title(&profile, "movie:4321").await.is_err());
+        assert!(
+            !h.state
+                .source_allowed(&profile, &stream, "movie:4321")
+                .await
+                .unwrap()
+        );
+        let inventory = h
+            .get("profiles/sources")
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            inventory["local_libraries"][0],
+            json!({"id":"library","name":"Fixture","kind":"mixed","enabled":true})
+        );
+    }
 
     #[test]
     fn temporary_names_round_trip_through_ascii_headers_once() {
@@ -652,6 +2199,7 @@ mod tests {
         state.initialize().await.unwrap();
         let Json(profile) = save(
             State(state.clone()),
+            HeaderMap::new(),
             Json(serde_json::from_value(json!({"name":"Sam"})).unwrap()),
         )
         .await
@@ -661,7 +2209,9 @@ mod tests {
             let Json(snapshot) = set_default(
                 State(state.clone()),
                 None,
+                HeaderMap::new(),
                 Json(Select {
+                    pin: None,
                     device_id: device.into(),
                     profile_id: profile.id.clone(),
                     stop_playback: false,
@@ -753,6 +2303,7 @@ mod tests {
         let import = |name: &str| {
             save(
                 State(state.clone()),
+                HeaderMap::new(),
                 Json(
                     serde_json::from_value(json!({
                         "name":name, "legacy_name":"Everyone", "import_legacy":true
@@ -780,6 +2331,7 @@ mod tests {
         let edit = |body: Value| {
             save(
                 State(state.clone()),
+                HeaderMap::new(),
                 Json(serde_json::from_value(body).unwrap()),
             )
         };
@@ -1007,6 +2559,7 @@ mod tests {
         let create = |name: &str| {
             save(
                 State(state.clone()),
+                HeaderMap::new(),
                 Json(serde_json::from_value(json!({"name":name})).unwrap()),
             )
         };
@@ -1043,7 +2596,9 @@ mod tests {
         let Json(roster) = delete(
             State(state.clone()),
             None,
+            HeaderMap::new(),
             Json(Delete {
+                pin: None,
                 profile_id: sam.id,
                 confirm: true,
                 device_id: Some("fire".into()),
@@ -1389,5 +2944,138 @@ mod tests {
         assert!(state.db.viewer_retired(id).await.unwrap());
         assert!(!viewer::scope(id.clone(), async { state.db.is_saved("movie:33", None) }).await);
         serve.abort();
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_alphabetical_order_and_live_languages_and_pins() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let headers = HeaderMap::new();
+
+        // Legacy Everyone (not yet stored in household_profiles) reflects playback prefs.
+        let legacy_patch = velvet_proto::PlaybackPrefsPatch {
+            audio_lang: Some("ja".into()),
+            subtitle_lang: Some("en".into()),
+            ..Default::default()
+        };
+        crate::household::apply_playback_prefs_patch(&state, legacy_patch)
+            .await
+            .unwrap()
+            .unwrap();
+        let Json(snap) = snapshot(&state, None)
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        assert_eq!(snap.profiles[0].id, EVERYONE);
+        assert_eq!(snap.profiles[0].audio_language.as_deref(), Some("ja"));
+        assert_eq!(snap.profiles[0].subtitle_language.as_deref(), Some("en"));
+
+        // Create Alice, Cat, Dino (plus legacy import for Bob) and verify stable order.
+        let mut alice_id = String::new();
+        for name in ["Dino", "Alice", "Cat"] {
+            let Json(created) = save(
+                State(state.clone()),
+                headers.clone(),
+                Json(serde_json::from_value(json!({ "name": name })).unwrap()),
+            )
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+            if name == "Alice" {
+                alice_id = created.id;
+            }
+        }
+        let Json(bob) = save(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "name": "Bob",
+                    "import_legacy": true,
+                    "legacy_name": "Bob"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+        assert_eq!(bob.name, "Bob");
+
+        // Edit Everyone (now stored in household_profiles) — Alice must stay right after Everyone!
+        let _ = save(
+            State(state.clone()),
+            headers.clone(),
+            Json(
+                serde_json::from_value(json!({
+                    "id": EVERYONE,
+                    "name": "Everyone",
+                    "audio_mode": "dub"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+
+        // Update playback prefs for both stored Everyone and named Alice.
+        crate::household::apply_playback_prefs_patch(
+            &state,
+            velvet_proto::PlaybackPrefsPatch {
+                audio_lang: Some("es".into()),
+                subtitle_lang: Some("fr".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        viewer::scope(alice_id.clone(), async {
+            crate::household::apply_playback_prefs_patch(
+                &state,
+                velvet_proto::PlaybackPrefsPatch {
+                    audio_lang: Some("fr".into()),
+                    subtitle_lang: Some("es".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        })
+        .await;
+
+        // Set a PIN on Alice and verify snapshot hydrates PIN live without mutating order.
+        let _ = set_pin(
+            State(state.clone()),
+            None,
+            headers.clone(),
+            Json(PinChange {
+                profile_id: alice_id.clone(),
+                current_pin: None,
+                new_pin: Some("4242".into()),
+            }),
+        )
+        .await
+        .map_err(|e| e.status())
+        .unwrap();
+
+        let Json(snap) = snapshot(&state, None)
+            .await
+            .map_err(|e| e.status())
+            .unwrap();
+        let names: Vec<_> = snap.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Everyone", "Alice", "Bob", "Cat", "Dino", "Guest night"]
+        );
+        assert_eq!(snap.profiles[0].audio_language.as_deref(), Some("es"));
+        assert_eq!(snap.profiles[0].subtitle_language.as_deref(), Some("fr"));
+        let alice = snap.profiles.iter().find(|p| p.id == alice_id).unwrap();
+        assert_eq!(alice.audio_language.as_deref(), Some("fr"));
+        assert_eq!(alice.subtitle_language.as_deref(), Some("es"));
+        assert!(alice.pin_required);
+        assert_eq!(alice.pin_length, Some(4));
+        assert!(!snap.parental_pin_configured);
     }
 }

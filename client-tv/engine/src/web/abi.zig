@@ -79,6 +79,7 @@ pub const WasmCore = struct {
 
     pub fn deinit(self: *WasmCore) void {
         self.input_buf.deinit(self.allocator);
+        std.crypto.secureZero(u8, self.cmd_buf.items);
         self.cmd_buf.deinit(self.allocator);
         self.snapshots.deinit();
         self.state.deinit();
@@ -228,6 +229,9 @@ pub const WasmCore = struct {
         self.tick_accum += safe_dt;
         var mask = self.dirty_mask;
         if (self.tick_accum >= self.refresh_interval) mask = ALL_REGIONS;
+        // The lockout countdown and "Checking…" change without input. Overlay
+        // bytes are compared before a revision bump, so this stays cheap.
+        if (self.state.household.menu == .pin) mask |= fb.Region.overlays.bit();
         var rev_bumped = false;
         if (mask != 0) {
             if (mask == ALL_REGIONS) self.tick_accum = 0.0;
@@ -258,12 +262,20 @@ pub const WasmCore = struct {
     }
 
     /// Drain all pending commands into `{u32 byte_len, cmd1\0cmd2\0...}`.
+    /// Commands can carry PIN digits: the previous batch is wiped before reuse, and
+    /// the buffer grows (and so frees its old block) only while it holds no command.
     pub fn drainCommands(self: *WasmCore) [*]const u8 {
+        std.crypto.secureZero(u8, self.cmd_buf.items);
         self.cmd_buf.clearRetainingCapacity();
-        self.cmd_buf.appendNTimes(self.allocator, 0, 4) catch return &snap.EMPTY_HEADER;
+        var need: usize = 4;
+        for (self.state.commands.items) |cmd| need += cmd.len + 1;
+        self.cmd_buf.ensureTotalCapacity(self.allocator, need) catch return &snap.EMPTY_HEADER;
+        self.cmd_buf.appendNTimesAssumeCapacity(0, 4);
         while (self.state.popCommand()) |cmd| {
-            defer self.allocator.free(cmd);
-            self.cmd_buf.ensureUnusedCapacity(self.allocator, cmd.len + 1) catch break;
+            defer {
+                std.crypto.secureZero(u8, cmd);
+                self.allocator.free(cmd);
+            }
             self.cmd_buf.appendSliceAssumeCapacity(cmd);
             self.cmd_buf.appendAssumeCapacity(0);
         }

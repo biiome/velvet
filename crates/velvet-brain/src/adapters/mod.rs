@@ -40,7 +40,7 @@ use velvet_proto::{
     AdapterInfo, AdapterKind, AdapterSyncReceipt, AdaptivePalette, ExternalIds, ExternalSubtitle,
     MediaItem, MediaKind, OpticalAudioBadge, ProviderStatus, SetupAdapterUpdateRequest,
     SetupAdapterUpdateResponse, SetupAdapterValidateRequest, SetupAdapterValidateResponse,
-    SetupAdaptersResponse, StreamCandidate, StreamResolveRequest,
+    SetupAdaptersResponse, StreamCandidate, StreamResolveRequest, profiles::AdapterLibraryEntry,
 };
 
 pub(crate) use proxy::media_routes;
@@ -151,6 +151,42 @@ impl AdaptivePageSizer {
 const UID_KEY_FILE: &str = "adapter-uid.key";
 const ADAPTER_CANDIDATE_PREFIX: &str = "adapter:";
 
+/// Maximum character length accepted for imported content ratings.
+const MAX_CERTIFICATION_CHARS: usize = 32;
+
+/// Normalize a raw upstream content rating / certification string.
+pub(crate) fn sanitize_certification(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if velvet_db::is_placeholder_certification(trimmed)
+        || trimmed.chars().count() > MAX_CERTIFICATION_CHARS
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Views can disagree about the same upstream item. A known rating wins
+/// over an unknown label, and a stricter rating wins in either order.
+fn merge_certification(current: &mut Option<String>, incoming: Option<String>) {
+    use crate::parental::normalize_certification;
+    if current.is_none()
+        || incoming.as_deref().and_then(normalize_certification)
+            > current.as_deref().and_then(normalize_certification)
+    {
+        *current = incoming;
+    }
+}
+
+#[test]
+fn duplicate_view_ratings_keep_the_strictest_in_either_order() {
+    for (first, second) in [("R", "PG"), ("PG", "R"), ("R", "US:NR"), ("Unknown", "R")] {
+        let mut stored = sanitize_certification(first);
+        merge_certification(&mut stored, sanitize_certification(second));
+        assert_eq!(stored.as_deref(), Some("R"));
+    }
+}
+
 /// Normalized server probe metadata returned by Jellyfin, Plex, and WebDAV probes.
 #[derive(Debug, Clone)]
 pub struct AdapterProbeResult {
@@ -159,6 +195,7 @@ pub struct AdapterProbeResult {
     pub server_version: Option<String>,
     pub resolved_user_id: Option<String>,
     pub libraries: Vec<String>,
+    pub library_entries: Vec<AdapterLibraryEntry>,
     pub lan: bool,
 }
 
@@ -206,6 +243,8 @@ pub struct RawAdapterItem {
     pub art_tag: Option<String>,
     pub date_added: Option<String>,
     pub watch: Option<RawWatchObservation>,
+    pub certification: Option<String>,
+    pub library_keys: Vec<String>,
 }
 
 /// Object-safe protocol trait implemented by Jellyfin, Plex, and WebDAV adapters.
@@ -1140,6 +1179,7 @@ pub(crate) fn merge_search_card(target: &mut Vec<MediaItem>, adp: MediaItem) {
         if existing.clearlogo_path.is_none() {
             existing.clearlogo_path = adp.clearlogo_path;
         }
+        merge_certification(&mut existing.certification, adp.certification);
     } else {
         target.push(adp);
     }
@@ -1163,7 +1203,7 @@ pub(crate) fn media_item_from_adapter(item: &AdapterItem, palette: AdaptivePalet
         rating_source: None,
         mdblist_score: None,
         runtime_mins: item.runtime_mins.and_then(|m| u16::try_from(m).ok()),
-        certification: None,
+        certification: item.certification.clone(),
         director: None,
         genres: item.genres.clone(),
         poster_path: item.poster_path.clone(),
@@ -2227,6 +2267,7 @@ mod tests {
 
     fn test_scope(status: &str, last_error: Option<&str>) -> AdapterScope {
         AdapterScope {
+            library_entries: vec![],
             adapter_id: "home-jf".into(),
             kind: "jellyfin".into(),
             server_id: Some("srv1".into()),

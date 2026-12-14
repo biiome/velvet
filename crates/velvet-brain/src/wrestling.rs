@@ -1219,35 +1219,18 @@ async fn hydrate_cards(state: &Arc<BrainState>, cards: Vec<MediaItem>) -> Vec<Me
 
 /// Wrestling titles from watch history (TV and movie history never show them).
 async fn history_feed(state: &Arc<BrainState>, page: u32) -> Result<FeedPageResponse> {
-    const SCAN_PAGES: u32 = 4;
-    const PAGE: usize = 30;
-    let mut items = Vec::new();
-    if page == 1 {
-        for section in ["tv", "movies"] {
-            for p in 1..=SCAN_PAGES {
-                let (batch, more) = state.db.history_items(section, p, PAGE).await?;
-                items.extend(batch.into_iter().filter(is_wrestling_item).map(|mut item| {
-                    // A history card's overview can name a winner: never shipped.
-                    item.overview = String::new();
-                    tag_genre(&mut item);
-                    item
-                }));
-                if !more {
-                    break;
-                }
-            }
-        }
-        items.sort_by(|a, b| {
-            let at = |i: &MediaItem| i.progress.as_ref().map(|p| p.last_played);
-            at(b).cmp(&at(a)).then_with(|| a.id.cmp(&b.id))
-        });
+    let (mut items, has_more) = crate::series::history_page(state, "mixed", page).await?;
+    for item in &mut items {
+        // A history card's overview can name a winner: never shipped.
+        item.overview.clear();
+        tag_genre(item);
     }
     Ok(FeedPageResponse {
         feed: "history_wrestling".into(),
         title: "History".into(),
         section: SECTION.into(),
         page,
-        has_more: false,
+        has_more,
         items,
     })
 }
@@ -1458,7 +1441,17 @@ pub(crate) async fn serve_feed(state: &Arc<BrainState>, feed: &str, page: u32) -
     if !state.wrestling_enabled() {
         return hidden();
     }
-    match fetch_feed(state, feed, page.max(1)).await {
+    let mut result = fetch_feed(state, feed, page.max(1)).await;
+    if let Ok(page) = &mut result {
+        let p = match state.content_profile().await {
+            Ok(p) => p,
+            Err(err) => return err.into_response(),
+        };
+        if let Err(err) = state.filter_cards(&p, vec![&mut page.items]).await {
+            return err.into_response();
+        }
+    }
+    match result {
         Ok(page) if feed == "saved_wrestling" => (
             [(axum::http::header::CACHE_CONTROL, "private, no-store")],
             Json(page),

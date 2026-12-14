@@ -199,6 +199,7 @@
     profileFailures: 0,
     profileConflictMs: 0,
     policyChanged: false,
+    policyRev: null,
     radarSeq: 0,
     radarWriting: false,
     radarQueued: false,
@@ -624,7 +625,24 @@
   }
 
   // The brain's own message and hint when it sent one.
+  // A restricted profile asked for a title it may not open. Calm, no retry advice.
+  function contentBlocked(err) {
+    return !!err && err.status === 403 && err.code === "CONTENT_BLOCKED";
+  }
+
+  function blockedText(err) {
+    return (err && err.serverMessage) || "Not available on this profile.";
+  }
+
+  // Returns true when the failure was a profile restriction and the toast is shown.
+  function notifyBlocked(err) {
+    if (!contentBlocked(err)) return false;
+    showToast(blockedText(err));
+    return true;
+  }
+
   function formatPlayError(err) {
+    if (contentBlocked(err)) return blockedText(err);
     if (err && err.serverMessage) return err.hint ? err.serverMessage + " " + err.hint : err.serverMessage;
     return "Could not start stream";
   }
@@ -1072,6 +1090,7 @@
     state.workSpines = Object.create(null);
     state.lastHomeRaw = "";
     state.radarHomeStale = false;
+    state.policyRev = null;
     state.playbackPrefs = null;
     state.confirmedPrefs = state.prefsWriting = null;
     state.prefsRev = -1;
@@ -1146,7 +1165,8 @@
             core.feed(FK.feed, raw, cmd.append ? 1 : 0);
             requestFrame();
           }))
-          .catch(brain.forViewer(function () {
+          .catch(brain.forViewer(function (err) {
+            notifyBlocked(err);
             core.feedFailed(FK.feed);
             requestFrame();
           }));
@@ -1188,8 +1208,9 @@
               core.feed(FK.series, raw, 0);
               requestFrame();
             })
-            .catch(function () {
+            .catch(function (err) {
               if (gen !== state.seriesGen) return;
+              notifyBlocked(err);
               core.feedFailed(FK.series);
               requestFrame();
             });
@@ -1208,8 +1229,9 @@
               core.feed(FK.series, raw, 0);
               requestFrame();
             })
-            .catch(function () {
+            .catch(function (err) {
               if (gen !== state.seriesGen) return;
+              notifyBlocked(err);
               core.feedFailed(FK.series);
               requestFrame();
             });
@@ -1247,6 +1269,7 @@
                   });
                 return;
               }
+              notifyBlocked(err);
               core.feedFailed(FK.series);
               requestFrame();
             });
@@ -1271,8 +1294,9 @@
               core.feed(FK.series, raw, 0);
               requestFrame();
             })
-            .catch(function () {
+            .catch(function (err) {
               if (gen !== state.seriesGen) return;
+              notifyBlocked(err);
               core.feedFailed(FK.series);
               requestFrame();
             });
@@ -1365,9 +1389,10 @@
               core.feed(FK.streams, pickerPayload(committed.parsed), 0);
               requestFrame();
             })
-            .catch(function () {
+            .catch(function (err) {
               var failure = failStreamResolve(state, token, c);
               if (!failure) return;
+              notifyBlocked(err);
               core.feed(FK.streams, JSON.stringify(failure), 0);
               requestFrame();
             });
@@ -1892,10 +1917,10 @@
         startSecs: resumeInfo.startSecs,
         protectBookmark: protectBookmark
       });
-    }).catch(function () {
+    }).catch(function (err) {
       if (currentStart(gen, cmd.stream_id) && isCurrentStreamResolve(state, token)) {
         state.automaticGen = null;
-        showToast("Could not resolve stream");
+        showToast(contentBlocked(err) ? blockedText(err) : "Could not resolve stream");
       }
     });
   }
@@ -2076,6 +2101,12 @@
   // nothing is left, clear a dead video element and say why.
   function failStreamCandidate(cand, err, pos) {
     var code = err && err.code ? err.code : null;
+    // Every source of a blocked title is blocked too: stop, don't cycle backups.
+    if (contentBlocked(err)) {
+      state.fallbackQueue = [];
+      showToast(settleFailedPlay(state.player, err));
+      return;
+    }
     if (cand && state.fallbackQueue && state.fallbackQueue.length) {
       state.fallbackQueue = pruneFallbackQueue(code, cand, state.fallbackQueue, state.fallbackRetried);
     }
@@ -3226,6 +3257,17 @@
         el.appendChild(swatch);
       }
       el.appendChild(makeEl("span", "option-label", row.label));
+      if (row.kids) {
+        var kids = makeEl("span", "kids-pill", "Kids");
+        if (DYE_NAMES.indexOf(row.color) >= 0) kids.setAttribute("data-dye", row.color);
+        el.appendChild(kids);
+      }
+      if (row.locked) {
+        var lock = makeEl("span", "lock-icon");
+        lock.setAttribute("aria-hidden", "true");
+        el.appendChild(lock);
+        el.appendChild(makeEl("span", "sr-only", "PIN required"));
+      }
       if (row.selected) el.appendChild(makeEl("span", "option-detail", "Selected"));
       if (!choice.pending) {
         el.dataset.z = String(ABI.FocusZone.household);
@@ -3238,8 +3280,67 @@
     setText("choice-hints", choice.pending ? "Working…" : count + "Up/Down Choose · OK Select · Back Cancel");
   }
 
+  var PIN_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓", "Cancel"];
+  var PIN_KEY_NAMES = { 9: "Delete", 11: "Done" };
+
+  // The last status announced by #pin-announce. A lockout counts down every
+  // second on screen, but only its start is spoken.
+  var pinAnnounced = null;
+
+  // Masked PIN keypad. The snapshot carries counts only, never digits.
+  function renderPin(pin) {
+    setHidden("modal-pin", !pin);
+    var keys = $("pin-keys");
+    var dots = $("pin-dots");
+    clearEl(keys);
+    clearEl(dots);
+    if (!pin) {
+      pinAnnounced = null;
+      setText("pin-announce", "");
+      return;
+    }
+    setText("pin-title", pin.title || "Enter PIN");
+    var swatch = $("pin-swatch");
+    if (swatch) {
+      if (DYE_NAMES.indexOf(pin.color) >= 0) swatch.setAttribute("data-dye", pin.color);
+      else swatch.removeAttribute("data-dye");
+    }
+    var need = Math.max(4, Math.min(6, pin.need || 4));
+    var entered = Math.max(0, Math.min(need, pin.entered || 0));
+    for (var d = 0; d < need; d++) dots.appendChild(makeEl("span", "pin-dot" + (d < entered ? " filled" : "")));
+    dots.setAttribute("aria-label", entered + " of " + need + " digits entered");
+    var status = $("pin-status");
+    var tone = pin.error === "locked" ? "warn" : (pin.error_text ? "error" : "");
+    status.className = "pin-status" + (tone ? " " + tone : "");
+    var message = pin.error_text || pin.hint || (pin.pending ? "Checking…" : "");
+    setText("pin-status", message);
+    var locked = pin.error === "locked";
+    var announce = locked ? "locked" : message;
+    if (announce !== pinAnnounced) {
+      pinAnnounced = announce;
+      setText("pin-announce", message);
+    }
+    var busy = !!pin.pending;
+    for (var i = 0; i < PIN_KEYS.length; i++) {
+      var disabled = i !== 12 && (locked || busy || (i === 9 && entered === 0) || (i === 11 && entered < need));
+      var key = makeEl("div", "pin-key" + (i === 12 ? " pin-cancel" : "") + (pin.focused === i ? " focused" : "") +
+        (disabled ? " dim" : ""), PIN_KEYS[i]);
+      key.setAttribute("role", "button");
+      if (PIN_KEY_NAMES[i]) key.setAttribute("aria-label", PIN_KEY_NAMES[i]);
+      if (disabled) key.setAttribute("aria-disabled", "true");
+      // A lockout leaves only Cancel under the pointer; a pending check leaves none.
+      if (!busy && (!locked || i === 12)) {
+        key.dataset.z = String(ABI.FocusZone.household);
+        key.dataset.i = String(i);
+      }
+      keys.appendChild(key);
+    }
+    setText("pin-hints", busy ? "Checking…" : (entered > 0 ? "OK Select · Back Delete" : "OK Select · Back Close"));
+  }
+
   function renderOverlays(o) {
     renderChoice(o && o.choice);
+    renderPin(o && o.pin);
     if (!o) return;
     var FZ = ABI.FocusZone;
     var rModal = $("modal-resume");
@@ -4538,6 +4639,17 @@
         return;
       }
 
+      // Number keys ('0'..'9' and the numeric keypad). Only first press enters a PIN digit.
+      var digit = kc >= 48 && kc <= 57 ? kc - 48 : (kc >= 96 && kc <= 105 ? kc - 96 : -1);
+      if (digit >= 0 && DA["digit_" + digit] !== undefined) {
+        ev.preventDefault();
+        if (!rep) {
+          state.core.dpad(DA["digit_" + digit], false);
+          requestFrame();
+        }
+        return;
+      }
+
       if (kc === 38) { ev.preventDefault(); state.core.dpad(DA.up, rep); requestFrame(); return; }
       if (kc === 40) { ev.preventDefault(); state.core.dpad(DA.down, rep); requestFrame(); return; }
       if (kc === 37) { ev.preventDefault(); state.core.dpad(DA.left, rep); requestFrame(); return; }
@@ -4974,13 +5086,63 @@
       seen[p.id] = true;
       var profile = { id: p.id, name: p.name };
       if (DYE_NAMES.indexOf(p.color) >= 0) profile.color = p.color;
+      // Lock and kids flags are additive: absent means an ordinary profile.
+      if (p.is_kids === true) profile.is_kids = true;
+      if (p.pin_required === true) {
+        profile.pin_required = true;
+        profile.pin_length = pinLength(p.pin_length);
+      }
+      if (restrictedProfile(p)) profile.restricted = true;
       return profile;
     });
     if (!seen[active]) {
       if (!temporary || profiles.length >= limit) throw new Error("Missing active profile");
       profiles.push({ id: active, name: active.slice("viewer:".length) });
     }
-    return { action: "profiles", ok: true, profiles: profiles, active_id: active, default_id: data.default_id };
+    var out = { action: "profiles", ok: true, profiles: profiles, active_id: active, default_id: data.default_id };
+    if (data.parental_pin_configured === true) {
+      out.parental_pin_configured = true;
+      out.parental_pin_length = pinLength(data.parental_pin_length);
+    }
+    var activeRow = data.profiles.filter(function (p) { return p && p.id === active; })[0];
+    if (data.active_restricted === true || (activeRow && restrictedProfile(activeRow))) out.active_restricted = true;
+    out._policy_rev = activeRow && typeof activeRow.policy_rev === "number" &&
+      isFinite(activeRow.policy_rev) && activeRow.policy_rev >= 0
+      ? Math.floor(activeRow.policy_rev) : 0;
+    return out;
+  }
+
+  function pinLength(n) {
+    return typeof n === "number" && n >= 4 && n <= 6 && Math.floor(n) === n ? n : 4;
+  }
+
+  // Mirrors velvet-proto `Profile::is_restricted`: kids, a maturity ceiling,
+  // a non-default unrated policy, or any source/library limit.
+  function restrictedProfile(p) {
+    var sp = p.source_policy && typeof p.source_policy === "object" ? p.source_policy : null;
+    return p.restricted === true || p.is_kids === true ||
+      (typeof p.max_maturity === "string" && !!p.max_maturity) ||
+      (typeof p.unrated_policy === "string" && p.unrated_policy !== "allow") ||
+      (!!sp && (sp.allow_external_sources === false || sp.allow_catalog_search === false ||
+        sp.allowed_local_libraries != null || sp.allowed_adapter_libraries != null));
+  }
+
+  // Maps a refused selection onto the engine's PIN reply. Never echoes the PIN.
+  function pinFailure(err) {
+    if (!err) return null;
+    var code = err.code;
+    var reply = null;
+    if (err.status === 403 && code === "PIN_REQUIRED") reply = { pin_error: "required" };
+    else if (err.status === 403 && code === "PIN_INVALID") reply = { pin_error: "invalid" };
+    // Only Brain's tagged 429 locks the keypad; an untagged 423/429 (a proxy or
+    // rate limiter) stays an ordinary failure, matching the Android shell.
+    else if (err.status === 429 && code === "PIN_LOCKED") {
+      reply = { pin_error: "locked", retry_after: err.retryAfter != null ? err.retryAfter : 30 };
+    }
+    if (!reply) return null;
+    if (err.attemptsLeft != null) reply.attempts_left = err.attemptsLeft;
+    if (err.pinLength != null) reply.pin_length = err.pinLength;
+    return reply;
   }
 
   function suspendViewer() {
@@ -5036,6 +5198,9 @@
       state.profileBusy = false;
       state.selectingViewer = null;
       var changed = false;
+      var contentPolicyChanged = false;
+      var nextPolicyRev = typeof reply._policy_rev === "number" ? reply._policy_rev : 0;
+      delete reply._policy_rev;
       var resolved = reply.ok || reply.reset;
       if (resolved) {
         var id = reply.ok ? reply.active_id : "";
@@ -5048,7 +5213,10 @@
           clearViewer();
           brain.setViewer(id);
           if (cmd) state.audienceKey = null;
+        } else if (reply.ok && !initial && state.policyRev != null && nextPolicyRev !== state.policyRev) {
+          contentPolicyChanged = true;
         }
+        state.policyRev = reply.ok ? nextPolicyRev : null;
       }
       if (reset) reply.reset = true;
       historyAction(reply);
@@ -5070,7 +5238,25 @@
       }
       var loading;
       if (changed || initial) loading = loadViewer();
-      else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
+      else if (contentPolicyChanged) {
+        // Active viewer's parental/source policy changed: advance savedRevision
+        // and drop cached Home/feeds so delayed pre-edit GETs retry and deliver
+        // fresh data instead of stranding in-flight series/search callbacks.
+        brain.invalidateSaved();
+        state.lastHomeRaw = "";
+        state.radarHomeStale = false;
+        if (persistentViewer(brain.viewer.id)) {
+          if (state.policyChanged) {
+            brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
+          }
+          syncRadar();
+        }
+        brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(brain.forViewer(function (raw) {
+          state.core.feed(ABI.FeedKind.discovery, raw, 0);
+          requestFrame();
+        })).catch(function () {});
+        loading = loadHome().catch(function () {});
+      } else if (state.policyChanged && persistentViewer(brain.viewer.id)) {
         brain.getPlaybackPrefs().then(brain.forViewer(applyPlaybackPrefs)).catch(function () {});
         syncRadar();
         state.radarHomeStale = true;
@@ -5085,9 +5271,15 @@
     return request.then(projectProfiles).then(finish, function (err) {
       if (seq !== state.profileSeq) return;
       var confirm = cmd && err.status === 409 && err.serverMessage === "playback_active";
+      var pin = cmd ? pinFailure(err) : null;
       if (state.profileQueued) {
-        if (confirm && brain.viewer.id === cmd.expected_profile_id) {
-          historyAction({ action: "profiles", ok: false, confirm_stop: true });
+        // Settle the keypad (wrong PIN, lockout countdown) before the queued
+        // roster read: that read never answers a pending PIN check.
+        var settled = { action: "profiles", ok: false };
+        if (confirm && brain.viewer.id === cmd.expected_profile_id) settled.confirm_stop = true;
+        if (pin) for (var qk in pin) settled[qk] = pin[qk];
+        if (settled.confirm_stop || pin) {
+          historyAction(settled);
           state.pendingPlay = null;
         }
         return syncProfiles(null, reset, initial);
@@ -5102,6 +5294,11 @@
       }
       var failed = { action: "profiles", ok: false };
       if (confirm) failed.confirm_stop = true;
+      if (pin) {
+        for (var pk in pin) failed[pk] = pin[pk];
+        finish(failed);
+        return;
+      }
       finish(failed);
       if (!cmd && (initial || state.pendingAudience || state.policyChanged || brain.viewer.id == null)) retryProfiles();
     });
@@ -5122,6 +5319,7 @@
     if (state.profileRetry) clearTimeout(state.profileRetry);
     state.profileRetry = state.profileFailures = state.profileConflictMs = 0;
     state.policyChanged = false;
+    state.policyRev = null;
     brain.onProfileChanged = profileConflict;
     if (targetChanged && previousBrain) clearViewer();
     return brain.connect(url, state.deviceProfile)
