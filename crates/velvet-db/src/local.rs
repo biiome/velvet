@@ -6,7 +6,10 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use turso::{Connection, Row, params};
 
-use crate::{ReleaseFactsRow, VelvetDb, check_failpoint, releases::write_facts};
+use crate::{
+    InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
+    releases::{facts_upsert, write_facts},
+};
 
 /// Exact normalized title recall on a held connection (at most two ids).
 pub(crate) async fn title_works_conn(
@@ -877,11 +880,19 @@ async fn write_scan(
         values.extend(chunk.iter().map(|id| turso::Value::Text(id.clone())));
         conn.prepare_cached(&sql).await?.execute(values).await?;
     }
+
+    let mut vacate_path = InventoryWrite::new(conn, VACATE_PATH);
+    let mut upsert_file = InventoryWrite::new(conn, UPSERT_FILE);
+    let mut delete_file_units = InventoryWrite::new(conn, DELETE_FILE_UNITS);
+    let mut insert_file_unit = InventoryWrite::new(conn, INSERT_FILE_UNIT);
+    let mut delete_file_sidecars = InventoryWrite::new(conn, DELETE_FILE_SIDECARS);
+    let mut insert_file_sidecar = InventoryWrite::new(conn, INSERT_FILE_SIDECAR);
+    let mut facts_stmt = facts_upsert(conn);
+
     // Vacate paths before filling them, including both sides of filename swaps.
     for update in updates {
         let f = &update.file;
-        conn.prepare_cached(VACATE_PATH)
-            .await?
+        vacate_path
             .execute((
                 f.file_id.as_str(),
                 f.library_id.as_str(),
@@ -894,8 +905,7 @@ async fn write_scan(
         check_failpoint(fail_after, written)?;
         let f = &update.file;
         let r = f.revision;
-        conn.prepare_cached(UPSERT_FILE)
-            .await?
+        upsert_file
             .execute(params![
                 f.file_id.as_str(),
                 f.uid.as_str(),
@@ -918,23 +928,15 @@ async fn write_scan(
                 f.certification.as_deref()
             ])
             .await?;
-        conn.prepare_cached(DELETE_FILE_UNITS)
-            .await?
-            .execute((f.file_id.as_str(),))
-            .await?;
+        delete_file_units.execute((f.file_id.as_str(),)).await?;
         for u in &update.units {
-            conn.prepare_cached(INSERT_FILE_UNIT)
-                .await?
+            insert_file_unit
                 .execute((f.file_id.as_str(), u.season, u.episode, u.abs_episode))
                 .await?;
         }
-        conn.prepare_cached(DELETE_FILE_SIDECARS)
-            .await?
-            .execute((f.file_id.as_str(),))
-            .await?;
+        delete_file_sidecars.execute((f.file_id.as_str(),)).await?;
         for s in &update.sidecars {
-            conn.prepare_cached(INSERT_FILE_SIDECAR)
-                .await?
+            insert_file_sidecar
                 .execute(params![
                     f.file_id.as_str(),
                     s.rel_path.as_str(),
@@ -949,7 +951,7 @@ async fn write_scan(
                 .await?;
         }
         if let Some(facts) = &update.facts {
-            let _ = write_facts(conn, facts).await?;
+            let _ = write_facts(&mut facts_stmt, facts).await?;
         }
     }
     Ok(())
@@ -1157,5 +1159,12 @@ mod tests {
         assert_eq!(renamed.1, "Show/New.S01E20.mkv");
         assert_eq!(renamed.4, 0, "sidecars replaced");
         assert_eq!(db.local_units("f020").await.unwrap().len(), 1);
+
+        // A scan with no new or changed files must still record removals.
+        db.apply_local_scan(&[library()], &[], &["f060".into()])
+            .await
+            .unwrap();
+        let final_rows = snapshot(&db).await;
+        assert!(final_rows.iter().any(|f| f.0 == "f060" && f.3.is_some()));
     }
 }
