@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::process::Child;
+use tokio::process::{Child, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::preflight::model::Container;
@@ -122,6 +122,12 @@ pub struct RemuxArgs {
     /// binary (FFmpeg 6.1+). When false (e.g. Debian Bookworm FFmpeg 5.1), omit both flags
     /// so startup bursts immediately while the loopback relay enforces closed-loop pacing.
     pub pace_readrate: bool,
+    /// Cap `ffmpeg`'s pre-seek `avformat_find_stream_info` pass (`-probesize 32768
+    /// -analyzeduration 50000 -fpsprobesize 0`) when the brain already parsed container & track
+    /// metadata, keeping startup reads inside the 64 KiB probed RAM head.
+    pub fast_probe: bool,
+    /// Target fragment duration in microseconds for `remux_stream_argv` (e.g. `80_000` = 80 ms).
+    pub stream_frag_duration_us: u32,
     /// `-rw_timeout`: [`RW_TIMEOUT`], or [`ADDON_RW_TIMEOUT`] for a relayed addon stream.
     pub rw_timeout: Duration,
 }
@@ -167,6 +173,16 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
             "2".into(),
             "-readrate_initial_burst".into(),
             "36".into(),
+        ]);
+    }
+    if args.fast_probe {
+        argv.extend([
+            "-probesize".into(),
+            "32768".into(),
+            "-analyzeduration".into(),
+            "50000".into(),
+            "-fpsprobesize".into(),
+            "0".into(),
         ]);
     }
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
@@ -266,6 +282,119 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     argv
 }
 
+/// The fixed `ffmpeg` argv for sub-GOP streaming fragmented-MP4 over `pipe:1` (MSE fast path).
+/// Uses `delay_moov` (required for AC-3/EAC-3 copy as well as AAC transcode) and 200 ms
+/// fragments so Frame 0 arrives immediately without waiting for a full 2–10 s GOP.
+pub fn remux_stream_argv(args: &RemuxArgs) -> Vec<String> {
+    let mut argv: Vec<String> = [
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "http,tcp",
+        "-rw_timeout",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    argv.push(args.rw_timeout.as_micros().to_string());
+    if args.pace_readrate {
+        argv.extend([
+            "-readrate".into(),
+            "2".into(),
+            "-readrate_initial_burst".into(),
+            "36".into(),
+        ]);
+    }
+    if args.fast_probe {
+        argv.extend([
+            "-probesize".into(),
+            "32768".into(),
+            "-analyzeduration".into(),
+            "50000".into(),
+            "-fpsprobesize".into(),
+            "0".into(),
+        ]);
+    }
+    if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
+        argv.extend([
+            "-noaccurate_seek".into(),
+            "-ss".into(),
+            format!("{seek:.3}"),
+        ]);
+    }
+    argv.extend([
+        "-f".into(),
+        demuxer(args.container).into(),
+        "-i".into(),
+        args.input_url.clone(),
+        "-map".into(),
+        "0:v:0".into(),
+    ]);
+    if args.audio != AudioPlan::None {
+        argv.extend(["-map".into(), format!("0:a:{}", args.audio_index)]);
+    }
+    argv.extend(["-c:v".into(), "copy".into()]);
+    if args.video.tag_hvc1 {
+        argv.extend(["-tag:v".into(), "hvc1".into()]);
+    }
+    if args.video.strip_dv {
+        argv.extend(["-bsf:v".into(), "filter_units=remove_types=62|63".into()]);
+    }
+    match args.audio {
+        AudioPlan::Copy => argv.extend(["-c:a".into(), "copy".into()]),
+        AudioPlan::Aac { night } => {
+            if night {
+                argv.extend(["-af".into(), night_filter(args.audio_channels)]);
+            }
+            argv.extend(
+                [
+                    "-c:a",
+                    "aac",
+                    "-profile:a",
+                    "aac_low",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "48000",
+                    "-b:a",
+                    "160k",
+                ]
+                .iter()
+                .map(|s| (*s).to_string()),
+            );
+        }
+        AudioPlan::None => argv.push("-an".into()),
+    }
+    argv.push("-sn".into());
+    argv.push("-dn".into());
+    if args.playlist == PlaylistKind::Vod {
+        argv.extend([
+            "-copyts".into(),
+            "-avoid_negative_ts".into(),
+            "make_non_negative".into(),
+        ]);
+    } else {
+        argv.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
+    }
+    let frag_us = args.stream_frag_duration_us.max(40_000).to_string();
+    argv.extend([
+        "-max_muxing_queue_size".into(),
+        "2048".into(),
+        "-f".into(),
+        "mp4".into(),
+        "-movflags".into(),
+        "+delay_moov+default_base_moof+frag_keyframe+frag_discont".into(),
+        "-frag_duration".into(),
+        frag_us,
+        "-flush_packets".into(),
+        "1".into(),
+        "pipe:1".into(),
+    ]);
+    argv
+}
+
 /// One supervised child holding its global slot.
 pub struct Supervised {
     child: Child,
@@ -281,6 +410,19 @@ impl Supervised {
     /// Exited already?
     pub fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Wait up to `grace` for an exiting child to finish and report whether it succeeded,
+    /// terminating and reaping it if it hangs past `grace`.
+    pub async fn wait_exit_ok(mut self, grace: Duration) -> bool {
+        if let Ok(Some(status)) = self.child.try_wait() {
+            return status.success();
+        }
+        if let Ok(Ok(status)) = tokio::time::timeout(grace, self.child.wait()).await {
+            return status.success();
+        }
+        self.terminate().await;
+        false
     }
 
     /// `SIGTERM`, [`TERM_GRACE`], `SIGKILL`, `wait` — always reaped. (Off Unix there is
@@ -343,6 +485,41 @@ pub async fn spawn(
     })
 }
 
+/// Spawn `ffmpeg` with piped `stdout` for zero-disk streaming fMP4 (`pipe:1`).
+/// `stderr` remains `Stdio::null()` so loopback tokens can never leak.
+pub async fn spawn_piped(
+    info: &FfmpegInfo,
+    argv: &[String],
+    permits: &Arc<Semaphore>,
+    wait: Duration,
+) -> Result<(Supervised, ChildStdout), SpawnError> {
+    let permit = tokio::time::timeout(wait, permits.clone().acquire_owned())
+        .await
+        .map_err(|_| SpawnError { busy: true })?
+        .map_err(|_| SpawnError { busy: false })?;
+    let mut child = process::tokio_command(&info.path)
+        .args(argv)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| SpawnError { busy: false })?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        return Err(SpawnError { busy: false });
+    };
+    Ok((
+        Supervised {
+            child,
+            _permit: permit,
+            started: Instant::now(),
+        },
+        stdout,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +540,8 @@ mod tests {
             playlist: PlaylistKind::Vod,
             out_dir: PathBuf::from("/data/watch/s1/gen-2"),
             pace_readrate: true,
+            fast_probe: true,
+            stream_frag_duration_us: 80_000,
             rw_timeout: RW_TIMEOUT,
         }
     }
@@ -466,5 +645,29 @@ mod tests {
 -readrate_initial_burst <seconds>  The initial amount of input to burst read\n";
         assert!(parse_readrate_initial_burst_support(modern_6_1_plus_help));
         assert!(!parse_readrate_initial_burst_support(""));
+    }
+
+    #[test]
+    fn stream_argv_uses_hardened_sub_gop_fmp4_pipe() {
+        let argv = remux_stream_argv(&args());
+        let joined = argv.join(" ");
+        for must in [
+            "-protocol_whitelist http,tcp",
+            "-rw_timeout 10000000",
+            "-readrate 2 -readrate_initial_burst 36",
+            "-noaccurate_seek -ss 6.250 -f matroska -i http://127.0.0.1:40000/src/abc?k=tok",
+            "-c:v copy",
+            "-tag:v hvc1",
+            "-bsf:v filter_units=remove_types=62|63",
+            "-f mp4",
+            "-movflags +delay_moov+default_base_moof+frag_keyframe+frag_discont",
+            "-frag_duration 80000",
+            "-probesize 32768 -analyzeduration 50000 -fpsprobesize 0",
+            "-flush_packets 1",
+            "pipe:1",
+        ] {
+            assert!(joined.contains(must), "missing {must:?} in {joined}");
+        }
+        assert!(!joined.contains("-hls_time"));
     }
 }

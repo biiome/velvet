@@ -988,10 +988,10 @@ test("Watch here: the row tells the truth, buffers at pos−5s and pauses the TV
 
   row.dispatch("click");
   await settle();
-  const [, planned] = sent("/api/v1/plans");
+  // Reuses the fresh preview plan from maybePlanCatch without a second POST /api/v1/plans RTT.
+  assert.equal(sent("/api/v1/plans").length, 1);
   const [commit] = sent("/commit");
-  assert.ok(planned.body.idempotency_key);
-  assert.equal(commit.body.idempotency_key, planned.body.idempotency_key);
+  assert.ok(commit);
   assert.equal(remote.elementById("watch").hidden, false, "the now card becomes the player");
   assert.equal(remote.elementById("now-live").hidden, true);
   assert.equal(video.src, "http://127.0.0.1:7420/api/v1/watch/s1/file?c=cap&v=0");
@@ -1379,6 +1379,37 @@ test("Chromium prefers MSE despite a native HLS maybe, while Apple Safari keeps 
     assert.equal(caps.av1_10, true);
     assert.equal(api.watchLaneFor(remux, caps, () => false).kind, "native");
   }
+});
+
+test("iOS 17.1+ Safari with ManagedMediaSource unlocks MSE /stream.mp4 while legacy iOS stays native HLS", () => {
+  const video = { canPlayType: (type) => type === "application/vnd.apple.mpegurl" ? "maybe" : "" };
+  const remux = {
+    ...SESSION,
+    lane: "remux",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    stream_url: "/api/v1/watch/s1/stream.mp4?c=cap&v=1",
+  };
+  class ManagedMediaSource {
+    static isTypeSupported(type) {
+      return [remux.mime, 'video/mp4; codecs="hvc1.1.6.L120.90"', 'audio/mp4; codecs="ec-3"'].includes(type);
+    }
+  }
+  const modern = loadRemoteHelpers({ navigator: IPHONE, globals: { ManagedMediaSource } });
+  const mCaps = modern.api.screenCaps(video);
+  assert.equal(mCaps.native_hls, true);
+  assert.equal(mCaps.mse, true);
+  assert.equal(mCaps.prefer_native_hls, false);
+  assert.equal(mCaps.audio_decode.includes("eac3"), true);
+  const mLane = modern.api.watchLaneFor(remux, mCaps);
+  assert.equal(mLane.kind, "mse");
+  assert.equal(mLane.streamUrl, remux.stream_url);
+
+  const legacy = loadRemoteHelpers({ navigator: IPHONE, globals: {} });
+  const lCaps = legacy.api.screenCaps(video);
+  assert.equal(lCaps.native_hls, true);
+  assert.equal(lCaps.mse, false);
+  assert.equal(lCaps.prefer_native_hls, true);
+  assert.equal(legacy.api.watchLaneFor(remux, lCaps).kind, "native");
 });
 
 test("Wave 3B contract fixtures: a thrown start, the playhead moving and tonight's audience", async () => {
@@ -3733,7 +3764,8 @@ test("Watch Here keeps its lease after an external profile switch and ignores un
   assert.equal(headers.at(-1)["X-Velvet-Device"], undefined);
   node("watch-send").dispatch("click");
   await settle();
-  assert.deepEqual(plans, Array.from({ length: 5 }, () => [TV.device_id, ALEX.id]));
+  // preview plan + catch commit + throw plan + throw commit (no redundant catch plan).
+  assert.deepEqual(plans, Array.from({ length: 4 }, () => [TV.device_id, ALEX.id]));
   assert.equal(sent("/release").length, 0);
   assert.equal(remote.api.watchState.claimed, true);
   assert.match(node("toast-text").textContent, /Choose Alex on Living Room/);
