@@ -172,11 +172,37 @@ async fn cache(
         .cloned()
 }
 
+fn candidate_episode_identified(
+    kind: MediaKind,
+    season: Option<u16>,
+    episode: Option<u16>,
+    c: &StreamCandidate,
+) -> bool {
+    if kind == MediaKind::Movie {
+        return true;
+    }
+    let filename_markers = c
+        .filename
+        .as_deref()
+        .map(crate::episode_markers)
+        .unwrap_or_default();
+    if !filename_markers.is_empty()
+        && !season
+            .zip(episode)
+            .is_some_and(|anchor| filename_markers.contains(&anchor))
+    {
+        return false;
+    }
+    let label_markers = crate::episode_markers(c.raw_title.lines().next().unwrap_or_default());
+    c.file_idx.is_some() || !label_markers.is_empty() || !filename_markers.is_empty()
+}
+
 pub(super) async fn available(
     state: &BrainState,
     obs: &mut Observation,
     suppliers: &[String],
     hashes: &[String],
+    candidates: &HashMap<String, &StreamCandidate>,
 ) -> Result<Vec<Pack>> {
     let fresh = state
         .debrid_cache
@@ -219,43 +245,108 @@ pub(super) async fn available(
         }
     });
     let mut uncertain = HashSet::new();
+    let mut answered_known = false;
     for (provider, ask, answers) in join_all(checks).await {
         for (i, hash) in ask.into_iter().enumerate() {
             match answers.as_ref().and_then(|a| a.get(i)) {
                 Some(CacheAnswer::Ready) => {
+                    answered_known = true;
                     plan.cached.entry(hash).or_insert_with(|| provider.clone());
                 }
                 Some(CacheAnswer::Unavailable) => {
+                    answered_known = true;
                     obs.lost.insert((provider.clone(), hash));
                 }
                 Some(CacheAnswer::Pending) => obs.deferred = true,
-                Some(CacheAnswer::Unknown) | None => {
+                // Real-Debrid disabled `/instantAvailability`, so its `Unknown`
+                // reply is a completed check (not an outage): record release
+                // detection without looping hourly via `deferred`. For every
+                // other provider (including v1 guests), `Unknown` stays deferred.
+                Some(CacheAnswer::Unknown) => {
+                    if provider.eq_ignore_ascii_case("realdebrid") {
+                        obs.release_detected = true;
+                        if let Some(c) = candidates.get(&hash) {
+                            let episode_identified = candidate_episode_identified(
+                                obs.request.kind,
+                                obs.request.season,
+                                obs.request.episode,
+                                c,
+                            );
+                            if obs.release_detected_hits.len() < PROVIDER_READS {
+                                obs.release_detected_hits.push(super::ReleaseHit {
+                                    label: c.raw_title.clone(),
+                                    filename: c.filename.clone(),
+                                    episode_identified,
+                                });
+                            }
+                        }
+                    } else {
+                        obs.deferred = true;
+                    }
+                    uncertain.insert(hash);
+                }
+                None => {
                     obs.deferred = true;
                     uncertain.insert(hash);
                 }
             }
         }
     }
-    obs.unknown |= uncertain.iter().any(|h| !plan.cached.contains_key(h));
+    if answered_known || !plan.cached.is_empty() || !unverified.cached.is_empty() {
+        obs.can_verify_sources = true;
+    }
+    obs.unknown |= uncertain
+        .iter()
+        .any(|h| !plan.cached.contains_key(h) && !unverified.cached.contains_key(h));
     let mut packs = Vec::new();
     for hash in hashes {
-        let Some(provider) = plan.cached.get(hash) else {
+        let provider = plan
+            .cached
+            .get(hash)
+            .or_else(|| unverified.cached.get(hash));
+        let Some(provider) = provider else {
             continue;
         };
-        if packs.len() >= PROVIDER_READS
-            || !state
-                .plugins
-                .debrid_capabilities(provider)
-                .is_some_and(|c| c.typed && c.inspect)
-        {
+        let caps = state.plugins.debrid_capabilities(provider);
+        if caps.is_some_and(|c| c.typed && c.inspect) {
+            if packs.len() >= PROVIDER_READS {
+                obs.unknown = true;
+                continue;
+            }
+            packs.push(Pack {
+                provider: provider.clone(),
+                hash: hash.clone(),
+                generation: obs.generation,
+            });
+        } else if caps.is_some_and(|c| c.typed) {
+            // Preserve definitive cache hits from typed providers without
+            // read-only `inspect` (e.g. Premiumize) for actionable "Source
+            // found" arrivals instead of discarding them.
+            if obs.cache_only_hits.len() < PROVIDER_READS {
+                let (label, filename, episode_identified) = candidates
+                    .get(hash)
+                    .map(|c| {
+                        let ep_id = candidate_episode_identified(
+                            obs.request.kind,
+                            obs.request.season,
+                            obs.request.episode,
+                            c,
+                        );
+                        (c.raw_title.clone(), c.filename.clone(), ep_id)
+                    })
+                    .unwrap_or_else(|| (String::new(), None, true));
+                obs.cache_only_hits.push(super::CacheOnlyHit {
+                    provider: provider.clone(),
+                    hash: hash.clone(),
+                    label,
+                    filename,
+                    episode_identified,
+                });
+            }
             obs.unknown = true;
-            continue;
+        } else {
+            obs.unknown = true;
         }
-        packs.push(Pack {
-            provider: provider.clone(),
-            hash: hash.clone(),
-            generation: obs.generation,
-        });
     }
     Ok(packs)
 }
@@ -482,6 +573,15 @@ impl Observation {
             }
         }
         self.files = allowed;
+        if !external {
+            self.cache_only_hits.clear();
+            self.release_detected = false;
+            self.release_detected_hits.clear();
+            // Restricted profiles with external streaming disabled only use
+            // their permitted local/adapter libraries and must never receive
+            // external "Out now · Check sources to play" reminders.
+            self.can_verify_sources = true;
+        }
         Ok(())
     }
 }
@@ -518,6 +618,14 @@ pub(super) async fn gather(
     suppliers.truncate(PROVIDER_READS);
     if suppliers.is_empty() {
         return Ok(());
+    }
+    // Providers with a working read-only cache check (`inspect` or non-RD typed
+    // like Premiumize) can verify absence when scrapers return nothing.
+    if suppliers
+        .iter()
+        .any(|id| !id.eq_ignore_ascii_case("realdebrid"))
+    {
+        obs.can_verify_sources = true;
     }
     // Only the host knows which installed routes can use these identities.
     let q = query(state, obs, target).await?;
@@ -569,7 +677,7 @@ pub(super) async fn gather(
     if hashes.is_empty() {
         return Ok(());
     }
-    let packs = available(state, obs, &suppliers, &hashes).await?;
+    let packs = available(state, obs, &suppliers, &hashes, &candidates).await?;
     let flights = packs
         .iter()
         .filter_map(|p| {
@@ -612,4 +720,26 @@ fn language_slashes_in_scraper_labels_are_not_file_separators() {
     assert_eq!(source_hash(&release, &q), Some(hash));
     release.raw_title = "Different.2024.1080p.WEB-DL\nEN / FR".into();
     assert!(source_hash(&release, &q).is_none());
+}
+
+#[test]
+fn indexed_season_pack_filename_for_another_episode_is_not_identified_for_target() {
+    let hash = "c".repeat(40);
+    let mut wrong = super::tests::torrent(1, &hash);
+    wrong.raw_title = "Story.S01.Complete.1080p.WEB-DL".into();
+    wrong.file_idx = Some(1);
+    wrong.filename = Some("Story.S01E02.1080p.WEB-DL.mkv".into());
+    assert!(!candidate_episode_identified(
+        MediaKind::Series,
+        Some(1),
+        Some(1),
+        &wrong
+    ));
+    wrong.filename = Some("Story.S01E01.1080p.WEB-DL.mkv".into());
+    assert!(candidate_episode_identified(
+        MediaKind::Series,
+        Some(1),
+        Some(1),
+        &wrong
+    ));
 }

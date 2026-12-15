@@ -2200,7 +2200,7 @@ pub const AppState = struct {
                 item.newly_ready_episode = false;
                 continue;
             };
-            const is_arrival = if (item.up_next) |next| matchesArrivalUpNext(arrival, next) else false;
+            const is_arrival = arrival.newly_ready and if (item.up_next) |next| matchesArrivalUpNext(arrival, next) else false;
             if (is_arrival) {
                 item.newly_ready_episode = true;
                 item.setProgress(item.progress);
@@ -3014,9 +3014,11 @@ pub const AppState = struct {
             const old_items = h.items;
             defer self.allocator.free(old_items);
             h.items = items;
+            h.coverage_tier = data.coverage_tier;
+            h.coverage_summary = data.coverage_summary;
             data.items = null;
             for (old_items) |*old| {
-                if (old.newly_ready and h.arrivalFor(old.id.get()) == null) self.removeArrival(old.id.get());
+                if (old.hasArrival() and h.arrivalFor(old.id.get()) == null) self.removeArrival(old.id.get());
             }
             // Home may precede the first Radar list, or a new arrival may already
             // have replaced the one just dismissed. Trust the returned snapshot.
@@ -3026,7 +3028,10 @@ pub const AppState = struct {
             if (h.menu == .radar) h.syncModes();
         }
         if (reply) {
-            if (ok) return self.closeHousehold();
+            if (ok) {
+                if (data.mode == .copy and std.mem.eql(u8, data.outcome.get(), "already_available")) h.saved_toast_secs = 3;
+                return self.closeHousehold();
+            }
             h.pending = false;
             h.failed = true;
         }
@@ -5481,6 +5486,12 @@ pub const AppState = struct {
                     try w.writeAll(",\"revision\":");
                     try std.json.Stringify.encodeJsonString(arrival.revision.get(), .{}, w);
                 }
+                // Send `milestone:"found"` only for Source found arrivals (which
+                // only new Brains emit); omit for Ready to stay compatible with
+                // older Brains using `deny_unknown_fields`.
+                if (!arrival.newly_ready) {
+                    try w.writeAll(",\"milestone\":\"found\"");
+                }
             }
             try w.print(",\"mode\":\"{s}\"}}", .{@tagName(mode)});
         } else {
@@ -6776,7 +6787,7 @@ pub const AppState = struct {
         self.openDetailEx(item, return_mode, false);
     }
 
-    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8) void {
+    fn emitSilentRadarDismiss(self: *AppState, item: *const types.MediaItem, revision: []const u8, found_only: bool) void {
         if (!self.household.canMonitor() or item.id.len == 0 or revision.len == 0) return;
         var buf: [1024]u8 = undefined;
         var fbs: std.Io.Writer = .fixed(&buf);
@@ -6790,6 +6801,9 @@ pub const AppState = struct {
         }
         w.writeAll(",\"revision\":") catch return;
         std.json.Stringify.encodeJsonString(revision, .{}, w) catch return;
+        if (found_only) {
+            w.writeAll(",\"milestone\":\"found\"") catch return;
+        }
         w.writeAll(",\"mode\":\"dismiss\"}") catch return;
         self.pushCommand(fbs.buffered());
     }
@@ -6798,7 +6812,7 @@ pub const AppState = struct {
         const arrival = self.household.arrivalFor(item.id) orelse return;
         self.acknowledged_arrival = arrival.*;
         if (arrival.revision.len > 0) {
-            self.emitSilentRadarDismiss(item, arrival.revision.get());
+            self.emitSilentRadarDismiss(item, arrival.revision.get(), !arrival.newly_ready);
         }
         self.household.markDismissed(item.id);
         self.saved_needs_refresh_on_detail_close = true;
@@ -6816,6 +6830,11 @@ pub const AppState = struct {
     fn resolveOpenedArrival(self: *AppState, copy: *types.MediaItem, return_mode: types.ScreenMode) void {
         const arrival = self.household.arrivalFor(copy.id) orelse return;
         if (copy.isEpisodic()) {
+            if (!arrival.newly_ready) {
+                const matches = arrival.season == null or (copy.up_next != null and matchesArrivalUpNext(arrival, copy.up_next.?));
+                if (return_mode == .browse and matches) self.acknowledgeArrivalOnOpen(copy);
+                return;
+            }
             if (!copy.newly_ready_episode) {
                 if (copy.up_next) |next| {
                     if (arrival.season != null and matchesArrivalUpNext(arrival, next)) {
@@ -10189,6 +10208,7 @@ pub const AppState = struct {
                 self.household.failed = true;
             }
         }
+        self.household.saved_toast_secs = @max(0, self.household.saved_toast_secs - dt_wall);
         self.household.tickCooldown(dt_wall);
         self.elapsed_secs += dt_wall;
         self.clock.advance(dt_wall);
@@ -10599,7 +10619,7 @@ pub const AppState = struct {
         return self.house_veil.on or self.houseLightsEligible() or self.osdAutoHideRunning() or
             self.trailer_dwelling or self.focus_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
-            self.household.pending or self.household.locked() or self.feed_loading or self.series.loading or self.pairing.loading or
+            self.household.saved_toast_secs > 0 or self.household.pending or self.household.locked() or self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
     }
 

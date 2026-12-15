@@ -11,6 +11,8 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
             viewer_id TEXT NOT NULL, title_key TEXT NOT NULL, revision TEXT NOT NULL, request TEXT NOT NULL,
             next_at INTEGER NOT NULL DEFAULT 0, misses INTEGER NOT NULL DEFAULT 0,
             acknowledged INTEGER NOT NULL DEFAULT 0, generation INTEGER NOT NULL DEFAULT 0,
+            found_acknowledged INTEGER NOT NULL DEFAULT 0,
+            arrived_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(viewer_id, title_key)
         );
         CREATE TABLE IF NOT EXISTS radar_results (
@@ -19,6 +21,45 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
             PRIMARY KEY(viewer_id, title_key, device_id)
         );"
     ).await?;
+    let mut columns = conn.query("PRAGMA table_info(radar_requests)", ()).await?;
+    let mut has_found_ack = false;
+    let mut has_arrived_at = false;
+    while let Some(row) = columns.next().await? {
+        let name: String = row.get(1)?;
+        if name == "found_acknowledged" {
+            has_found_ack = true;
+        } else if name == "arrived_at" {
+            has_arrived_at = true;
+        }
+    }
+    drop(columns);
+    if !has_found_ack {
+        conn.execute(
+            "ALTER TABLE radar_requests ADD COLUMN found_acknowledged INTEGER NOT NULL DEFAULT 0",
+            (),
+        )
+        .await?;
+    }
+    if !has_arrived_at {
+        conn.execute(
+            "ALTER TABLE radar_requests ADD COLUMN arrived_at INTEGER NOT NULL DEFAULT 0",
+            (),
+        )
+        .await?;
+        conn.execute(
+            "UPDATE radar_requests SET arrived_at = COALESCE(
+                (SELECT MAX(CAST(json_extract(s.result, '$.checked_at') AS INTEGER))
+                 FROM radar_results s
+                 WHERE s.viewer_id = radar_requests.viewer_id
+                   AND s.title_key = radar_requests.title_key
+                   AND s.revision = radar_requests.revision
+                   AND json_extract(s.result, '$.state') = 'ready'),
+                0
+             ) WHERE arrived_at = 0",
+            (),
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -48,6 +89,11 @@ struct StoredAssessment {
     // should retire the comparison without removing a playable selection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     comparison_tags: Vec<String>,
+    /// True when a `State::Found` result is an actionable milestone arrival
+    /// (e.g. Premiumize cache hit, unprobed TorBox file, or release-date
+    /// reminder) rather than an incomplete/stale check.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    actionable_found: bool,
 }
 
 #[derive(Default)]
@@ -55,6 +101,8 @@ pub struct Sources {
     pub active: Vec<String>,
     pub comparison: Vec<String>,
     pub decoder: Vec<String>,
+    /// Marks a `State::Found` result as an actionable arrival milestone.
+    pub actionable_found: bool,
 }
 
 /// Match the exact key read by release_outcomes, without putting a hardware
@@ -174,8 +222,19 @@ impl InventoryChanges {
     }
 }
 
-/// A confirmed arrival observed when this play started. Refreshes may hide
-/// or replace the evidence while playback has the worker paused.
+/// Which arrival milestone a client observed when sending a dismiss request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DismissMilestone {
+    /// Legacy clients omit the milestone; tries Ready first, then Found.
+    Any,
+    /// Client observed a `Ready` arrival.
+    Ready,
+    /// Client observed an actionable `Found` arrival; never consumes a concurrent `Ready`.
+    Found,
+}
+
+/// A confirmed or actionable arrival observed when this play started.
+/// Refreshes may hide or replace the evidence while playback has the worker paused.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Arrival {
     viewer: String,
@@ -183,18 +242,19 @@ pub struct Arrival {
     revision: String,
 }
 
-pub(crate) async fn stop(conn: &Connection, id: &str, key: &str) -> Result<()> {
-    conn.execute(
-        "DELETE FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
-        (id, key),
-    )
-    .await?;
+pub(crate) async fn stop(conn: &Connection, id: &str, key: &str) -> Result<bool> {
+    let deleted = conn
+        .execute(
+            "DELETE FROM radar_requests WHERE viewer_id=?1 AND title_key=?2",
+            (id, key),
+        )
+        .await?;
     conn.execute(
         "DELETE FROM radar_results WHERE viewer_id=?1 AND title_key=?2",
         (id, key),
     )
     .await?;
-    Ok(())
+    Ok(deleted > 0)
 }
 
 impl VelvetDb {
@@ -222,7 +282,8 @@ impl VelvetDb {
              AND (EXISTS (SELECT 1 FROM radar_requests WHERE viewer_id=?1 AND title_key=?2) OR
                 (SELECT count(*) FROM radar_requests WHERE viewer_id=?1) < ?5)
              ON CONFLICT(viewer_id,title_key) DO UPDATE SET
-              request=excluded.request,revision=excluded.revision,next_at=0,misses=0,acknowledged=0
+              request=excluded.request,revision=excluded.revision,next_at=0,misses=0,
+              acknowledged=0,found_acknowledged=0,arrived_at=0
               WHERE radar_requests.request != excluded.request",
              (id.as_str(),key,uuid::Uuid::new_v4().to_string(),serde_json::to_string(req)?,i64::from(MAX_PER_VIEWER))).await?;
         if changed != 0 {
@@ -237,7 +298,7 @@ impl VelvetDb {
         Ok(rows.next().await?.is_some())
     }
 
-    pub async fn stop_monitor(&self, key: &str) -> Result<()> {
+    pub async fn stop_monitor(&self, key: &str) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         stop(&conn, &viewer::current(), key).await
     }
@@ -256,36 +317,53 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let mut rows = conn
             .query(
-                "SELECT r.request,s.result,r.acknowledged,r.revision FROM radar_requests r
-             LEFT JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
-                AND r.revision=s.revision AND r.generation=s.generation AND s.device_id=?2 AND s.policy=?3
-             WHERE r.viewer_id=?1 ORDER BY r.rowid DESC",
+                "SELECT r.request,s.result,r.acknowledged,r.revision,r.found_acknowledged,r.arrived_at
+              FROM radar_requests r
+              LEFT JOIN radar_results s ON r.viewer_id=s.viewer_id AND r.title_key=s.title_key
+                 AND r.revision=s.revision AND r.generation=s.generation AND s.device_id=?2 AND s.policy=?3
+              WHERE r.viewer_id=?1 ORDER BY r.rowid DESC",
                 (viewer::current(), screen, policy),
             )
             .await?;
         let mut out = Vec::new();
         while let Some(row) = rows.next().await? {
             let request: Request = serde_json::from_str(&row.get::<String>(0)?)?;
-            let assessment = match row.get::<Option<String>>(1)? {
-                None => Assessment {
-                    summary: if screen.is_empty() {
-                        "Choose a TV to check compatibility"
-                    } else {
-                        "Waiting for a source check"
-                    }
-                    .into(),
-                    ..Default::default()
-                },
-                Some(s) => serde_json::from_str(&s)?,
+            let (assessment, actionable_found) = match row.get::<Option<String>>(1)? {
+                None => (
+                    Assessment {
+                        summary: if screen.is_empty() {
+                            "Choose a TV to check compatibility"
+                        } else {
+                            "Waiting for a source check"
+                        }
+                        .into(),
+                        ..Default::default()
+                    },
+                    false,
+                ),
+                Some(s) => {
+                    let stored: StoredAssessment = serde_json::from_str(&s)?;
+                    (stored.result, stored.actionable_found)
+                }
             };
+            let acknowledged = row.get::<Option<i64>>(2)? == Some(1);
+            let found_acknowledged = row.get::<Option<i64>>(4)? == Some(1);
+            let arrived = row.get::<Option<i64>>(5)?.unwrap_or(0) > 0;
             let newly_ready = assessment.state == State::Ready
                 && assessment.confidence >= min_confidence
-                && row.get::<Option<i64>>(2)? == Some(0);
+                && !acknowledged;
+            let newly_found = !newly_ready
+                && !acknowledged
+                && !found_acknowledged
+                && assessment.state == State::Found
+                && actionable_found;
             out.push(Entry {
                 request,
                 revision: row.get(3)?,
                 assessment,
                 newly_ready,
+                newly_found,
+                arrived,
             });
         }
         Ok(out)
@@ -454,32 +532,56 @@ impl VelvetDb {
         matching: Option<[Confidence; 3]>,
         sources: Sources,
     ) -> Result<bool> {
-        let conn = self.lock_write_conn().await?;
-        let count = conn
-            .execute(
-                "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result,generation)
-            SELECT viewer_id,title_key,revision,?4,?5,?6,generation FROM radar_requests
-            WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
-            ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
-                revision=excluded.revision,policy=excluded.policy,result=excluded.result,generation=excluded.generation",
-                (
-                    watch.viewer.as_str(),
-                    watch.key.as_str(),
-                    watch.revision.as_str(),
-                    screen,
-                    policy,
-                    serde_json::to_string(&StoredAssessment {
-                        result: result.clone(),
-                        matching,
-                        source_tags: sources.active,
-                        comparison_tags: sources.comparison,
-                        decoder_tags: sources.decoder,
-                    })?,
-                    watch.generation,
-                ),
-            )
-            .await?;
-        Ok(count == 1)
+        let actionable_found = sources.actionable_found && result.state == State::Found;
+        let mark_arrived = result.state == State::Ready || actionable_found;
+        let arrived_ts = if result.checked_at > 0 {
+            result.checked_at
+        } else {
+            chrono::Utc::now().timestamp()
+        };
+        let payload = serde_json::to_string(&StoredAssessment {
+            result: result.clone(),
+            matching,
+            source_tags: sources.active,
+            comparison_tags: sources.comparison,
+            decoder_tags: sources.decoder,
+            actionable_found,
+        })?;
+        self.write_tx("publish Radar assessment", async |conn| {
+            let count = conn
+                .execute(
+                    "INSERT INTO radar_results(viewer_id,title_key,revision,device_id,policy,result,generation)
+                SELECT viewer_id,title_key,revision,?4,?5,?6,generation FROM radar_requests
+                WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND generation=?7
+                ON CONFLICT(viewer_id,title_key,device_id) DO UPDATE SET
+                    revision=excluded.revision,policy=excluded.policy,result=excluded.result,generation=excluded.generation",
+                    (
+                        watch.viewer.as_str(),
+                        watch.key.as_str(),
+                        watch.revision.as_str(),
+                        screen,
+                        policy,
+                        payload.as_str(),
+                        watch.generation,
+                    ),
+                )
+                .await?;
+            if count == 1 && mark_arrived {
+                conn.execute(
+                    "UPDATE radar_requests SET arrived_at=?1
+                     WHERE viewer_id=?2 AND title_key=?3 AND revision=?4 AND arrived_at=0",
+                    (
+                        arrived_ts,
+                        watch.viewer.as_str(),
+                        watch.key.as_str(),
+                        watch.revision.as_str(),
+                    ),
+                )
+                .await?;
+            }
+            Ok(count == 1)
+        })
+        .await
     }
 
     /// Withdraw only the matching screen decisions. Missing decisions go
@@ -538,37 +640,102 @@ impl VelvetDb {
         policy: &str,
         min_confidence: Confidence,
     ) -> Result<bool> {
+        self.radar_dismiss_milestone(
+            id,
+            key,
+            revision,
+            screen,
+            policy,
+            min_confidence,
+            DismissMilestone::Any,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn radar_dismiss_milestone(
+        &self,
+        id: &str,
+        key: &str,
+        revision: &str,
+        screen: &str,
+        policy: &str,
+        min_confidence: Confidence,
+        milestone: DismissMilestone,
+    ) -> Result<bool> {
         let conn = self.lock_write_conn().await?;
         let now = chrono::Utc::now().timestamp();
         let allow_likely = min_confidence <= Confidence::Likely;
-        let sql = if allow_likely {
-            "UPDATE radar_requests SET acknowledged=1
-             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+        if milestone != DismissMilestone::Found {
+            let ready_sql = if allow_likely {
+                "UPDATE radar_requests SET acknowledged=1, found_acknowledged=1
+                 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+                 AND EXISTS (SELECT 1 FROM radar_results s
+                     WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
+                       AND s.generation=radar_requests.generation
+                       AND s.device_id=?4 AND s.policy=?5
+                       AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
+                       AND json_extract(s.result,'$.state')='ready'
+                       AND json_extract(s.result,'$.confidence') IN ('confirmed','likely'))"
+            } else {
+                "UPDATE radar_requests SET acknowledged=1, found_acknowledged=1
+                 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+                 AND EXISTS (SELECT 1 FROM radar_results s
+                     WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
+                       AND s.generation=radar_requests.generation
+                       AND s.device_id=?4 AND s.policy=?5
+                       AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
+                       AND json_extract(s.result,'$.state')='ready'
+                       AND json_extract(s.result,'$.confidence')='confirmed')"
+            };
+            let changed = conn
+                .execute(
+                    ready_sql,
+                    (id, key, revision, screen, policy, now - FRESH_SECS, now),
+                )
+                .await?;
+            if changed == 1 || milestone == DismissMilestone::Ready {
+                return Ok(changed == 1);
+            }
+        }
+        // Milestone dismiss for actionable "Source found" arrivals: sets only
+        // `found_acknowledged = 1`, leaving `acknowledged = 0` so a concurrent or
+        // later Ready upgrade still surfaces as a fresh `newly_ready` arrival.
+        // An explicit `Found` dismiss also succeeds if the same revision upgraded
+        // to a fresh `Ready` while the dismiss was in flight, without touching
+        // `acknowledged`. Legacy (`Any`) dismisses must never match an expired
+        // `Ready` row via this fallback.
+        let found_sql = if milestone == DismissMilestone::Found {
+            "UPDATE radar_requests SET found_acknowledged=1
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3
+               AND acknowledged=0 AND found_acknowledged=0
              AND EXISTS (SELECT 1 FROM radar_results s
                  WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
                    AND s.generation=radar_requests.generation
                    AND s.device_id=?4 AND s.policy=?5
-                   AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
-                   AND json_extract(s.result,'$.state')='ready'
-                   AND json_extract(s.result,'$.confidence') IN ('confirmed','likely'))"
+                   AND ((json_extract(s.result,'$.state')='found'
+                         AND json_extract(s.result,'$.actionable_found')=1)
+                        OR (json_extract(s.result,'$.state')='ready'
+                            AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7)))"
         } else {
-            "UPDATE radar_requests SET acknowledged=1
-             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0
+            "UPDATE radar_requests SET found_acknowledged=1
+             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3
+               AND acknowledged=0 AND found_acknowledged=0
              AND EXISTS (SELECT 1 FROM radar_results s
                  WHERE s.viewer_id=?1 AND s.title_key=?2 AND s.revision=?3
                    AND s.generation=radar_requests.generation
                    AND s.device_id=?4 AND s.policy=?5
-                   AND json_extract(s.result,'$.checked_at') BETWEEN ?6 AND ?7
-                   AND json_extract(s.result,'$.state')='ready'
-                   AND json_extract(s.result,'$.confidence')='confirmed')"
+                   AND json_extract(s.result,'$.state')='found'
+                   AND json_extract(s.result,'$.actionable_found')=1
+                   AND (?6 <= ?7))"
         };
-        let changed = conn
+        let found_changed = conn
             .execute(
-                sql,
+                found_sql,
                 (id, key, revision, screen, policy, now - FRESH_SECS, now),
             )
             .await?;
-        Ok(changed == 1)
+        Ok(found_changed == 1)
     }
 
     /// Capture a play's eligibility on its first accepted progress. A
@@ -596,7 +763,7 @@ impl VelvetDb {
         let conn = self.lock_conn().await?;
         let allow_likely = min_confidence <= Confidence::Likely;
         let sql = if allow_likely {
-            "SELECT r.revision,r.request,s.result FROM radar_requests r
+            "SELECT r.revision,r.request,s.result,0 AS found_only FROM radar_requests r
              JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
                 AND s.revision=r.revision
              WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.acknowledged=0
@@ -605,7 +772,7 @@ impl VelvetDb {
                AND json_extract(s.result,'$.checked_at')>=?3
              ORDER BY s.generation DESC LIMIT 1"
         } else {
-            "SELECT r.revision,r.request,s.result FROM radar_requests r
+            "SELECT r.revision,r.request,s.result,0 AS found_only FROM radar_requests r
              JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
                 AND s.revision=r.revision
              WHERE r.viewer_id=?1 AND r.title_key=?2 AND r.acknowledged=0
@@ -617,7 +784,33 @@ impl VelvetDb {
         let mut rows = conn
             .query(sql, (id.as_str(), key.as_str(), fresh_after))
             .await?;
-        let Some(row) = rows.next().await? else {
+        let row = match rows.next().await? {
+            Some(row) => Some((row, false)),
+            None => {
+                drop(rows);
+                // Found arrivals are not gated on the 7h Ready freshness window
+                // (non-Ready monitors recheck every 6h-24h, and `newly_found` /
+                // Found dismiss do not expire after 7h either). Allow matching
+                // even after `found_acknowledged=1` (e.g. silent dismiss on
+                // opening Detail) so sustained playback still sets
+                // `acknowledged=1` and prevents a later Ready re-announcement.
+                let mut found_rows = conn
+                    .query(
+                        "SELECT r.revision,r.request,s.result FROM radar_requests r
+                         JOIN radar_results s ON s.viewer_id=r.viewer_id AND s.title_key=r.title_key
+                            AND s.revision=r.revision AND s.generation=r.generation
+                         WHERE r.viewer_id=?1 AND r.title_key=?2
+                           AND r.acknowledged=0
+                           AND json_extract(s.result,'$.state')='found'
+                           AND json_extract(s.result,'$.actionable_found')=1
+                         ORDER BY s.generation DESC LIMIT 1",
+                        (id.as_str(), key.as_str()),
+                    )
+                    .await?;
+                found_rows.next().await?.map(|r| (r, true))
+            }
+        };
+        let Some((row, _found_only)) = row else {
             return Ok(None);
         };
         let req: Request = serde_json::from_str(&row.get::<String>(1)?)?;
@@ -655,8 +848,9 @@ impl VelvetDb {
         let conn = self.lock_write_conn().await?;
         let changed = conn
             .execute(
-                "UPDATE radar_requests SET acknowledged=1
-             WHERE viewer_id=?1 AND title_key=?2 AND revision=?3 AND acknowledged=0",
+                "UPDATE radar_requests SET acknowledged=1, found_acknowledged=1
+                 WHERE viewer_id=?1 AND title_key=?2 AND revision=?3
+                   AND (acknowledged=0 OR found_acknowledged=0)",
                 (
                     arrival.viewer.as_str(),
                     arrival.key.as_str(),
@@ -1292,6 +1486,341 @@ mod tests {
         );
         assert!(db.radar_entries("living", "en").await.unwrap().is_empty());
         drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn source_found_milestone_dismissal_preserves_later_ready_arrival_and_durable_arrived() {
+        let root = std::env::temp_dir().join(format!("velvet-found-{}", uuid::Uuid::new_v4()));
+        let path = root.join("test.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let request = Request {
+            media_id: "movie:777".into(),
+            kind: MediaKind::Movie,
+            title: "Signal".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (key, _) = db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        let job = db.radar_due(0, 1).await.unwrap().remove(0);
+
+        let now = chrono::Utc::now().timestamp();
+        let found = Assessment {
+            state: State::Found,
+            confidence: Confidence::Unknown,
+            found: 1,
+            total: 1,
+            checked_at: now,
+            summary: "Copy found on Premiumize · Choose Source to play".into(),
+        };
+        assert!(
+            db.radar_publish_with_sources(
+                &job,
+                "tv",
+                "en",
+                &found,
+                None,
+                Sources {
+                    actionable_found: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        );
+        let entry = &db.radar_entries("tv", "en").await.unwrap()[0];
+        assert!(entry.newly_found);
+        assert!(!entry.newly_ready);
+        assert!(entry.arrived);
+        // Even on an unrelated screen (or empty screen), `arrived` stays durable.
+        let no_screen = &db.radar_entries("", "en").await.unwrap()[0];
+        assert!(no_screen.arrived);
+        assert!(!no_screen.newly_found);
+
+        // Dismissing the Found milestone clears `newly_found` without suppressing a later Ready.
+        assert!(
+            db.radar_dismiss_with_confidence(
+                &job.viewer,
+                &key,
+                &job.revision,
+                "tv",
+                "en",
+                Confidence::Likely,
+            )
+            .await
+            .unwrap()
+        );
+        let after_dismiss = &db.radar_entries("tv", "en").await.unwrap()[0];
+        assert!(!after_dismiss.newly_found);
+        assert!(!after_dismiss.newly_ready);
+        assert!(after_dismiss.arrived);
+
+        // A later Ready upgrade still surfaces as `newly_ready`.
+        let ready = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            found: 1,
+            total: 1,
+            checked_at: now,
+            summary: "1080p copy · Confirmed for this TV.".into(),
+        };
+        assert!(
+            db.radar_publish(&job, "tv", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        let upgraded = &db.radar_entries("tv", "en").await.unwrap()[0];
+        assert!(upgraded.newly_ready);
+        assert!(!upgraded.newly_found);
+        assert!(upgraded.arrived);
+
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn found_dismiss_racing_ready_upgrade_on_same_revision_preserves_newly_ready() {
+        let root = std::env::temp_dir().join(format!("velvet-race-{}", uuid::Uuid::new_v4()));
+        let path = root.join("test.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let request = Request {
+            media_id: "movie:888".into(),
+            kind: MediaKind::Movie,
+            title: "Race".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (key, _) = db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        let job = db.radar_due(0, 1).await.unwrap().remove(0);
+        let now = chrono::Utc::now().timestamp();
+        let found = Assessment {
+            state: State::Found,
+            confidence: Confidence::Unknown,
+            found: 1,
+            total: 1,
+            checked_at: now,
+            summary: "Copy found on Premiumize".into(),
+        };
+        assert!(
+            db.radar_publish_with_sources(
+                &job,
+                "tv",
+                "en",
+                &found,
+                None,
+                Sources {
+                    actionable_found: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+        );
+        // Worker upgrades the SAME revision to Ready before the client's Found dismiss arrives.
+        let ready = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            found: 1,
+            total: 1,
+            checked_at: now,
+            summary: "1080p copy · Confirmed for this TV.".into(),
+        };
+        assert!(
+            db.radar_publish(&job, "tv", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        // Client sends Found milestone dismiss for that exact revision.
+        assert!(
+            db.radar_dismiss_milestone(
+                &job.viewer,
+                &key,
+                &job.revision,
+                "tv",
+                "en",
+                Confidence::Likely,
+                DismissMilestone::Found,
+            )
+            .await
+            .unwrap()
+        );
+        // Ready arrival MUST still be unread (`newly_ready == true`).
+        let entry = &db.radar_entries("tv", "en").await.unwrap()[0];
+        assert!(entry.newly_ready);
+        assert!(!entry.newly_found);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn migrate_backfills_arrived_at_for_pre_existing_ready_monitors() {
+        let root = std::env::temp_dir().join(format!("velvet-mig-{}", uuid::Uuid::new_v4()));
+        let path = root.join("test.db");
+        let db = VelvetDb::open(&path).await.unwrap();
+        let request = Request {
+            media_id: "movie:999".into(),
+            kind: MediaKind::Movie,
+            title: "Legacy Ready".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (key, _) = db
+            .set_saved(&request.media_id, request.kind, &request.title, None, true)
+            .await
+            .unwrap();
+        assert!(db.monitor_title(&key, &request).await.unwrap());
+        let job = db.radar_due(0, 1).await.unwrap().remove(0);
+        let ready = Assessment {
+            state: State::Ready,
+            confidence: Confidence::Confirmed,
+            found: 1,
+            total: 1,
+            checked_at: 1_700_000_000,
+            summary: "Ready".into(),
+        };
+        assert!(
+            db.radar_publish(&job, "tv", "en", &ready, None)
+                .await
+                .unwrap()
+        );
+        // Simulate an intact pre-upgrade 0x5609 database: drop the two new
+        // columns and stamp user_version with 0x5609 plus the live schema cookie
+        // so the fast path would skip migration unless SCHEMA_EPOCH bumped.
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute_batch(
+                "ALTER TABLE radar_requests DROP COLUMN found_acknowledged;
+                 ALTER TABLE radar_requests DROP COLUMN arrived_at;",
+            )
+            .await
+            .unwrap();
+            let mut cookie_rows = conn.query("PRAGMA schema_version", ()).await.unwrap();
+            let cookie: i64 = cookie_rows.next().await.unwrap().unwrap().get(0).unwrap();
+            drop(cookie_rows);
+            let old_stamp = (0x5609_i64 << 16) | (cookie & 0xFFFF);
+            conn.execute(format!("PRAGMA user_version = {old_stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let reopened = VelvetDb::open(&path).await.unwrap();
+        let entry = &reopened.radar_entries("tv", "en").await.unwrap()[0];
+        assert!(
+            entry.arrived,
+            "0x5609 -> 0x560A migration must backfill arrived_at from existing Ready results"
+        );
+        // Verify a Found arrival checked more than 7 hours ago is still captured
+        // on play so sustained playback clears it reliably.
+        let found_req = Request {
+            media_id: "movie:998".into(),
+            kind: MediaKind::Movie,
+            title: "Older Found".into(),
+            mode: Mode::Copy,
+            work_id: None,
+            season: None,
+            episode: None,
+        };
+        let (fkey, _) = reopened
+            .set_saved(
+                &found_req.media_id,
+                found_req.kind,
+                &found_req.title,
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(reopened.monitor_title(&fkey, &found_req).await.unwrap());
+        let fjob = reopened
+            .radar_due(0, 16)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|m| m.key == fkey)
+            .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let old_found = Assessment {
+            state: State::Found,
+            confidence: Confidence::Unknown,
+            found: 1,
+            total: 1,
+            checked_at: now - 10 * 3600,
+            summary: "Copy found on Premiumize · Audio and picture checked when you play.".into(),
+        };
+        assert!(
+            reopened
+                .radar_publish_with_sources(
+                    &fjob,
+                    "tv",
+                    "en",
+                    &old_found,
+                    None,
+                    Sources {
+                        actionable_found: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap()
+        );
+        // Even after opening Detail silently dismisses `found_acknowledged`,
+        // sustained playback must still capture the arrival and set `acknowledged=1`
+        // so a later Ready upgrade never re-announces an already-watched title.
+        assert!(
+            reopened
+                .radar_dismiss_milestone(
+                    &fjob.viewer,
+                    &fkey,
+                    &fjob.revision,
+                    "tv",
+                    "en",
+                    Confidence::Confirmed,
+                    DismissMilestone::Found,
+                )
+                .await
+                .unwrap()
+        );
+        let progress = WatchProgress {
+            media_id: "movie:998".into(),
+            kind: MediaKind::Movie,
+            title: "Older Found".into(),
+            season: None,
+            episode: None,
+            position_secs: 45.0,
+            duration_secs: Some(3600.0),
+            percent: 1.2,
+            watched: false,
+            last_played: chrono::Utc::now(),
+        };
+        let arrival = reopened
+            .radar_play_arrival_with_confidence(&progress, now - 7 * 3600, Confidence::Confirmed)
+            .await
+            .unwrap();
+        assert!(
+            arrival.is_some(),
+            "Found arrival older than 7h must still be acknowledged on play"
+        );
+        assert!(
+            reopened
+                .radar_acknowledge_play(&arrival.unwrap())
+                .await
+                .unwrap()
+        );
+        drop(reopened);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

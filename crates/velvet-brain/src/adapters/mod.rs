@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use axum::extract::rejection::JsonRejection;
@@ -439,6 +439,12 @@ pub struct AdaptersService {
     sync_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     publish_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_receipts: Mutex<HashMap<String, AdapterSyncReceipt>>,
+    /// Per-adapter/revision WebDAV probe failure backoff (24h TTL, bounded) so
+    /// failing or unparseable files cannot starve the rest of the library.
+    webdav_probe_backoff: Mutex<HashMap<(String, String), Instant>>,
+    /// Per-adapter rotating cursor over unprobed WebDAV files so repeated syncs
+    /// make forward progress even across backoff TTL expirations.
+    webdav_probe_cursor: Mutex<HashMap<String, usize>>,
     scrobble_tx: RwLock<Option<mpsc::Sender<ScrobbleEvent>>>,
 }
 
@@ -513,6 +519,8 @@ impl AdaptersService {
             sync_slots: Mutex::new(HashMap::new()),
             publish_locks: Mutex::new(HashMap::new()),
             sync_receipts: Mutex::new(HashMap::new()),
+            webdav_probe_backoff: Mutex::new(HashMap::new()),
+            webdav_probe_cursor: Mutex::new(HashMap::new()),
             scrobble_tx: RwLock::new(None),
         });
         service.replace_configs(initial);
@@ -527,6 +535,17 @@ impl AdaptersService {
 
     fn alloc_generation(&self) -> u64 {
         self.next_generation.fetch_add(1, Ordering::AcqRel)
+    }
+
+    fn purge_webdav_backoff(&self, adapter_id: &str) {
+        self.webdav_probe_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(id, _), _| id != adapter_id);
+        self.webdav_probe_cursor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(adapter_id);
     }
 
     /// Update active runtime map on startup or `secrets.toml` reload.
@@ -548,6 +567,7 @@ impl AdaptersService {
                     existing.clone()
                 } else {
                     self.byte_truth.purge_adapter(id);
+                    self.purge_webdav_backoff(id);
                     Arc::new(AdapterRuntime {
                         secret: secret.clone(),
                         fingerprint: fp,
@@ -572,6 +592,7 @@ impl AdaptersService {
         for old_id in map.keys() {
             if !next.contains_key(old_id) {
                 self.byte_truth.purge_adapter(old_id);
+                self.purge_webdav_backoff(old_id);
                 scope_changed.push(old_id.clone());
             }
         }
