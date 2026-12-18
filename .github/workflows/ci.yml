@@ -5,6 +5,14 @@
 # single-lane runs, or perf gates. Run `./scripts/verify.sh` locally for fast iteration
 # (`--tier1`, `--tier2`, `--cross`, `--perf`).
 #
+# Automatic native runners (pull requests only; pushes to `master` stay on Linux):
+#   Windows + macOS -> any non-Markdown change under crates/, wit/, web-remote/, testdata/,
+#                      .cargo/, .github/actions/, or Cargo.toml, Cargo.lock,
+#                      rust-toolchain.toml, .github/workflows/ci.yml.
+#   Windows only    -> site/src/install-ps1.ts, site/src/index.ts, site/test/routes.test.ts
+#                      (PowerShell 5.1/7 installer tests).
+#   Both also run when the PR diff base is unavailable.
+#
 # Dispatch modes:
 #   tier=tier1, lane=default  -> Fast Linux lanes (contracts+site, rust+wasm, zig, android).
 #                                Skips 2x Windows and 10x macOS runners unless requested.
@@ -144,7 +152,7 @@ jobs:
             changed=""
             if [[ "$EVENT_NAME" == "pull_request" ]]; then
               if git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
-                changed="$(git diff --name-only HEAD^1 HEAD)"
+                changed="$(git diff --no-renames --name-only HEAD^1 HEAD)"
               else
                 full_fallback=1
               fi
@@ -154,7 +162,7 @@ jobs:
                   git fetch --no-tags --depth=1 origin "$BEFORE_SHA" >/dev/null 2>&1 || true
                 fi
                 if git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
-                  changed="$(git diff --name-only "$BEFORE_SHA" "$HEAD_SHA")"
+                  changed="$(git diff --no-renames --name-only "$BEFORE_SHA" "$HEAD_SHA")"
                 else
                   full_fallback=1
                 fi
@@ -168,6 +176,10 @@ jobs:
             if [[ "$full_fallback" == "1" ]]; then
               echo "Diff base unavailable; enabling all Tier 1 lanes."
               run_rust=true
+              if [[ "$EVENT_NAME" == "pull_request" ]]; then
+                run_windows=true
+                run_macos=true
+              fi
               run_zig=true
               run_android=true
             else
@@ -177,6 +189,17 @@ jobs:
                 [[ -z "$f" ]] && continue
                 # Pure documentation files are validated by contracts-and-web only.
                 [[ "$f" == *.md ]] && continue
+                # PRs use native runners for inputs the Windows and macOS lanes build or test.
+                if [[ "$EVENT_NAME" == "pull_request" ]]; then
+                  if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|web-remote/|testdata/|\.github/(workflows/ci\.yml$|actions/)) ]]; then
+                    run_windows=true
+                    run_macos=true
+                  fi
+                  # The Windows lane also runs the PowerShell 5.1/7 installer tests.
+                  if [[ "$f" =~ ^site/(src/install-ps1\.ts|src/index\.ts|test/routes\.test\.ts)$ ]]; then
+                    run_windows=true
+                  fi
+                fi
                 if [[ "$f" =~ ^(crates/|Cargo\.(toml|lock)$|\.cargo/|rust-toolchain\.toml$|wit/|plugins/|web-remote/|testdata/|assets/|\.github/(workflows/ci\.yml|actions/)) ]]; then
                   run_rust=true
                 fi

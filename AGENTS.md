@@ -48,6 +48,17 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 
 ## Verification
 
+### Hands & Eyes
+
+| What to verify | Where to start |
+| --- | --- |
+| TV interaction | Build with `(cd client-tv/engine && zig build)`, then run `client-tv/engine/zig-out/bin/velvet-sim --mcp` over stdio (or `--ndjson`) for scripted input and snapshots. |
+| D-pad regressions | Inspect [recorded journeys](client-tv/engine/src/dpad_journeys.json) and replay them with `(cd client-tv/engine && zig build test)`. |
+| Physical TVs | Read [hardware verification](docs/HARDWARE-VERIFICATION.md) before using `python3 scripts/tv-qa-matrix.py --help`. The matrix defaults to read-only. |
+| Platform-specific Rust | `./scripts/verify.sh --cross` runs Clippy for installed rustup targets `x86_64-pc-windows-gnu` and `aarch64-apple-darwin`; it requires `zig` on `PATH` to cross-compile the C code in `turso` and `velvet-ranker`. Native CI runs Windows MSVC and macOS tests. |
+
+### Local checks
+
 Run checks unpiped and check exit codes directly:
 
 ```bash
@@ -60,9 +71,8 @@ Run checks unpiped and check exit codes directly:
 # A single layer: ./scripts/verify.sh --lane <contracts|rust|zig|site|android>
 ./scripts/verify.sh --lane rust
 
-# Companion plugins, cross-target Clippy (Windows/macOS), or release perf gates
+# Companion plugins or release perf gates
 ./scripts/verify.sh --provider-pack
-./scripts/verify.sh --cross
 ./scripts/verify.sh --perf
 ```
 
@@ -78,7 +88,7 @@ node --test web-remote/app.test.mjs
 (cd site && npm ci && npm run typecheck && npm test)
 ```
 
-[.github/workflows/ci.yml](.github/workflows/ci.yml) runs automatically on pushes to `master` and pull requests with path-scoped Tier 1 lanes (always running contracts/site, and running full Rust+MoonBit, Zig+webOS, and full Android Robolectric when affected paths change), and also supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
+[.github/workflows/ci.yml](.github/workflows/ci.yml) runs automatically on pushes to `master` and pull requests with path-scoped Tier 1 lanes (always running contracts/site, and running full Rust+MoonBit, Zig+webOS, and full Android Robolectric when affected paths change). PRs that change non-Markdown files under `crates/`, `wit/`, `web-remote/`, `testdata/`, `.cargo/`, or `.github/actions/`, or change `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or `.github/workflows/ci.yml`, also run native Windows MSVC and macOS arm64 Clippy and tests. PRs that change the PowerShell installer sources or route tests (`site/src/install-ps1.ts`, `site/src/index.ts`, `site/test/routes.test.ts`) also run the Windows lane. CI supports manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
 
 ## Further reading
 

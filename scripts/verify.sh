@@ -7,8 +7,10 @@
 #   ./scripts/verify.sh --tier2   Full pre-merge verification (includes MoonBit
 #                                 plugin build + strict Wasm host tests,
 #                                 full Android Robolectric, Android ABI + nm -D)
-#   ./scripts/verify.sh --cross   Cross-target Clippy for Windows & macOS locally
-#                                 (requires rustup targets + zig cc)
+#   ./scripts/verify.sh --cross   Clippy for installed rustup targets (Windows GNU,
+#                                 macOS arm64). Requires `zig` on PATH to
+#                                 cross-compile turso/velvet-ranker C code.
+#                                 Native CI covers Windows MSVC and runs OS tests.
 #   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
 #                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
 #   ./scripts/verify.sh --lane <contracts|rust|zig|site|android>  Run one tier 1 layer
@@ -192,7 +194,7 @@ WRAP
         export PATH="$xcc/win-tools:$PATH"
       fi
       cargo clippy --locked --target x86_64-pc-windows-gnu \
-        -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins --all-targets -- -D warnings
+        -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins -p velvet-ranker --all-targets -- -D warnings
     )
     ran=1
   else
@@ -207,7 +209,7 @@ WRAP
         export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-$xcc/mac-arm-cc}"
       fi
       cargo clippy --locked --target aarch64-apple-darwin \
-        -p velvet-brain -p velvet-mcp --all-targets -- -D warnings
+        -p velvet-brain -p velvet-mcp -p velvet-artwork --all-targets -- -D warnings
     )
     ran=1
   else

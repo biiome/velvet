@@ -918,6 +918,21 @@ def check_linux_abi_and_packaging_contract() -> None:
     print(f"  [ok] Linux glibc {glibc_floor} floor, canonical tag regex parity, Homebrew/Scoop tap guards, and packaging manifest parity verified")
 
 
+def check_claude_denies() -> None:
+    # `.claude/settings.json` Read() denies are a case-sensitive agent guardrail that
+    # complements, not replaces, the case-insensitive tracked-file gate in
+    # scripts/check-hygiene.sh. Both share the hygiene basename globs printed below.
+    globs = subprocess.check_output(
+        ["bash", "scripts/check-hygiene.sh", "--print-globs"], cwd=ROOT, text=True,
+    ).splitlines()
+    settings = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
+    required = {f"Read({prefix}**/{glob})" for prefix in ("//", "") for glob in globs}
+    missing = required.difference(settings["permissions"]["deny"])
+    if not required or missing:
+        raise AssertionError(f"Sync .claude/settings.json with hygiene globs. Missing {sorted(missing)}")
+    print("  [ok] Claude denies cover repository hygiene globs")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, API 28 TLS gate, arm64 16 KiB LOAD alignment)")
@@ -929,6 +944,7 @@ def main() -> int:
         check_jni_parity([pathlib.Path(p) for p in args.so])
         return 0
     check_jni_parity([pathlib.Path(p) for p in args.so])
+    check_claude_denies()
     check_enum_parity()
     check_caption_enum_parity()
     check_art_container_parity()
