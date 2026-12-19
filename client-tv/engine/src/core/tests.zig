@@ -4393,8 +4393,11 @@ test "skip segments: manual pill guard, 3-decimal seek, snap protection, back di
     try std.testing.expect(app.seg_pill_tween.open);
     try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
 
-    // 8s auto-retire activates 0.6s Back guard so a late Back never stops playback
+    // Pill stays open past the old 8s window, then 16s auto-retire activates 0.6s Back guard so a late Back never stops playback
     for (0..82) |_| app.update(0.1);
+    try std.testing.expect(app.seg_pill_tween.open);
+    try std.testing.expectEqual(types.FocusZone.playback_skip_segment, app.focus_zone);
+    for (0..80) |_| app.update(0.1);
     try std.testing.expect(!app.seg_pill_tween.open);
     try std.testing.expect(app.seg_back_retire_guard_secs > 0.0);
     try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
@@ -4402,7 +4405,7 @@ test "skip segments: manual pill guard, 3-decimal seek, snap protection, back di
     app.onDpad(.back); // swallowed by post-retire guard!
     try std.testing.expect(app.playback.active);
 
-    // Stale playback_id or offer_id is rejected; matching offer_id skips even after 8s TV auto-retire
+    // Stale playback_id or offer_id is rejected; matching offer_id skips even after 16s TV auto-retire
     try std.testing.expect(!app.triggerRemoteSkipSegment("pb-wrong", "seg:intro:90000:180000"));
     try std.testing.expect(!app.triggerRemoteSkipSegment("pb-77-a", "seg:recap:0:35000"));
     try std.testing.expect(app.triggerRemoteSkipSegment("pb-77-a", "seg:intro:90000:180000"));
