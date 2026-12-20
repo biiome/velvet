@@ -41,6 +41,7 @@ LEAD DYE — VELVET OXBLOOD                2AM OLED DARK-ROOM GROUND
   #24070D  Deep Deboss       recessed     #F2EFEA  Warm Ivory        primary ink
   #F5EFEA  Warm Ivory Ink    12.1:1 AAA   #B8B1A7  Stone             secondary
   #DEC6CA  Muted Rose Ivory  secondary    #888178  Pewter            tertiary
+                                          #E9DABB  Quiet Champagne   focus · scrub lamp
 
 FILM-ADAPTIVE SWATCH BOOK (5 OKLCH-BALANCED DYES)
   Oxblood #5C1420 (lead/idle) · Bottle Green #245940 · Warm Ochre #8F5614
@@ -127,7 +128,7 @@ Velvet Oxblood is the default brand, website, icon, and resting `/remote` uphols
 
 | Plane | Value | Role |
 | :--- | :--- | :--- |
-| Oxblood Sheen | `#7A1E2E` | Diagonal with-nap highlight, scrub fill, active hairline catch |
+| Oxblood Sheen | `#7A1E2E` | Diagonal with-nap highlight, felt sheen bloom, active hairline catch |
 | **Velvet Oxblood** | `#5C1420` | Lead with-nap upholstery dye, primary brand & tactile control fill |
 | Smoked Bordeaux | `#3D0C15` | Against-nap shadow plane, brushed card depth, focused row ground |
 | Deep Deboss | `#24070D` | Debossed `velvet` supergraphics & grounded shadow |
@@ -277,7 +278,7 @@ From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 | Material | Recipe | Where |
 | :--- | :--- | :--- |
 | **Obsidian canvas** | `#0A0908`, opaque | Every screen ground |
-| **Pressed wool felt** | Calibrated matte short-pile wool micro-grain modulating strictly between each dye's own `deep` trough and `sheen` crest (zero white static) plus a whisper top-bevel catch (`#E9DABB` at ~5.5%): procedural pixel-space GLES 3.0 in `SDF_RECT_FRAG_SRC`, seamless `96×96` `soft-light` tile (`--felt-wool-tile`) on Web Remote & webOS | TV `focusedButtonPill()` / `lamp()`, Web Remote `.velvet-pad` & primary pills, webOS focused controls |
+| **Pressed wool felt** | Calibrated pressed-Merino wool fiber relief with Sony Charlie microfiber grazing sheen and dye-locked wine-black subsurface pores (`deep` trough → `sheen` crest, zero plastic 1px bevels): 256×256 curved-Merino normal/height/AO atlas + rolled cushion GLES 3.0 in `SDF_RECT_FRAG_SRC`, shared-context WebGL2 + dark-room combable GPU nap buffer on Site (`felt.js`) and Web Remote `#velvet-pad` (`web-remote/felt.js`), and pre-baked `96×96` curved-Merino `soft-light` CSS tile (`--felt-wool-tile`) on LG webOS & non-WebGL fallbacks | TV `focusedButtonPill()` / `lamp()`, Web Remote `.velvet-pad`, Site CTAs & Install pad, webOS focused controls |
 | **Smoked-espresso glass** | Cached GPU backdrop blur behind the panel, tinted `rgba(14,12,10,0.84)`, crisp 1px right hairline, 56px cast shadow onto content | TV slide drawer (`450px`) |
 | **Modal plate** | Screen dim `rgba(10,9,8,0.84)`, plate `rgba(24,19,16,0.96)` | Pairing modal, source picker |
 | **Settings canvas** | Pure Mineral Obsidian `#0A0908` + whisper-quiet overhead Oxblood sheen throw (`0.042`), `1px` drafting hairlines (`rgba(242,239,234,0.08)`), unboxed resting rows & open inspector | Settings (`BackdropMode.monolith`) |
@@ -324,12 +325,13 @@ Focus is the brand's main interaction moment. Every focused element is unambiguo
 and it is never neon.
 
 - **The lamp** (`ui.zig` `lamp()`): dyed Against-Nap row fill (`mix(against, with, 0.35)` top →
-  `against` bottom at α0.92), a **crisp 2px Warm Ivory (`#F2EFEA`) inset ring**, and a dyed sheen
+  `against` bottom at α0.92), a **crisp 2px Quiet Champagne (`#E9DABB`) inset ring**, and a dyed sheen
   radial bloom (strength `0.16`). Primary text uses `dye.ink`; secondary text uses `dye.muted`.
   Used for drawer rows, settings rows, the source picker, episode rows, and the Projectionist Rail.
-- **Artwork halo** (card shader): a **3px Obsidian keyline** + **3px Warm Ivory (`#F2EFEA`) ring**
-  sitting outside the art, then a film-dyed `focus_dye.sheen` bloom (`α0.30`). Artwork overlays
-  (rings, card progress pills, Connection Wall origin dot) stay Warm Ivory or Obsidian — never dyed.
+- **Artwork halo** (card shader): a **3px Obsidian keyline** + **3px Quiet Champagne (`#E9DABB`) ring**
+  sitting outside the art, then a film-dyed `focus_dye.sheen` bloom (`α0.30`). Artwork progress pills
+  use Quiet Champagne (`#E9DABB`); watched checks and resting hairlines stay Warm Ivory (`#F2EFEA`)
+  over Obsidian — never dyed.
 - **Scale:** posters spring to **`1.06×`** and landscape cards to **`1.035×`**
   (`FOCUS_SCALE_TARGET` / `FOCUS_SCALE_LANDSCAPE`).
 - **Recession:** unfocused posters rest at **80% luminance** (`UNFOCUSED_DIM`), and art outside the
@@ -347,10 +349,11 @@ and it is never neon.
   Lights/Post-Episode Slate) adopt the active title's OKLCH-quantized dye (Velvet Oxblood, Bottle
   Green, Warm Ochre, Terracotta Rust, Deep Teal).
 - **Active vs focused:** active drawer/settings/rail items show an 8px `dye.line` dot; focused
-  rows get the lamp; focused tab underlines use Warm Ivory while active unfocused underlines use
-  `dye.line`.
-- **Web Remote:** `:focus-visible` gets a `2px` Warm Ivory (`#F2EFEA`) outline at `2px` offset. D-pad wedges
-  tint `color-mix(in srgb, var(--dye-sheen) 38%, transparent)` while pressed and `rgb(242 239 234 / 0.42)` on keyboard focus.
+  rows get the lamp; focused tab underlines use Quiet Champagne (`#E9DABB`) while active unfocused
+  underlines use `dye.line`.
+- **Web Remote:** `:focus-visible` gets a `2px` Quiet Champagne (`#E9DABB`, `--focus-ring: var(--lamp)`)
+  outline at `2px` offset. D-pad wedges tint `color-mix(in srgb, var(--dye-sheen) 38%, transparent)`
+  while pressed and `rgb(233 218 187 / 0.36)` on keyboard focus.
 
 ### 5.5 Motion language
 
@@ -420,7 +423,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
 - **Detail Connection Strip** at `x=750, y=880`, `1080px` wide, up to four slots in fixed order
   (director or creator, composer, studio, collection), split evenly with a 48px gap. Role in
   Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Plus Jakarta Sans SemiBold 30
-  (fitted down to 24), Stone at rest and Ivory with a 2px active `dye.line` underline when focused.
+  (fitted down to 24), Stone at rest and Ivory with a 2px Quiet Champagne (`#E9DABB`) underline when focused.
   Down from the bottom action row (or Right from the right column) enters slot 0; Up returns to
   the remembered action; Right from a lone button on an odd last row enters it too. Hint:
   `OK  See all films` (`See all titles` for series).
@@ -432,7 +435,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   2024`) on the grid, at most four segments with later ones dropped. The 6-column grid starts at
   `y=344` (`256×384`, pitch 424) with peekFade: its clip opens at `y=316`, clear of that line,
   leaving ~20px above the 1.06× focused poster's ring and bloom. The film you came from carries
-  an 8px Warm Ivory dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
+  an 8px Quiet Champagne (`#E9DABB`) dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
   Back hint names the trail (`Back  Dune: Part Two`, `Back  Denis Villeneuve`) and restores exact
   focus; Home collapses the trail.
 - **Search Entity Hops** sit under the search field: role in micro-caps over the name in
@@ -453,7 +456,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   spine entry when at least two entries have AniList scores. Keep TV scores free of provider names, badges, and
   color coding. Phone Remote Title Detail can add one Stone provenance word, as in
   `★ 8.6 · AniList`.
-- Show progress as slim bars (`4px`, Quiet Champagne `#E9DABB` lamplight filaments on OSD, start-time tracks, and countdowns) or radial rings. Show watched as a quiet check.
+- Show progress as slim bars (`3–4px`, Quiet Champagne `#E9DABB` lamplight filaments on card progress pills, detail watched bars, trailer & OSD scrub, start-time tracks, and countdowns) or radial rings. Show watched as a quiet Warm Ivory check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
   on Browse the left hint names where Back steps out to (`Back  A24` / `Back  HBO` /
@@ -532,7 +535,7 @@ what to do next.
   VectorDrawable (Notched Swatch + Fraunces Soft SemiBold `velvet`), and two Espresso `#131110` cards (radius `28`):
   **Brain** (Oxblood muted heading, status dots in sage or pewter, "Press OK to reconnect") and
   **Pair your phone** (80px JetBrains Mono code grouped `XXX XXX`). During playback it collapses to
-  a scrimmed OSD with an Oxblood `#C45C6C` scrub fill and Mono timecodes, or a small Espresso "Trailer" pill.
+  a scrimmed OSD with a Quiet Champagne `#E9DABB` scrub fill, Warm Ivory thumb, and Mono timecodes, or a small Espresso "Trailer" pill.
 - **Brain "remote unavailable" page** (`remote_fallback()` in `http.rs`): espresso card with an
   Oxblood muted eyebrow micro-caps (`Companion Remote`), the inline outlined Notched Swatch +
   `Fraunces` Soft SemiBold `velvet` lockup SVG, and the message in Stone. Test-locked colors.
@@ -629,13 +632,16 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 | Caption tokens and behavior | `CaptionConfig.kt`, `VelvetSubtitleView.kt`, `CaptionNormalizer.kt` |
 | TV fallback | `VelvetFallbackView.kt` |
 | Web Remote | `web-remote/index.html`, `styles.css`, `app.js`, `manifest.webmanifest` |
+| webOS TV & marketing site | `client-tv/webos/styles.css`, `site/public/assets/site.css` |
 | Brain fallback page and branding test | `crates/velvet-brain/src/http.rs` |
+| Cross-surface focus/lamp contract gate | `scripts/check-contracts.py` (`check_focus_lamp_parity`) |
 | Adaptive palette | `crates/velvet-artwork/src/lib.rs`, `crates/velvet-proto/src/lib.rs` |
 | Master brand art | `assets/brand/*.svg`, `assets/icon.svg` |
 
 **When you change brand-bearing code, run:**
 
 ```bash
+python3 scripts/check-contracts.py                                   # cross-surface Quiet Champagne parity
 cargo test -p velvet-brain web_remote_brand_and_font_assets_hold_velvet_v3_locks  # locked web/fallback tokens
 cargo test -p velvet-artwork                                         # adaptive palette + 4.5:1 floor
 (cd client-tv/engine && zig build test)                              # springs, reduced motion, text atlas

@@ -83,6 +83,8 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   const css = readFileSync(join(pub, "assets/site.css"), "utf8");
   const remoteCss = readFileSync(join(repo, "web-remote/styles.css"), "utf8");
   const js = readFileSync(join(pub, "assets/site.js"), "utf8");
+  const feltJs = readFileSync(join(pub, "assets/felt.js"), "utf8");
+  const showcaseJs = readFileSync(join(pub, "assets/showcase.js"), "utf8");
   const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
 
   // Velvet v3 Nap × Oxblood: canonical 5-dye tokens stay in parity with web-remote/styles.css.
@@ -103,13 +105,18 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   // Retired v1 burgundy / iris and pure #fff remain banned (Quiet Champagne #E9DABB is the approved lamp token).
   assert.ok(!/#(?:4e121d|22080d|836ee5|8f7df0|ffffff)\b|#fff(?![0-9a-f])/i.test(cssNoComments), "no retired v1 hexes or pure white");
   assert.ok(!/@import|https?:\/\//i.test(cssNoComments), "no remote stylesheets or fonts");
-  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks");
+  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks in site.js");
+  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(feltJs), "no script-injection sinks in felt.js");
+  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(showcaseJs), "no script-injection sinks in showcase.js");
 });
 
 test("every image candidate a page offers exists on disk", async () => {
   const html = await (await createApp().request("/")).text();
-  const candidates = [...html.matchAll(/ (?:data-)?srcset="([^"]+)"/g)].flatMap((match) => match[1]!.split(",").map((entry) => entry.trim().split(/\s+/)[0]!));
-  assert.ok(candidates.length >= 10, "found the srcset candidates");
+  const srcsets = [...html.matchAll(/ (?:data-)?srcset="([^"]+)"/g)].flatMap((match) => match[1]!.split(",").map((entry) => entry.trim().split(/\s+/)[0]!));
+  // The stage's posters, backdrops, and phone are sized for their slot and offered as plain `src`.
+  const sources = [...html.matchAll(/<img\b[^>]* src="([^"]+)"/g)].map((match) => match[1]!);
+  assert.ok(sources.length >= 13, "found the stage's six posters, six backdrops, and the phone");
+  const candidates = [...sources, ...srcsets];
   for (const url of candidates) assert.ok(existsSync(join(pub, url.replace(/[?#].*$/, ""))), `${url} is offered but missing`);
   // The phone-width copies exist to be small: each one has to beat its master by a wide margin.
   for (const name of ["browse", "source-picker", "detail-trailer", "playback-osd", "settings-subtitles"]) {
