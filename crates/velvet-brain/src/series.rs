@@ -1617,6 +1617,15 @@ pub(crate) async fn tmdb_show_raw(state: &BrainState, tmdb_id: u64) -> Result<St
     .await
 }
 
+/// Earliest TMDb Digital/Physical and Theatrical release dates for a movie.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TmdbMovieReleaseWindow {
+    /// Earliest TMDb Digital (type 4) or Physical (type 5) release date.
+    pub digital_or_physical: Option<chrono::NaiveDate>,
+    /// Earliest TMDb Premiere (type 1), Limited Theatrical (type 2), or Theatrical (type 3) date.
+    pub theatrical: Option<chrono::NaiveDate>,
+}
+
 /// Earliest TMDb Digital (type 4) or Physical (type 5) release date for a movie.
 /// Uses `brain_kv` cache; when `local_only` is true, never issues a network call.
 pub(crate) async fn tmdb_movie_digital_release(
@@ -1624,6 +1633,18 @@ pub(crate) async fn tmdb_movie_digital_release(
     tmdb_id: u64,
     local_only: bool,
 ) -> Option<chrono::NaiveDate> {
+    tmdb_movie_release_window(state, tmdb_id, local_only)
+        .await
+        .and_then(|w| w.digital_or_physical)
+}
+
+/// Earliest TMDb Digital/Physical and Theatrical dates for a movie.
+/// Uses `brain_kv` cache; when `local_only` is true, never issues a network call.
+pub(crate) async fn tmdb_movie_release_window(
+    state: &BrainState,
+    tmdb_id: u64,
+    local_only: bool,
+) -> Option<TmdbMovieReleaseWindow> {
     let key = format!("tmdb:movie:{tmdb_id}:release_dates");
     let raw = if local_only {
         state.db.kv_get(&key).await.ok().flatten()?
@@ -1645,22 +1666,27 @@ pub(crate) async fn tmdb_movie_digital_release(
         .await
         .ok()?
     };
-    parse_tmdb_digital_release(&raw)
+    Some(parse_tmdb_release_window(&raw))
 }
 
 fn parse_tmdb_digital_release(raw: &str) -> Option<chrono::NaiveDate> {
-    let v: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let results = v.get("results")?.as_array()?;
-    let mut earliest: Option<chrono::NaiveDate> = None;
+    parse_tmdb_release_window(raw).digital_or_physical
+}
+
+fn parse_tmdb_release_window(raw: &str) -> TmdbMovieReleaseWindow {
+    let mut window = TmdbMovieReleaseWindow::default();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return window;
+    };
+    let Some(results) = v.get("results").and_then(|r| r.as_array()) else {
+        return window;
+    };
     for country in results {
         let Some(entries) = country.get("release_dates").and_then(|r| r.as_array()) else {
             continue;
         };
         for entry in entries {
             let kind = entry.get("type").and_then(|t| t.as_u64()).unwrap_or(0);
-            if kind != 4 && kind != 5 {
-                continue;
-            }
             let Some(date_str) = entry
                 .get("release_date")
                 .and_then(|d| d.as_str())
@@ -1668,15 +1694,198 @@ fn parse_tmdb_digital_release(raw: &str) -> Option<chrono::NaiveDate> {
             else {
                 continue;
             };
-            if let Ok(day) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-                earliest = Some(match earliest {
-                    Some(prev) => prev.min(day),
-                    None => day,
-                });
+            let Ok(day) = chrono::NaiveDate::parse_from_str(date_str, "%Y-%m-%d") else {
+                continue;
+            };
+            match kind {
+                4 | 5 => {
+                    window.digital_or_physical = Some(match window.digital_or_physical {
+                        Some(prev) => prev.min(day),
+                        None => day,
+                    });
+                }
+                1..=3 => {
+                    window.theatrical = Some(match window.theatrical {
+                        Some(prev) => prev.min(day),
+                        None => day,
+                    });
+                }
+                _ => {}
             }
         }
     }
-    earliest
+    window
+}
+
+const DIGITAL_RELEASE_FALLBACK_DAYS: i64 = 90;
+const DIGITAL_RELEASE_OLD_MOVIE_DAYS: i64 = 180;
+const DIGITAL_RELEASE_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+
+fn parse_iso_day(raw: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(raw.get(..10)?, "%Y-%m-%d").ok()
+}
+
+fn evaluate_movie_release(
+    window: Option<TmdbMovieReleaseWindow>,
+    premiere: Option<chrono::NaiveDate>,
+    year: Option<u16>,
+    today: chrono::NaiveDate,
+    has_tmdb: bool,
+) -> bool {
+    use chrono::Datelike;
+    if let Some(w) = window {
+        if let Some(day) = w.digital_or_physical {
+            return day <= today;
+        }
+        if let Some(theatrical) = w.theatrical.or(premiere) {
+            return today.signed_duration_since(theatrical).num_days()
+                >= DIGITAL_RELEASE_FALLBACK_DAYS;
+        }
+        return year.is_some_and(|y| i32::from(y) < today.year());
+    }
+    if has_tmdb {
+        if let Some(p) = premiere {
+            return today.signed_duration_since(p).num_days() >= DIGITAL_RELEASE_FALLBACK_DAYS;
+        }
+        return year.is_some_and(|y| i32::from(y) < today.year());
+    }
+    true
+}
+
+/// Hide titles that do not have a digital release yet (future releases, upcoming
+/// shows, and recent theatrical-only movies without a passed TMDb digital/physical
+/// release date). Owned local/adapter items are always preserved.
+pub(crate) async fn retain_digitally_released(state: &BrainState, items: &mut Vec<MediaItem>) {
+    use chrono::Datelike;
+    if items.is_empty() {
+        return;
+    }
+    let today = Utc::now().date_naive();
+    let has_tmdb = state.has_secret("tmdb");
+    let mut keep = vec![true; items.len()];
+    let mut lookups: Vec<(usize, u64, Option<chrono::NaiveDate>, Option<u16>)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.id.starts_with("local:") || item.id.starts_with("adapter:") {
+            continue;
+        }
+        let premiere = item.premiered.as_deref().and_then(parse_iso_day);
+        if premiere.is_some_and(|d| d > today)
+            || (premiere.is_none() && item.year.is_some_and(|y| i32::from(y) > today.year()))
+        {
+            keep[idx] = false;
+            continue;
+        }
+        if item.kind != MediaKind::Movie {
+            continue;
+        }
+        if premiere.is_some_and(|d| {
+            today.signed_duration_since(d).num_days() >= DIGITAL_RELEASE_OLD_MOVIE_DAYS
+        }) || (premiere.is_none() && item.year.is_some_and(|y| i32::from(y) < today.year() - 1))
+        {
+            continue;
+        }
+        if let Some(tmdb_id) = item.ids.tmdb.or_else(|| crate::parse_tmdb_id(&item.id)) {
+            lookups.push((idx, tmdb_id, premiere, item.year));
+        } else if has_tmdb {
+            keep[idx] = evaluate_movie_release(None, premiere, item.year, today, has_tmdb);
+        }
+    }
+
+    if !lookups.is_empty() {
+        let local_only = !has_tmdb;
+        let results = futures::future::join_all(lookups.into_iter().map(
+            |(idx, tmdb_id, premiere, year)| async move {
+                let window = if local_only {
+                    tmdb_movie_release_window(state, tmdb_id, true).await
+                } else {
+                    tokio::time::timeout(
+                        DIGITAL_RELEASE_LOOKUP_TIMEOUT,
+                        tmdb_movie_release_window(state, tmdb_id, false),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                (
+                    idx,
+                    evaluate_movie_release(window, premiere, year, today, has_tmdb),
+                )
+            },
+        ))
+        .await;
+        for (idx, allowed) in results {
+            keep[idx] = allowed;
+        }
+    }
+
+    let mut iter = keep.into_iter();
+    items.retain(|_| iter.next().unwrap_or(true));
+}
+
+/// Hide unreleased / non-digitally-released items on `/api/v1/discovery` lens pages.
+pub(crate) async fn retain_digitally_released_lens(
+    state: &BrainState,
+    items: &mut Vec<velvet_proto::lenses::LensItem>,
+) {
+    use chrono::Datelike;
+    use velvet_proto::works::{EntityKind, WorkStatus};
+    if items.is_empty() {
+        return;
+    }
+    let today = Utc::now().date_naive();
+    let has_tmdb = state.has_secret("tmdb");
+    let mut keep = vec![true; items.len()];
+    let mut lookups: Vec<(usize, u64, Option<u16>)> = Vec::new();
+
+    for (idx, item) in items.iter().enumerate() {
+        if item.status == Some(WorkStatus::Upcoming)
+            || item.year.is_some_and(|y| i32::from(y) > today.year())
+        {
+            keep[idx] = false;
+            continue;
+        }
+        if item.kind != EntityKind::Movie {
+            continue;
+        }
+        if item.year.is_some_and(|y| i32::from(y) < today.year() - 1) {
+            continue;
+        }
+        if let Some(tmdb_id) = item.media_id.as_deref().and_then(crate::parse_tmdb_id) {
+            lookups.push((idx, tmdb_id, item.year));
+        } else if has_tmdb {
+            keep[idx] = evaluate_movie_release(None, None, item.year, today, has_tmdb);
+        }
+    }
+
+    if !lookups.is_empty() {
+        let local_only = !has_tmdb;
+        let results =
+            futures::future::join_all(lookups.into_iter().map(|(idx, tmdb_id, year)| async move {
+                let window = if local_only {
+                    tmdb_movie_release_window(state, tmdb_id, true).await
+                } else {
+                    tokio::time::timeout(
+                        DIGITAL_RELEASE_LOOKUP_TIMEOUT,
+                        tmdb_movie_release_window(state, tmdb_id, false),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                };
+                (
+                    idx,
+                    evaluate_movie_release(window, None, year, today, has_tmdb),
+                )
+            }))
+            .await;
+        for (idx, allowed) in results {
+            keep[idx] = allowed;
+        }
+    }
+
+    let mut iter = keep.into_iter();
+    items.retain(|_| iter.next().unwrap_or(true));
 }
 
 /// Alternative titles already in `brain_kv` (fresh or stale), never fetched.
@@ -3900,5 +4109,95 @@ mod tests {
         assert!(caught_up.item.watched);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parse_tmdb_release_window_extracts_earliest_digital_and_theatrical_dates() {
+        let raw = serde_json::json!({
+            "results": [
+                {
+                    "iso_3166_1": "US",
+                    "release_dates": [
+                        {"type": 3, "release_date": "2026-12-18T00:00:00.000Z"},
+                        {"type": 4, "release_date": "2027-02-10T00:00:00.000Z"}
+                    ]
+                },
+                {
+                    "iso_3166_1": "GB",
+                    "release_dates": [
+                        {"type": 1, "release_date": "2026-12-10T00:00:00.000Z"},
+                        {"type": 5, "release_date": "2027-03-01T00:00:00.000Z"}
+                    ]
+                }
+            ]
+        })
+        .to_string();
+        let w = parse_tmdb_release_window(&raw);
+        assert_eq!(w.theatrical, chrono::NaiveDate::from_ymd_opt(2026, 12, 10));
+        assert_eq!(
+            w.digital_or_physical,
+            chrono::NaiveDate::from_ymd_opt(2027, 2, 10)
+        );
+    }
+
+    #[test]
+    fn evaluate_movie_release_enforces_digital_release_rules() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        let past_digital = TmdbMovieReleaseWindow {
+            digital_or_physical: chrono::NaiveDate::from_ymd_opt(2026, 12, 1),
+            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 10, 15),
+        };
+        assert!(evaluate_movie_release(
+            Some(past_digital),
+            None,
+            Some(2026),
+            today,
+            true
+        ));
+
+        let future_digital = TmdbMovieReleaseWindow {
+            digital_or_physical: chrono::NaiveDate::from_ymd_opt(2027, 2, 1),
+            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+        };
+        assert!(!evaluate_movie_release(
+            Some(future_digital),
+            None,
+            Some(2026),
+            today,
+            true
+        ));
+
+        let recent_theatrical_only = TmdbMovieReleaseWindow {
+            digital_or_physical: None,
+            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 12, 18),
+        };
+        assert!(!evaluate_movie_release(
+            Some(recent_theatrical_only),
+            None,
+            Some(2026),
+            today,
+            true
+        ));
+
+        let old_theatrical_only = TmdbMovieReleaseWindow {
+            digital_or_physical: None,
+            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 6, 1),
+        };
+        assert!(evaluate_movie_release(
+            Some(old_theatrical_only),
+            None,
+            Some(2026),
+            today,
+            true
+        ));
+
+        let empty_current_year = TmdbMovieReleaseWindow::default();
+        assert!(!evaluate_movie_release(
+            Some(empty_current_year),
+            None,
+            Some(2026),
+            today,
+            true
+        ));
     }
 }

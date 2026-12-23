@@ -906,9 +906,6 @@ async fn filter_discovery(
         return Ok(next.run(request).await);
     }
     let p = state.content_profile().await?;
-    if !p.is_restricted() {
-        return Ok(next.run(request).await);
-    }
     request.headers_mut().remove(header::ACCEPT_ENCODING);
     let response = next.run(request).await;
     if !response.status().is_success() {
@@ -919,17 +916,20 @@ async fn filter_discovery(
         .map_err(|_| crate::profiles::blocked())?;
     let mut page: velvet_proto::lenses::DiscoveryPage =
         serde_json::from_slice(&bytes).map_err(|_| crate::profiles::blocked())?;
-    let ids: Vec<_> = page
-        .items
-        .iter()
-        .map(|i| (i.media_id.as_deref().unwrap_or(""), Some(i.work_id)))
-        .collect();
-    let mut mask = state
-        .title_mask(&p, &ids)
-        .await
-        .map_err(|_| crate::profiles::blocked())?
-        .into_iter();
-    page.items.retain(|_| mask.next() == Some(true));
+    if p.is_restricted() {
+        let ids: Vec<_> = page
+            .items
+            .iter()
+            .map(|i| (i.media_id.as_deref().unwrap_or(""), Some(i.work_id)))
+            .collect();
+        let mut mask = state
+            .title_mask(&p, &ids)
+            .await
+            .map_err(|_| crate::profiles::blocked())?
+            .into_iter();
+        page.items.retain(|_| mask.next() == Some(true));
+    }
+    crate::series::retain_digitally_released_lens(&state, &mut page.items).await;
     page.total_estimate = None;
     Ok(Json(page).into_response())
 }
@@ -946,7 +946,24 @@ impl BrainState {
                 snapshot.rails.iter_mut().map(|r| &mut r.items).collect(),
             )
             .await?;
+        }
+        for rail in &mut snapshot.rails {
+            if !rail.id.starts_with("continue-")
+                && !rail.id.starts_with("saved")
+                && !rail.id.starts_with("radar")
+            {
+                crate::series::retain_digitally_released(self, &mut rail.items).await;
+            }
+        }
+        if profile.is_restricted() {
             snapshot.rails.retain(|r| !r.items.is_empty());
+        } else {
+            snapshot.rails.retain(|r| {
+                r.id.starts_with("continue-")
+                    || r.id.starts_with("saved")
+                    || r.id.starts_with("radar")
+                    || !r.items.is_empty()
+            });
         }
         Ok(())
     }
@@ -1039,6 +1056,9 @@ async fn feed_page(
     state
         .filter_cards(&state.content_profile().await?, vec![&mut page.items])
         .await?;
+    if !feed.starts_with("history_") && !feed.starts_with("saved_") && !feed.starts_with("radar_") {
+        crate::series::retain_digitally_released(&state, &mut page.items).await;
+    }
     crate::series::stamp_title_watched(&state, &mut page.items);
     // "4K ready" is per TV and never cached with the page.
     if crate::tonight::is_tonight_feed(&feed) {
@@ -1674,6 +1694,7 @@ async fn search(
             crate::adapters::merge_search_card(&mut items, card);
         }
         state.filter_cards(&profile, vec![&mut items]).await?;
+        crate::series::retain_digitally_released(&state, &mut items).await;
         crate::series::stamp_title_watched(&state, &mut items);
         return Ok(Json(items));
     }
@@ -1700,6 +1721,7 @@ async fn search(
         state
             .filter_cards(&profile, vec![&mut plugin_results])
             .await?;
+        crate::series::retain_digitally_released(&state, &mut plugin_results).await;
         return Ok(Json(plugin_results));
     }
     state
@@ -1721,6 +1743,7 @@ async fn search(
     }
     crate::series::stamp_title_watched(&state, &mut local);
     state.filter_cards(&profile, vec![&mut local]).await?;
+    crate::series::retain_digitally_released(&state, &mut local).await;
     Ok(Json(local))
 }
 

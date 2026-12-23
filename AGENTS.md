@@ -3,6 +3,8 @@
 Contributor guide for coding agents working in `getvelvet/velvet`.
 
 > Looking to install, configure, or troubleshoot a user's Velvet setup instead of developing the repo? Use [skills/velvet-setup/SKILL.md](skills/velvet-setup/SKILL.md) and [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+>
+> **Fork guide (`biiome/velvet`):** Before modifying, deploying, or upgrading this fork against upstream `getvelvet/velvet`, read [docs/FORK-GUIDE.md](docs/FORK-GUIDE.md) for the fork's customizations (REMUX blocking, digital-release-only filter), Windows-to-Pi cross-compile workflow, and upstream upgrade checklist.
 
 ## Repository map
 
