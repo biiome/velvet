@@ -1110,6 +1110,7 @@ async fn recall(
     if let Err(err) = state.filter_cards(&profile, vec![&mut body.works]).await {
         return err.into_response();
     }
+    crate::series::retain_digitally_released_local(&state, &mut body.works).await;
     ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
 }
 

@@ -1717,8 +1717,8 @@ fn parse_tmdb_release_window(raw: &str) -> TmdbMovieReleaseWindow {
     window
 }
 
-const DIGITAL_RELEASE_FALLBACK_DAYS: i64 = 90;
-const DIGITAL_RELEASE_OLD_MOVIE_DAYS: i64 = 180;
+const DIGITAL_RELEASE_FALLBACK_DAYS: i64 = 365;
+const DIGITAL_RELEASE_OLD_MOVIE_DAYS: i64 = 365;
 const DIGITAL_RELEASE_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 
 fn parse_iso_day(raw: &str) -> Option<chrono::NaiveDate> {
@@ -1753,9 +1753,27 @@ fn evaluate_movie_release(
 }
 
 /// Hide titles that do not have a digital release yet (future releases, upcoming
-/// shows, and recent theatrical-only movies without a passed TMDb digital/physical
+/// shows, and theatrical-only movies without a passed TMDb digital/physical
 /// release date). Owned local/adapter items are always preserved.
 pub(crate) async fn retain_digitally_released(state: &BrainState, items: &mut Vec<MediaItem>) {
+    retain_digitally_released_inner(state, items, false).await;
+}
+
+/// Local-only variant for sub-50 ms `/api/v1/recall`: never issues a TMDb
+/// network call, using only cached `brain_kv` release dates so theatrical-only
+/// movies never flash before `/api/v1/search` merges.
+pub(crate) async fn retain_digitally_released_local(
+    state: &BrainState,
+    items: &mut Vec<MediaItem>,
+) {
+    retain_digitally_released_inner(state, items, true).await;
+}
+
+async fn retain_digitally_released_inner(
+    state: &BrainState,
+    items: &mut Vec<MediaItem>,
+    force_local_only: bool,
+) {
     use chrono::Datelike;
     if items.is_empty() {
         return;
@@ -1793,7 +1811,7 @@ pub(crate) async fn retain_digitally_released(state: &BrainState, items: &mut Ve
     }
 
     if !lookups.is_empty() {
-        let local_only = !has_tmdb;
+        let local_only = force_local_only || !has_tmdb;
         let results = futures::future::join_all(lookups.into_iter().map(
             |(idx, tmdb_id, premiere, year)| async move {
                 let window = if local_only {
@@ -4181,10 +4199,22 @@ mod tests {
 
         let old_theatrical_only = TmdbMovieReleaseWindow {
             digital_or_physical: None,
-            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 6, 1),
+            theatrical: chrono::NaiveDate::from_ymd_opt(2025, 6, 1),
         };
         assert!(evaluate_movie_release(
             Some(old_theatrical_only),
+            None,
+            Some(2025),
+            today,
+            true
+        ));
+
+        let mid_year_theatrical_only = TmdbMovieReleaseWindow {
+            digital_or_physical: None,
+            theatrical: chrono::NaiveDate::from_ymd_opt(2026, 6, 1),
+        };
+        assert!(!evaluate_movie_release(
+            Some(mid_year_theatrical_only),
             None,
             Some(2026),
             today,

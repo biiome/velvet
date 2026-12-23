@@ -51,12 +51,12 @@ Movies that have not yet been released digitally (future releases or theatrical-
   - `retain_digitally_released` (for `MediaItem`) and `retain_digitally_released_lens` (for `LensItem`):
     - Always preserve owned `local:` / `adapter:` media.
     - Immediately hide future premieres (`premiered > today`), future years (`year > today.year()`), and `WorkStatus::Upcoming`.
-    - Fast-path keep older movies (`>= 180` days since premiere, or `year < today.year() - 1`) without network calls.
-    - For recent/current-year movies, check TMDb release dates concurrently (2.5 s per-lookup timeout): keep if Digital/Physical date `<= today`, or if no Digital/Physical date is logged and theatrical premiere is `>= 90` days old.
+    - Fast-path keep older movies (`>= 365` days since premiere, or `year < today.year() - 1`) without network calls.
+    - For recent/current-year movies, check TMDb release dates concurrently (2.5 s per-lookup timeout): keep if Digital/Physical date `<= today`, or if no Digital/Physical date is logged and theatrical premiere is `>= 365` days old.
 - **Wired surfaces ([`crates/velvet-brain/src/http.rs`](../crates/velvet-brain/src/http.rs)):**
   - `filter_home` (Home rails, excluding `continue-*`, `saved*`, and `radar*`).
   - `feed_page` (all catalog/browse feeds, excluding `history_*`, `saved_*`, and `radar_*`).
-  - `search` (all search paths).
+  - `search` (all search paths) and `recall` (local-only cache check so theatrical-only titles never flash before `/api/v1/search` merges).
   - `filter_discovery` (`/api/v1/discovery` lens pages, active for both restricted and unrestricted profiles).
 
 ---
