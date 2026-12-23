@@ -3895,6 +3895,7 @@ impl BrainState {
                 }
             }
         }
+        candidates.retain(|c| !is_remux_candidate(c));
         let hashes: Vec<String> = candidates
             .iter()
             .filter_map(|c| c.info_hash.clone())
@@ -3941,6 +3942,7 @@ impl BrainState {
             )
             .await?;
         }
+        owned.retain(|c| !is_remux_candidate(c));
         if !owned.is_empty() {
             owned.extend(candidates);
             candidates = owned;
@@ -6036,6 +6038,34 @@ fn is_legacy_release(raw_title: &str, filename: Option<&str>) -> bool {
         || first_line_avi
         || text.contains(".avi\n")
         || release_tokens(&text).any(|t| t == "xvid" || t == "divx")
+}
+
+fn has_compound_remux_token(text: &str) -> bool {
+    release_tokens(text).any(|t| {
+        matches!(
+            t.as_str(),
+            "bdremux"
+                | "brremux"
+                | "blurayremux"
+                | "uhdremux"
+                | "dvdremux"
+                | "4kremux"
+                | "2160premux"
+                | "1080premux"
+                | "hybridremux"
+        )
+    })
+}
+
+pub(crate) fn is_remux_release(raw_title: &str, filename: Option<&str>) -> bool {
+    velvet_ranker::parse_release(raw_title, filename).is_remux
+        || has_compound_remux_token(raw_title)
+        || filename.is_some_and(has_compound_remux_token)
+}
+
+pub(crate) fn is_remux_candidate(candidate: &StreamCandidate) -> bool {
+    candidate.parsed.is_remux
+        || is_remux_release(&candidate.raw_title, candidate.filename.as_deref())
 }
 
 fn release_tokens(text: &str) -> impl Iterator<Item = String> + '_ {
@@ -8592,5 +8622,38 @@ mod tests {
             "256-bit pairing link exchange must not be blocked by short-code global spray"
         );
         assert!(limiter.buckets.len() <= MAX_PAIRING_BUCKETS);
+    }
+
+    #[test]
+    fn remux_release_detection_blocks_remuxes_and_preserves_normal_encodes() {
+        assert!(is_remux_release(
+            "Dune.Part.Two.2024.2160p.UHD.BluRay.REMUX.DV.HDR10.HEVC.TrueHD.7.1",
+            None,
+        ));
+        assert!(is_remux_release(
+            "Film.2024.1080p.BDRemux.AVC.DTS-HD.MA.5.1",
+            None,
+        ));
+        assert!(is_remux_release("Film.2024.2160p.UHDRemux.HEVC", None,));
+        assert!(is_remux_release(
+            "Film (2024) 2160p",
+            Some("Film.2024.2160p.Blu-Ray.Remux.HEVC.mkv"),
+        ));
+        assert!(is_remux_release(
+            "",
+            Some("Film.2024.2160p.BluRay.REMUX.HEVC.mkv"),
+        ));
+        assert!(!is_remux_release(
+            "Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265",
+            Some("Dune.Part.Two.2024.2160p.WEB-DL.DDP5.1.Atmos.H.265.mkv"),
+        ));
+        assert!(!is_remux_release(
+            "Dune.Part.Two.2024.1080p.BluRay.x265.10bit.HDR.AAC.5.1",
+            None,
+        ));
+        assert!(!is_remux_release(
+            "The Remux Archive (2021) [1080p WEBRip]",
+            None,
+        ));
     }
 }

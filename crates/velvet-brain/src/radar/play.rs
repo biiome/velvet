@@ -41,7 +41,12 @@ pub(crate) async fn prepare(
 }
 
 fn eligible(c: &StreamCandidate) -> bool {
-    c.cached && c.score > 0 && c.veto == 0 && !c.parsed.is_cam && c.veto_line.is_none()
+    c.cached
+        && c.score > 0
+        && c.veto == 0
+        && !c.parsed.is_cam
+        && !crate::is_remux_candidate(c)
+        && c.veto_line.is_none()
 }
 
 fn owned(c: &StreamCandidate) -> bool {
@@ -63,6 +68,7 @@ pub(crate) fn movie_identity(
         })
         || c.direct_url.is_some()
         || velvet_plugins::PluginHost::is_playback_stream(&c.id)
+        || crate::is_remux_candidate(c)
         || crate::is_legacy_release(&c.raw_title, c.filename.as_deref())
         || !crate::episode_markers(c.raw_title.lines().next().unwrap_or_default()).is_empty()
     {

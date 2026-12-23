@@ -2912,6 +2912,15 @@ async fn play_stream(
     .await
 }
 
+fn remux_disabled_error() -> ApiError {
+    coded_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "REMUX_DISABLED",
+        "REMUX files are disabled.",
+        Some("Pick a non-REMUX source instead."),
+    )
+}
+
 async fn play_stream_inner(
     state: Arc<BrainState>,
     access: Option<Extension<ClientAccess>>,
@@ -2948,6 +2957,13 @@ async fn play_stream_inner(
             Some(selected),
         )
         .await?;
+    if request
+        .candidate
+        .as_ref()
+        .is_some_and(crate::is_remux_candidate)
+    {
+        return Err(remux_disabled_error());
+    }
     request.season_intent = season_play::begin(&state, &request, device_id.as_deref()).await?;
     if let Some(confirm) = &request.confirm_pre_resolved {
         use crate::pins::{StageCaller, conflict, normalize_hash};
@@ -3038,6 +3054,9 @@ async fn play_stream_inner(
         )
         .await?;
         let name = crate::local::filename(&local.file);
+        if crate::is_remux_release("", Some(&name)) {
+            return Err(remux_disabled_error());
+        }
         let size = local.file.revision.size_bytes;
         let base = local_media_origin(&state, &headers);
         let url = format!("{base}{}", local.media_path(&state.local.tickets));
@@ -3062,6 +3081,9 @@ async fn play_stream_inner(
     .await?
     {
         let name = adapter_src.filename.clone();
+        if crate::is_remux_release("", Some(&name)) {
+            return Err(remux_disabled_error());
+        }
         let size = adapter_src.size_bytes;
         let model = match device_id.as_deref() {
             Some(id) => state
@@ -3128,6 +3150,12 @@ async fn play_stream_inner(
             velvet_plugins::AddonPlayback::Direct(playback) => playback,
             // A stream the addon serves itself: the brain relays it.
             velvet_plugins::AddonPlayback::Relay(relay, hold) => {
+                if relay
+                    .filename()
+                    .is_some_and(|name| crate::is_remux_release("", Some(name)))
+                {
+                    return Err(remux_disabled_error());
+                }
                 let by = crate::addon_media::PlayBy {
                     owner: owner.as_deref(),
                     device: &principal.id,
@@ -3135,6 +3163,13 @@ async fn play_stream_inner(
                 return addon_relay_play(&state, &headers, relay, hold, by, addon_deadline).await;
             }
         };
+        if playback
+            .filename
+            .as_deref()
+            .is_some_and(|name| crate::is_remux_release("", Some(name)))
+        {
+            return Err(remux_disabled_error());
+        }
         let direct_url = playback
             .direct_url()
             .ok_or_else(|| playback_error(velvet_plugins::PlaybackError::LeaksSecret))?
@@ -3447,6 +3482,19 @@ async fn finish_debrid_play(
     pin_hit: Option<velvet_proto::pins::PinHit>,
 ) -> Result<PlayOutcome, ApiError> {
     let (playback, resolved_provider, reservation, pending_created) = resolved;
+    let resolved_remux = playback
+        .filename
+        .as_deref()
+        .is_some_and(|name| crate::is_remux_release("", Some(name)))
+        || playback.selected.as_ref().is_some_and(|selected| {
+            selected
+                .file_path
+                .as_deref()
+                .is_some_and(|path| crate::is_remux_release("", Some(path)))
+        });
+    if resolved_remux {
+        return Err(remux_disabled_error());
+    }
     // Unordered providers can confirm an old pin exactly without proving
     // its stored torrent index. Keep that key for the binding alone.
     let file_idx = if pin_hit.is_some() {
@@ -3788,6 +3836,12 @@ pub(crate) async fn resolve_candidate_for_watch(
     state
         .check_playback(None, media_id, season, episode, Some(id))
         .await?;
+    if candidate.is_some_and(crate::is_remux_candidate) {
+        return Err(WatchResolveError {
+            fallback: SourceFallback::Continue,
+            error: remux_disabled_error(),
+        });
+    }
     let request = crate::season::Selection {
         manual: matches!(choice, WatchChoice::Manual),
         candidate,
@@ -3802,6 +3856,12 @@ pub(crate) async fn resolve_candidate_for_watch(
         WatchChoice::Automatic(work) => work,
     };
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
+        if crate::is_remux_release("", Some(&crate::local::filename(&local.file))) {
+            return Err(WatchResolveError {
+                fallback: SourceFallback::Continue,
+                error: remux_disabled_error(),
+            });
+        }
         let admission = Admission::owned(
             state,
             &request,
@@ -3819,6 +3879,12 @@ pub(crate) async fn resolve_candidate_for_watch(
     if let Some(adapter_src) =
         resolve_adapter_play(state, stream_id, candidate, request.manual).await?
     {
+        if crate::is_remux_release("", Some(&adapter_src.filename)) {
+            return Err(WatchResolveError {
+                fallback: SourceFallback::Continue,
+                error: remux_disabled_error(),
+            });
+        }
         let admission = Admission::owned(
             state,
             &request,
@@ -3868,6 +3934,15 @@ pub(crate) async fn resolve_candidate_for_watch(
                 if let Some(ended) = state.addon_sources.ended(&relay) {
                     return Err(refused(ended));
                 }
+                if relay
+                    .filename()
+                    .is_some_and(|name| crate::is_remux_release("", Some(name)))
+                {
+                    return Err(WatchResolveError {
+                        fallback: SourceFallback::Continue,
+                        error: remux_disabled_error(),
+                    });
+                }
                 return Ok(WatchResolvedSource {
                     admission: Admission::default(),
                     source: crate::playhead::ResolvedSource {
@@ -3891,6 +3966,16 @@ pub(crate) async fn resolve_candidate_for_watch(
                 WatchResolveError::from(playback_error(velvet_plugins::PlaybackError::LeaksSecret))
             })?
             .to_owned();
+        if playback
+            .filename
+            .as_deref()
+            .is_some_and(|name| crate::is_remux_release("", Some(name)))
+        {
+            return Err(WatchResolveError {
+                fallback: SourceFallback::Continue,
+                error: remux_disabled_error(),
+            });
+        }
         return Ok(WatchResolvedSource {
             admission: Admission::default(),
             source: crate::playhead::ResolvedSource {
@@ -3983,6 +4068,22 @@ pub(crate) async fn resolve_candidate_for_watch(
         true,
     ))
     .await?;
+    let resolved_remux = playback
+        .filename
+        .as_deref()
+        .is_some_and(|name| crate::is_remux_release("", Some(name)))
+        || playback.selected.as_ref().is_some_and(|selected| {
+            selected
+                .file_path
+                .as_deref()
+                .is_some_and(|path| crate::is_remux_release("", Some(path)))
+        });
+    if resolved_remux {
+        return Err(WatchResolveError {
+            fallback: SourceFallback::Continue,
+            error: remux_disabled_error(),
+        });
+    }
     if let Some((memo_key, guard)) = pending_created {
         state.preflight.memo.accept_created(memo_key, guard);
     }

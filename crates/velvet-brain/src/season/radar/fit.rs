@@ -230,6 +230,10 @@ fn score<'a>(
     blocked: &mut Blocked,
 ) -> Option<[Fit<'a>; 3]> {
     let name = &file.hint.path;
+    if crate::is_remux_release(&file.label, Some(name)) {
+        blocked.playback = true;
+        return None;
+    }
     let hint = file.hints.as_deref();
     let mut signals = CandidateSignals {
         identity: IdentityTier::Exact,

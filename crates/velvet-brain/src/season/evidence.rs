@@ -6,7 +6,8 @@ use velvet_db::{ReleaseFactsRow, ReleaseOutcomeRow};
 use velvet_proto::pins::{PinFile, PinFileState};
 use velvet_proto::season::{InventoryStatus, SeasonSource};
 use velvet_ranker::{
-    CandidateSignals, OutcomeSignal, VETO_NO_TARGET_SUB_OR_AUDIO, VETO_OUTCOME_FAILED, Why,
+    CandidateSignals, OutcomeSignal, VETO_LEGACY_CONTAINER, VETO_NO_TARGET_SUB_OR_AUDIO,
+    VETO_OUTCOME_FAILED, Why,
 };
 
 use super::{Context, Quality, inventory::Pack, mapping::Mapping, scope::Target};
@@ -68,6 +69,9 @@ fn fit(
         &signals,
     );
     let mut veto = scored.veto;
+    if crate::is_remux_release("", Some(&file.file_path)) {
+        veto |= VETO_LEGACY_CONTAINER;
+    }
     if signals.lang_unfit {
         veto |= VETO_NO_TARGET_SUB_OR_AUDIO;
     }
@@ -206,6 +210,7 @@ pub(super) async fn assess(
                     q.height != 0 && quality.replace(q).is_none_or(|prev| prev == q)
                 })
                 && ctx.matches_title(&file.file_path)
+                && !crate::is_remux_release("", Some(&file.file_path))
                 && !crate::is_legacy_release("", Some(&file.file_path))
                 && matching.all(|other| {
                     let also = self::fit(

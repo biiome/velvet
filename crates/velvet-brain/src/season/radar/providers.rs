@@ -359,6 +359,7 @@ fn source_hash(c: &StreamCandidate, target: &ScrapeTarget) -> Option<String> {
         || PluginHost::is_playback_stream(&c.id)
         || c.parsed.is_cam
         || velvet_ranker::parse_release(&c.raw_title, c.filename.as_deref()).is_cam
+        || crate::is_remux_candidate(c)
         || crate::is_legacy_release(&c.raw_title, c.filename.as_deref())
     {
         return None;
