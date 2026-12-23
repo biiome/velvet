@@ -18,7 +18,7 @@ Read this alongside [AGENTS.md](../AGENTS.md) before making changes, deploying, 
 - **Source checkout:** `~/projects/velvet` on the Pi (`origin` → `https://github.com/biiome/velvet`).
 - **Build offload machine:** A faster Windows x86_64 PC (linked via T3 Code when available) used for running the Rust test suite and cross-compiling `aarch64-unknown-linux-gnu` release binaries.
 
-> **Important:** Do **not** run `velvet-brain update` on the Pi. That command downloads the stock upstream release binary from `getvelvet/velvet` and overwrites this fork's custom build.
+> **Fork self-updater:** `update_check.rs` is pointed at `biiome/velvet`, and [`.github/workflows/pi-release.yml`](../.github/workflows/pi-release.yml) builds native ARM64 (`aarch64-unknown-linux-gnu`) releases on GitHub Actions (`ubuntu-24.04-arm`). Push a `pi-vX.Y.Z` tag (or run the workflow with `tag: vX.Y.Z`) to publish a release on `biiome/velvet`, then run `velvet-brain update` on the Pi.
 
 ---
 
@@ -58,6 +58,11 @@ Movies that have not yet been released digitally (future releases or theatrical-
   - `feed_page` (all catalog/browse feeds, excluding `history_*`, `saved_*`, and `radar_*`).
   - `search` (all search paths) and `recall` (local-only cache check so theatrical-only titles never flash before `/api/v1/search` merges).
   - `filter_discovery` (`/api/v1/discovery` lens pages, active for both restricted and unrestricted profiles).
+
+### C. Fork-Scoped Self-Updater & GitHub Actions Pi Release
+
+- **Updater target ([`crates/velvet-brain/src/update_check.rs`](../crates/velvet-brain/src/update_check.rs)):** `GITHUB_OWNER` is set to `"biiome"` so `velvet-brain update` and background update checks target `biiome/velvet` releases instead of upstream `getvelvet/velvet`.
+- **Automated ARM64 CI releases ([`.github/workflows/pi-release.yml`](../.github/workflows/pi-release.yml)):** Runs on `ubuntu-24.04-arm`, executes `velvet-brain` library tests, builds the release binary with `VELVET_BUILD_VERSION`, packages `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` + `SHA256SUMS.txt`, and publishes a GitHub Release on `biiome/velvet` (triggered via `pi-vX.Y.Z` tags or manual `workflow_dispatch`).
 
 ---
 

@@ -1,0 +1,160 @@
+name: Pi Release (aarch64)
+
+# Lightweight fork release pipeline for Raspberry Pi (aarch64-unknown-linux-gnu).
+#
+# Usage:
+#   - Push a tag `pi-v0.4.5` -> builds native ARM64 release binary, runs unit tests,
+#     and publishes GitHub Release `v0.4.5` on this fork with:
+#       - velvet-brain-aarch64-unknown-linux-gnu.tar.gz
+#       - SHA256SUMS.txt
+#     (Using `pi-v*` avoids triggering upstream's full multi-OS release.yml.)
+#   - Or Actions -> Pi Release (aarch64) -> Run workflow:
+#       - tag=""       -> dry-run build + upload workflow artifact (no GitHub Release)
+#       - tag="v0.4.5" -> build + publish GitHub Release `v0.4.5`
+#
+# On the Raspberry Pi, run `velvet-brain update` to verify SHA-256, swap the binary,
+# and restart velvet-brain.service automatically.
+
+on:
+  push:
+    tags:
+      - "pi-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.4.5). Leave blank for a dry-run artifact build."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: pi-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-pi:
+    name: Build & Package velvet-brain (aarch64-unknown-linux-gnu)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Resolve release version & tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            RAW_TAG="${REF_NAME#pi-}"
+            PUBLISH="true"
+          elif [ -n "$INPUT_TAG" ]; then
+            RAW_TAG="${INPUT_TAG#pi-}"
+            PUBLISH="true"
+          else
+            BASE_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+            SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+            RAW_TAG="v0.0.0-dev.${SHORT_SHA}"
+            PUBLISH="false"
+            echo "base_version=${BASE_VER}" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "$PUBLISH" = "true" ]; then
+            if [[ ! "$RAW_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::Release tag must match vX.Y.Z (got: $RAW_TAG)"
+              exit 1
+            fi
+          fi
+
+          VERSION="${RAW_TAG#v}"
+          echo "tag=${RAW_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${RAW_TAG}, version=${VERSION}, publish=${PUBLISH}"
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: pi-release-aarch64
+
+      - name: Run velvet-brain unit tests
+        shell: bash
+        env:
+          VELVET_SKIP_PLUGINS: "1"
+        run: |
+          set -euo pipefail
+          cargo test -p velvet-brain --locked --lib
+
+      - name: Build release velvet-brain (aarch64)
+        shell: bash
+        env:
+          VELVET_BUILD_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cargo build --release -p velvet-brain --locked
+          ./target/release/velvet-brain --version
+          file ./target/release/velvet-brain
+
+      - name: Package release archive & SHA256SUMS.txt
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          PKG_ROOT="velvet-brain-aarch64-unknown-linux-gnu"
+          ARCHIVE="${PKG_ROOT}.tar.gz"
+          DIST_DIR="${RUNNER_TEMP}/pi-dist"
+          STAGE_DIR="${DIST_DIR}/${PKG_ROOT}"
+
+          rm -rf "$DIST_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          install -m 0755 target/release/velvet-brain "${STAGE_DIR}/velvet-brain"
+          ln -s velvet-brain "${STAGE_DIR}/velvet"
+          printf '%s\n' "$VERSION" > "${STAGE_DIR}/VERSION"
+          cp velvet.example.toml LICENSE README.md "${STAGE_DIR}/"
+          (cd "$STAGE_DIR" && sha256sum velvet-brain VERSION velvet.example.toml LICENSE README.md > SHA256SUMS.txt)
+
+          tar -C "$DIST_DIR" -czf "${DIST_DIR}/${ARCHIVE}" "$PKG_ROOT"
+          (cd "$DIST_DIR" && sha256sum "$ARCHIVE" > SHA256SUMS.txt)
+
+          echo "=== Archive contents ==="
+          tar -tzf "${DIST_DIR}/${ARCHIVE}"
+          echo "=== SHA256SUMS.txt ==="
+          cat "${DIST_DIR}/SHA256SUMS.txt"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: velvet-brain-aarch64-unknown-linux-gnu-${{ steps.meta.outputs.tag }}
+          path: |
+            ${{ runner.temp }}/pi-dist/velvet-brain-aarch64-unknown-linux-gnu.tar.gz
+            ${{ runner.temp }}/pi-dist/SHA256SUMS.txt
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.publish == 'true'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Velvet Fork ${{ steps.meta.outputs.tag }} (Pi aarch64)
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/pi-dist/velvet-brain-aarch64-unknown-linux-gnu.tar.gz
+            ${{ runner.temp }}/pi-dist/SHA256SUMS.txt
