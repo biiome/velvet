@@ -1706,7 +1706,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/getvelvet/velvet/releases/latest",
+                "/repos/biiome/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",
@@ -1859,7 +1859,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/getvelvet/velvet/releases/latest",
+                "/repos/biiome/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",
@@ -1935,7 +1935,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/getvelvet/velvet/releases/latest",
+                "/repos/biiome/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",
