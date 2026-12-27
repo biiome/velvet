@@ -3078,7 +3078,7 @@ async fn play_stream_inner(
         )
         .await?;
         let name = crate::local::filename(&local.file);
-        if crate::is_remux_release("", Some(&name)) {
+        if crate::is_remux_release("", Some(name)) {
             return Err(remux_disabled_error());
         }
         let size = local.file.revision.size_bytes;
@@ -3880,7 +3880,7 @@ pub(crate) async fn resolve_candidate_for_watch(
         WatchChoice::Automatic(work) => work,
     };
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
-        if crate::is_remux_release("", Some(&crate::local::filename(&local.file))) {
+        if crate::is_remux_release("", Some(crate::local::filename(&local.file))) {
             return Err(WatchResolveError {
                 fallback: SourceFallback::Continue,
                 error: remux_disabled_error(),
