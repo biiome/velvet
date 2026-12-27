@@ -127,7 +127,7 @@ jobs:
           install -m 0755 target/release/velvet-brain "${STAGE_DIR}/velvet-brain"
           ln -s velvet-brain "${STAGE_DIR}/velvet"
           printf '%s\n' "$VERSION" > "${STAGE_DIR}/VERSION"
-          cp velvet.example.toml LICENSE README.md "${STAGE_DIR}/"
+          cp docs/velvet.example.toml LICENSE README.md "${STAGE_DIR}/"
           (cd "$STAGE_DIR" && sha256sum velvet-brain VERSION velvet.example.toml LICENSE README.md > SHA256SUMS.txt)
 
           tar -C "$DIST_DIR" -czf "${DIST_DIR}/${ARCHIVE}" "$PKG_ROOT"
