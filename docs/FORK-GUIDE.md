@@ -59,7 +59,17 @@ Movies that have not yet been released digitally (future releases or theatrical-
   - `search` (all search paths) and `recall` (local-only cache check so theatrical-only titles never flash before `/api/v1/search` merges).
   - `filter_discovery` (`/api/v1/discovery` lens pages, active for both restricted and unrestricted profiles).
 
-### C. Fork-Scoped Self-Updater & GitHub Actions Pi Release
+### C. Preserve AIOStreams / Custom-Addon Stream Order
+
+When `builtin_scrapers` is disabled and a custom Stremio addon (such as AIOStreams) is active, Velvet trusts the addon's own sorting/filtering and uses its first playable cached result as the default (`auto_play`) instead of letting Goose v2 scramble the list.
+
+- **Order preservation ([`crates/velvet-brain/src/lib.rs`](../crates/velvet-brain/src/lib.rs)):**
+  - In `rank_with_goose_v2_signals`, activates automatically when `!self.plugins.builtin_scrapers_enabled() && self.plugins.active_addon_count() > 0`.
+  - Still runs `velvet_ranker::rank_candidates_v2_for_profile` so every stream receives full UI metadata (`parsed`, `provenance`, `print`, `optical_badge`, `why`) and hardware compatibility vetoes (unsupported codec, Hi10p, DV FEL, over-resolution, over-bitrate, CAM, 3D, AVI).
+  - Keeps addon streams intact through the English movie title-token filter and trusts the addon's episode matcher (avoiding false `VETO_IDENTITY_AMBIGUOUS` vetoes on playback links).
+  - `restore_addon_stream_order` immediately restores input order partitioned into three tiers: feasible cached streams (first one becomes `auto_play`) → feasible uncached streams → hardware-vetoed streams (at bottom with `veto_line` intact). Owned local/adapter files still precede remote streams when present.
+
+### D. Fork-Scoped Self-Updater & GitHub Actions Pi Release
 
 - **Updater target ([`crates/velvet-brain/src/update_check.rs`](../crates/velvet-brain/src/update_check.rs)):** `GITHUB_OWNER` is set to `"biiome"` so `velvet-brain update` and background update checks target `biiome/velvet` releases instead of upstream `getvelvet/velvet`.
 - **Automated ARM64 CI releases ([`.github/workflows/pi-release.yml`](../.github/workflows/pi-release.yml)):** Runs on `ubuntu-24.04-arm`, executes `velvet-brain` library tests, builds the release binary with `VELVET_BUILD_VERSION`, packages `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` + `SHA256SUMS.txt`, and publishes a GitHub Release on `biiome/velvet` (triggered via `pi-vX.Y.Z` tags or manual `workflow_dispatch`).
@@ -119,6 +129,7 @@ systemctl --user status velvet-brain.service --no-pager
 
 1. **REMUX filter:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` for a popular 4K movie should return `0` REMUX candidates; `POST /api/v1/streams/play` with a REMUX candidate should return HTTP `422` (`REMUX_DISABLED`).
 2. **Digital-release filter:** `GET http://127.0.0.1:7420/api/v1/home` should not list upcoming or theatrical-only movies in `warm-movies`.
+3. **AIOStreams order preservation:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` with `builtin_scrapers = false` and AIOStreams active should keep AIOStreams' exact stream order for feasible cached streams and pick AIOStreams' first playable cached stream as `auto_play`.
 
 ### TV Provisioning Notes
 
@@ -163,8 +174,8 @@ git fetch upstream --tags
 git checkout -b upgrade/vX.Y.Z
 git rebase upstream/master   # or: git rebase vX.Y.Z
 ```
-- Resolve any merge conflicts while preserving both fork features (REMUX blocking + digital-release filtering).
-- If `rust-toolchain.toml` bumped the Rust version, make sure the build PC installs the new pinned toolchain (`rustup target add aarch64-unknown-linux-gnu`) before cross-compiling.
+- Resolve any merge conflicts while preserving all fork features (REMUX blocking, digital-release filtering, and AIOStreams/custom-addon order preservation).
+- If `rust-toolchain.toml` bumped the Rust version, make sure the build PC installs the new pinned toolchain (`rustup target add aarch64-unknown-linux-gnu`) before cross-compiling (or offload the ARM64 build to GitHub Actions via `gh workflow run pi-release.yml -R biiome/velvet --ref master`).
 
 ### 4. Verify Contracts, Hygiene, and Tests
 - On Pi: run `cargo fmt --check`, `python3 scripts/check-contracts.py`, and `bash scripts/check-hygiene.sh`.
@@ -177,7 +188,7 @@ Download `velvet-plugins.tar.gz` and `SHA256SUMS.txt` from the matching `getvelv
 1. Atomically swap `~/.local/bin/velvet-brain` and run `systemctl --user restart velvet-brain.service`.
 2. Run `velvet-brain doctor --probe --json` and verify:
    - `brain_reachable: true`, `config_ok: true`, updated `version`, `TMDb` & `TorBox` slots `status: "ok"`.
-   - Live REMUX filter & digital-release filter smoke tests pass.
+   - Live REMUX filter, digital-release filter, and AIOStreams order preservation smoke tests pass.
 3. Update TV APKs (`velvet-tv.apk` from the matching release) when desired, and verify connected TVs in `doctor --json`.
 4. Merge/fast-forward `upgrade/vX.Y.Z` into `master` and push to `origin` (`biiome/velvet`) — use `--force-with-lease` only if you rebased already-pushed fork commits; otherwise prefer a normal merge commit on `master` to avoid rewriting published history.
 

@@ -4168,6 +4168,8 @@ impl BrainState {
     ) -> (Vec<StreamCandidate>, Vec<usize>) {
         use velvet_ranker::{CandidateSignals, CurationTier, IdentityTier, OutcomeSignal};
         let kind = request.kind;
+        let preserve_addon_order =
+            !self.plugins.builtin_scrapers_enabled() && self.plugins.active_addon_count() > 0;
         // A wrestling show or event is matched date-first (see
         // `wrestling::WrestlingTarget::identity`); local reads only.
         let wrestling_target = wrestling::target_for_request(self, request).await;
@@ -4208,6 +4210,7 @@ impl BrainState {
                 let mut keep = mask.into_iter();
                 candidates.retain(|c| {
                     keep.next().unwrap_or(false)
+                        || preserve_addon_order
                         || local::is_candidate(c)
                         || adapters::is_candidate(c)
                 });
@@ -4343,13 +4346,23 @@ impl BrainState {
                         None if exact_movie => IdentityTier::Exact,
                         None => IdentityTier::Plausible,
                     },
-                    _ => episode_identity(
-                        &c.raw_title,
-                        c.filename.as_deref(),
-                        &wanted_episodes,
-                        kind,
-                        wrestling_target.as_ref(),
-                    ),
+                    _ => {
+                        let tier = episode_identity(
+                            &c.raw_title,
+                            c.filename.as_deref(),
+                            &wanted_episodes,
+                            kind,
+                            wrestling_target.as_ref(),
+                        );
+                        if preserve_addon_order
+                            && tier == IdentityTier::Ambiguous
+                            && velvet_plugins::PluginHost::is_playback_stream(&c.id)
+                        {
+                            IdentityTier::Plausible
+                        } else {
+                            tier
+                        }
+                    }
                 };
                 let foreign = is_foreign_only_release(
                     &c.raw_title,
@@ -4540,7 +4553,21 @@ impl BrainState {
                 }
             })
             .collect();
+        let orig_order: Option<HashMap<(String, Option<u32>), VecDeque<usize>>> =
+            preserve_addon_order.then(|| {
+                let mut map: HashMap<(String, Option<u32>), VecDeque<usize>> =
+                    HashMap::with_capacity(candidates.len());
+                for (idx, c) in candidates.iter().enumerate() {
+                    map.entry((c.id.clone(), c.file_idx))
+                        .or_default()
+                        .push_back(idx);
+                }
+                map
+            });
         velvet_ranker::rank_candidates_v2_for_profile(&mut candidates, device, &room, &signals);
+        if let Some(mut order) = orig_order {
+            restore_addon_stream_order(&mut candidates, &mut order);
+        }
         // On LAN phone resolves, clarify over-link vetoes so Choose Source doesn't blame
         // the home network ("Too heavy for this connection") when the cap is phone-sized.
         if request.device_id.is_none()
@@ -5653,6 +5680,37 @@ const LEGACY_CONTAINER_PENALTY: i32 = 2_000;
 /// staying above CAM (-2500) and uncached (-1000).
 const FOREIGN_ONLY_LANGUAGE_PENALTY: i32 = 650;
 
+fn restore_addon_stream_order(
+    candidates: &mut [StreamCandidate],
+    orig_order: &mut HashMap<(String, Option<u32>), VecDeque<usize>>,
+) {
+    let mut keyed: Vec<(u8, usize, usize)> = candidates
+        .iter()
+        .enumerate()
+        .map(|(cur_idx, c)| {
+            let tier = if c.veto == 0 && c.score > 0 && c.cached {
+                0
+            } else if c.veto == 0 && c.score > 0 {
+                1
+            } else {
+                2
+            };
+            let orig_idx = orig_order
+                .get_mut(&(c.id.clone(), c.file_idx))
+                .and_then(VecDeque::pop_front)
+                .unwrap_or(usize::MAX);
+            (tier, orig_idx, cur_idx)
+        })
+        .collect();
+    keyed.sort_unstable();
+    let mut slots: Vec<Option<StreamCandidate>> = candidates.iter().cloned().map(Some).collect();
+    for (dst, (_, _, src)) in candidates.iter_mut().zip(keyed) {
+        if let Some(item) = slots[src].take() {
+            *dst = item;
+        }
+    }
+}
+
 /// Post-rank cleanup: drop movie candidates whose release text names a
 /// different film (title tokens / year ±1), demote AVI/XviD releases and
 /// explicitly non-preferred-language-only encodes, and re-sort.
@@ -6747,6 +6805,164 @@ mod tests {
             Some("ko"),
         );
         assert_eq!(kr_film[0].score, 1850);
+    }
+
+    #[tokio::test]
+    async fn custom_addon_only_preserves_addon_stream_order_with_hardware_vetoes() {
+        let dir = std::env::temp_dir().join(format!("velvet-addon-order-{}", uuid::Uuid::new_v4()));
+        let mut secrets = velvet_plugins::SecretConfig::default();
+        config::set_addon(
+            &mut secrets,
+            "aiostreams",
+            velvet_plugins::AddonSecret {
+                url: "https://addon.example.com/manifest.json".into(),
+                playback_links: true,
+                ..Default::default()
+            },
+        );
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    builtin_scrapers: false,
+                    ..Default::default()
+                },
+                secrets,
+            )
+            .await
+            .unwrap(),
+        );
+        let device = DeviceProfile {
+            max_width: 3840,
+            max_height: 2160,
+            supports_av1: false,
+            supports_hevc: true,
+            ..DeviceProfile::fire_tv_aftdct31("tv")
+        };
+        let addon_cand = |hex: &str, title: &str, cached: bool| -> StreamCandidate {
+            let mut c = candidate(title, Some(title), 0, cached);
+            c.id = format!("aiostreams:play:{hex}");
+            c.provider = "aiostreams".into();
+            c.info_hash = None;
+            c.size_bytes = 2_500_000_000;
+            c
+        };
+
+        // 1. Series: AIOStreams returns 1080p first, then 2160p, then uncached, and an
+        //    unsupported AV1 stream at #0 -> AV1 is vetoed to the bottom, and the first
+        //    playable cached AIOStreams stream (1080p) stays #0 ahead of 2160p.
+        let series_req = v2_request(MediaKind::Series, "The Blacklist", Some(1), Some(5));
+        let ranked = brain
+            .rank_with_goose_v2(
+                vec![
+                    addon_cand(
+                        "00000000000000000000000000000001",
+                        "The.Blacklist.S01E05.1080p.WEB-DL.AV1-GRP.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000002",
+                        "The.Blacklist.S01E05.1080p.NF.WEB-DL.DDP5.1.H.264-NTb.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000003",
+                        "The.Blacklist.S01E05.2160p.WEB-DL.2xRus.Eng.TrollUHD-ULTRAHDCLUB.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000004",
+                        "The.Blacklist.S01E05.1080p.BluRay.x264-ROVERS.mkv",
+                        false,
+                    ),
+                    // Different SxxEyy numbering on a playback link trusts AIOStreams' strict matcher.
+                    addon_cand(
+                        "00000000000000000000000000000005",
+                        "The.Blacklist.S01E99.1080p.WEB-DL.H.264-ALT.mkv",
+                        true,
+                    ),
+                ],
+                &series_req,
+                &device,
+                Some("en"),
+                (2700, true),
+                (Some(1), Some(5)),
+            )
+            .await;
+        let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "aiostreams:play:00000000000000000000000000000002",
+                "aiostreams:play:00000000000000000000000000000003",
+                "aiostreams:play:00000000000000000000000000000005",
+                "aiostreams:play:00000000000000000000000000000004",
+                "aiostreams:play:00000000000000000000000000000001",
+            ]
+        );
+        assert!(ranked[0].cached && ranked[0].score > 0 && ranked[0].veto == 0);
+        assert_eq!(ranked[4].veto, velvet_ranker::VETO_CODEC_UNSUPPORTED);
+
+        // 2. Movie: an alternate/foreign-titled #1 pick from AIOStreams is NOT dropped by
+        //    the English movie title token filter and stays #0.
+        let movie_req = v2_request(MediaKind::Movie, "Parasite", None, None);
+        let movie_ranked = brain
+            .rank_with_goose_v2(
+                vec![
+                    addon_cand(
+                        "00000000000000000000000000000010",
+                        "Gisaengchung.2019.1080p.BluRay.x264-GRP.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000011",
+                        "Parasite.2019.2160p.UHD.BluRay.x265-IAMABLE.mkv",
+                        true,
+                    ),
+                ],
+                &movie_req,
+                &device,
+                Some("ko"),
+                (7920, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(movie_ranked.len(), 2);
+        assert_eq!(
+            movie_ranked[0].id,
+            "aiostreams:play:00000000000000000000000000000010"
+        );
+
+        // 3. Built-in scrapers enabled keeps standard Goose v2 ranking (2160p beats 1080p).
+        brain.plugins.set_builtin_scrapers(true);
+        let standard = brain
+            .rank_with_goose_v2(
+                vec![
+                    addon_cand(
+                        "00000000000000000000000000000020",
+                        "The.Blacklist.S01E05.1080p.NF.WEB-DL.DDP5.1.H.264-NTb.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000021",
+                        "The.Blacklist.S01E05.2160p.AMZN.WEB-DL.DDP5.1.H.265-XEBEC.mkv",
+                        true,
+                    ),
+                ],
+                &series_req,
+                &device,
+                Some("en"),
+                (2700, true),
+                (Some(1), Some(5)),
+            )
+            .await;
+        assert_eq!(
+            standard[0].id,
+            "aiostreams:play:00000000000000000000000000000021"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn item(id: &str, kind: MediaKind) -> MediaItem {

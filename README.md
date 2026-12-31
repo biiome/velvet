@@ -10,7 +10,18 @@
 [![Protocol & WIT: MIT](https://img.shields.io/badge/protocol%20%26%20WIT-MIT-5C1420.svg)](docs/legal/LICENSE-MIT)
 [![Status: V1 Preview](https://img.shields.io/badge/status-V1%20Preview-1C1917.svg)](https://getvelvet.tv)
 
-[**getvelvet.tv**](https://getvelvet.tv) · [Install](#getting-started) · [Screens](#real-screens) · [Phone Remote](#phone-remote--watch-here) · [Coming from another app](docs/FOR-YOUR-SETUP.md) · [Architecture](#architecture-at-a-glance) · [Docs](#documentation)
+[**getvelvet.tv**](https://getvelvet.tv) · [Fork changes](#fork-changes-biiomevelvet) · [Install](#getting-started) · [Screens](#real-screens) · [Phone Remote](#phone-remote--watch-here) · [Coming from another app](docs/FOR-YOUR-SETUP.md) · [Architecture](#architecture-at-a-glance) · [Docs](#documentation)
+
+## Fork Changes (`biiome/velvet`)
+
+This is a maintained personal fork of [`getvelvet/velvet`](https://github.com/getvelvet/velvet) deployed on a Raspberry Pi (`aarch64` Linux). All changes live inside `velvet-brain` so upstream TV clients, `velvet-proto`, and the `velvet-ranker` Goose kernel remain 100% compatible.
+
+- **Block REMUX streams from playback:** Filters untouched 40–80 GB Blu-ray/UHD REMUX disc rips out of stream resolution, Release Radar, Season Planner, and playback (with an HTTP `422 REMUX_DISABLED` safety net) while leaving normal WEB-DL, WEBRip, and BluRay encodes untouched.
+- **Hide titles without a digital release:** Hides upcoming and theatrical-only movies (and unreleased shows) from Home rails, browse feeds, search, recall, and discovery lenses using cached TMDb digital/physical release dates, while always keeping owned local/adapter media visible.
+- **Preserve AIOStreams / custom-addon stream order:** When built-in scrapers are disabled and a custom addon (such as AIOStreams) is configured, preserves the addon's own sorted stream order and defaults `auto_play` to the first hardware-compatible cached stream instead of letting Goose v2 re-sort it, while keeping UI badges and device hardware vetoes intact.
+- **Fork-scoped Raspberry Pi ARM64 builds & updater:** Points `velvet-brain update` at `biiome/velvet` and adds a native `ubuntu-24.04-arm` GitHub Actions release workflow ([`.github/workflows/pi-release.yml`](.github/workflows/pi-release.yml)) for `aarch64-unknown-linux-gnu`.
+
+See [docs/FORK-GUIDE.md](docs/FORK-GUIDE.md) for architecture notes, build/deploy commands, and the upstream upgrade checklist.
 
 ## Pick a movie. Press OK.
 
