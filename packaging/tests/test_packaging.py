@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for Velvet's deterministic packaging generators and ELF ABI gate."""
+"""Unit tests for Velvet's deterministic packaging generators and ELF and Mach-O ABI gates."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import ast
 import hashlib
 import importlib.util
 import json
+import os
 import pathlib
 import plistlib
 import shutil
@@ -43,6 +44,7 @@ def _synthetic_checksums(extra: list[str] | None = None, reverse: bool = False) 
         "velvet-plugins.tar.gz",
         "velvet-tv.apk",
         "velvet-webos.ipk",
+        "velvet-tizen-unsigned.wgt",
         "THIRD_PARTY_NOTICES.md",
     ]
     if extra:
@@ -83,6 +85,11 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertIn('bin.install "velvet-brain"', formula)
             self.assertIn('bin.install_symlink bin/"velvet-brain" => "velvet"', formula)
             self.assertIn('(pkgshare/"plugins").install Dir["plugins/*.component.wasm"]', formula)
+            self.assertIn(
+                'pkgshare.install "velvet.example.toml", "LICENSE", "LICENSE-MIT",\n'
+                '                     "THIRD_PARTY_NOTICES.md"\n',
+                formula,
+            )
             self.assertIn('(var/"velvet/plugins").mkpath', formula)
             self.assertIn("service do", formula)
             self.assertIn('VELVET_PLUGINS_DIR:  var/"velvet/plugins"', formula)
@@ -453,6 +460,95 @@ No version information found in this file.
             data,
             {"com.apple.security.cs.allow-unsigned-executable-memory": True},
         )
+
+
+class TestStageWebTv(unittest.TestCase):
+    """scripts/stage-web-tv.py on a copy of the checkout. The real cores need a Zig build, so these are stand-ins."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name) / "velvet"
+        repo = PACKAGING_DIR.parent
+        for name in ("client-tv/web-shell", "client-tv/webos", "docs/legal"):
+            shutil.copytree(repo / name, self.root / name, ignore=shutil.ignore_patterns("tests", "dist", "wasm"))
+        (self.root / "scripts").mkdir()
+        for name in ("LICENSE", "scripts/stage-web-tv.py"):
+            shutil.copyfile(repo / name, self.root / name)
+        self._write_cores("client-tv/web-shell/wasm", b"built")
+
+    def _write_cores(self, directory: str, data: bytes) -> None:
+        (self.root / directory).mkdir()
+        for name in ("velvet_core.wasm", "velvet_core_simd.wasm"):
+            (self.root / directory / name).write_bytes(data)
+
+    def _stage(self, out: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(self.root / "scripts/stage-web-tv.py"), "--platform", "webos", "--out", str(self.root / out)],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_cores_left_by_an_older_checkout_are_neither_in_the_way_nor_shipped(self) -> None:
+        self._write_cores("client-tv/webos/wasm", b"stale")
+        result = self._stage("app")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / "app/wasm/velvet_core.wasm").read_bytes(), b"built")
+
+    def test_any_other_stray_entry_is_still_refused(self) -> None:
+        (self.root / "client-tv/webos/notes").mkdir()
+        result = self._stage("app")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected entry client-tv/webos/notes", result.stderr)
+
+
+
+class TestMachoAbiStep(unittest.TestCase):
+    """Runs release.yml's own brain-macos step against a stub `otool`."""
+
+    SYSTEM = ("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", "/usr/lib/libSystem.B.dylib")
+
+    def _run(self, dylibs: tuple[str, ...] = SYSTEM, minos: str = "11.0", extra: str = "") -> subprocess.CompletedProcess[str]:
+        workflow = yaml.safe_load((PACKAGING_DIR.parent / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+        job = workflow["jobs"]["brain-macos"]
+        step = next(s for s in job["steps"] if s.get("name", "").startswith("Verify Mach-O ABI"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "libraries").write_text(
+                "bin:\n" + "".join(f"\t{d} (compatibility version 1.0.0, current version 1.0.0)\n" for d in dylibs),
+                encoding="utf-8",
+            )
+            (root / "commands").write_text(
+                "bin:\nLoad command 0\n      cmd LC_SEGMENT_64\nLoad command 1\n      cmd LC_BUILD_VERSION\n"
+                f" platform 1\n    minos {minos}\n      sdk 27.3\n{extra}",
+                encoding="utf-8",
+            )
+            otool = root / "otool"
+            otool.write_text('#!/bin/sh\ncase "$1" in -L) f=libraries ;; -l) f=commands ;; esac\ncat "${0%/*}/$f"\n', encoding="utf-8")
+            otool.chmod(0o755)
+            env = {**os.environ, **job["env"], "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"}
+            return subprocess.run(["bash", "-c", step["run"]], cwd=root, env=env, capture_output=True, text=True)
+
+    def test_accepts_system_libraries_at_or_below_the_ceiling(self) -> None:
+        for minos in ("11.0", "11.0.0", "10.15", "10.15.7"):
+            with self.subTest(minos):
+                res = self._run(minos=minos)
+                self.assertEqual(res.returncode, 0, msg=res.stderr)
+                self.assertEqual(res.stdout.count(f"minos {minos}"), 2)
+
+    def test_rejects_bad_linkage_and_versions(self) -> None:
+        rpath = "Load command 2\n          cmd LC_RPATH\n         path /tmp (offset 12)\n"
+        cases = [
+            ({"dylibs": (*self.SYSTEM, lib)}, "system dylibs only")
+            for lib in ("/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/lib/libz.dylib", "@rpath/libfoo.dylib", "/usr/lib/../local/lib/libz.dylib")
+        ]
+        cases += [({"dylibs": ()}, "system dylibs only"), ({"extra": rpath}, "LC_RPATH")]
+        cases += [({"minos": v}, "newer than 11.0") for v in ("11.0.1", "11.1", "12.0", "26.0")]
+        cases += [({"minos": v}, "invalid macOS version") for v in ("n/a", "11.", "11.0.x", "11.0.0.1")]
+        for kwargs, message in cases:
+            with self.subTest(**kwargs):
+                res = self._run(**kwargs)
+                self.assertEqual(res.returncode, 1, msg=res.stdout)
+                self.assertIn(message, res.stderr)
 
 
 if __name__ == "__main__":

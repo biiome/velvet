@@ -9,7 +9,7 @@
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Clippy for installed rustup targets (Windows GNU,
 #                                 macOS arm64). Requires `zig` on PATH to
-#                                 cross-compile turso/velvet-ranker C code.
+#                                 cross-compile the libsqlite3-sys and ring C code.
 #                                 Native CI covers Windows MSVC and runs OS tests.
 #   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
 #                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
@@ -93,7 +93,7 @@ run_site() {
   if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
     node --test "$ROOT/web-remote/app.test.mjs"
   fi
-  for js in "$ROOT"/client-tv/webos/js/*.js "$ROOT"/site/public/assets/site.js; do
+  for js in "$ROOT"/client-tv/{web-shell,webos,tizen}/js/*.js "$ROOT"/site/public/assets/site.js; do
     [[ -f "$js" ]] && node --check "$js"
   done
   if [[ -d "$ROOT/site" ]]; then
@@ -128,16 +128,13 @@ run_site() {
 }
 
 run_zig_tests() {
-  echo "==> [zig] Core + text/UI unit tests and LG webOS Wasm32 core"
+  echo "==> [zig] Core + text/UI unit tests, Wasm32 core, and the LG webOS and Samsung Tizen shells"
   (cd "$ROOT/client-tv/engine" && zig build test wasm --summary all)
-  mkdir -p "$ROOT/client-tv/webos/wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core.wasm" "$ROOT/client-tv/webos/wasm/velvet_core.wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$ROOT/client-tv/webos/wasm/velvet_core_simd.wasm"
-  cp "$ROOT/client-tv/engine/zig-out/web/abi_layout.js" "$ROOT/client-tv/webos/js/abi_layout.js"
+  python3 "$ROOT/scripts/stage-web-tv.py" --sync-core
   if command -v node >/dev/null 2>&1; then
-    node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
+    node --test "$ROOT"/client-tv/{webos,tizen}/tests/*.test.mjs
   else
-    echo "error: node is required to run LG webOS tests" >&2
+    echo "error: node is required to run the LG webOS and Samsung Tizen tests" >&2
     return 1
   fi
 }
@@ -152,22 +149,25 @@ run_cross_clippy() {
   installed="$(rustup target list --installed)"
   mkdir -p "$xcc"
   if command -v zig >/dev/null 2>&1; then
-    cat > "$xcc/win-cc" <<'WRAP'
+    # cc-rs also passes its own --target, in a form `zig cc` rejects; drop it.
+    local cc_target
+    for cc_target in win-cc:x86_64-windows-gnu mac-arm-cc:aarch64-macos-none; do
+      cat > "$xcc/${cc_target%%:*}" <<WRAP
 #!/bin/sh
 first=1
-for a in "$@"; do
-  if [ "$first" = 1 ]; then
+for a in "\$@"; do
+  if [ "\$first" = 1 ]; then
     set --
     first=0
   fi
-  case "$a" in
-    --target=x86_64-pc-windows-gnu) continue ;;
+  case "\$a" in
+    --target=*) continue ;;
   esac
-  set -- "$@" "$a"
+  set -- "\$@" "\$a"
 done
-exec zig cc -target x86_64-windows-gnu "$@"
+exec zig cc -target ${cc_target#*:} "\$@"
 WRAP
-    printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
+    done
     printf '#!/bin/sh\nexec zig ar "$@"\n' > "$xcc/zig-ar"
     chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc" "$xcc/zig-ar"
   fi
@@ -182,16 +182,6 @@ WRAP
         if [[ "$(uname -s)" == Darwin && -z "${AR_x86_64_pc_windows_gnu:-${TARGET_AR:-${AR:-}}}" ]]; then
           export AR_x86_64_pc_windows_gnu="$xcc/zig-ar"
         fi
-      fi
-      # Turso runs an unprefixed windres for the Windows version resource.
-      # Keep the adapter local to this target and preserve the LLVM driver name.
-      if ! command -v windres >/dev/null 2>&1; then
-        VELVET_WINDRES="$(python3 "$ROOT/scripts/ndk_tools.py")"
-        export VELVET_WINDRES
-        mkdir -p "$xcc/win-tools"
-        printf '#!/bin/sh\nexec "$VELVET_WINDRES" --target=pe-x86-64 "$@"\n' > "$xcc/win-tools/windres"
-        chmod +x "$xcc/win-tools/windres"
-        export PATH="$xcc/win-tools:$PATH"
       fi
       cargo clippy --locked --target x86_64-pc-windows-gnu \
         -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins -p velvet-ranker --all-targets -- -D warnings
@@ -209,7 +199,7 @@ WRAP
         export CC_aarch64_apple_darwin="${CC_aarch64_apple_darwin:-$xcc/mac-arm-cc}"
       fi
       cargo clippy --locked --target aarch64-apple-darwin \
-        -p velvet-brain -p velvet-mcp -p velvet-artwork --all-targets -- -D warnings
+        -p velvet-brain -p velvet-mcp -p velvet-artwork -p velvet-plugins --all-targets -- -D warnings
     )
     ran=1
   else

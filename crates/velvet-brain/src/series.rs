@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -142,6 +143,8 @@ pub fn served_discovery_catalog(tmdb_catalog: bool) -> &'static DiscoveryCatalog
             .filter(|c| !is_tmdb_only_group(&c.group))
             .cloned()
             .collect(),
+        library: None,
+        addon_catalogs_warming: false,
     })
 }
 
@@ -304,7 +307,11 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("genre:anime:35", "Comedy & Slice of Life", "genre", "anime"),
         cat("genre:anime:18", "Drama", "genre", "anime"),
     ];
-    DiscoveryCatalog { categories: cats }
+    DiscoveryCatalog {
+        categories: cats,
+        library: None,
+        addon_catalogs_warming: false,
+    }
 }
 
 fn cat(id: &str, label: &str, group: &str, section: &str) -> DiscoveryCategory {
@@ -331,8 +338,15 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "radar_anime" => return ("Radar Anime".into(), "anime".into()),
         _ => {}
     }
+    if let Some((title, section)) = crate::library::feed_meta(feed) {
+        return (title.into(), section.into());
+    }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
         return (c.label.clone(), c.section.clone());
+    }
+    if let Some((_, type_, _)) = velvet_plugins::parse_addon_catalog_feed(feed) {
+        let section = velvet_plugins::section_for_catalog_type(type_).unwrap_or("movies");
+        return (feed.replace(['_', ':'], " "), section.into());
     }
     let section = if feed.contains("anime") {
         "anime"
@@ -342,6 +356,586 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "movies"
     };
     (feed.replace(['_', ':'], " "), section.into())
+}
+
+/// Kitsu-only catalog entries become the native `work:<id>` card when the
+/// identity graph knows that Kitsu id; otherwise they are dropped, because
+/// Velvet has no detail or playback path for `anime:kitsu-<id>` yet.
+async fn resolve_kitsu_only_items(state: &BrainState, items: &mut Vec<MediaItem>) {
+    let mut resolved = Vec::with_capacity(items.len());
+    for mut item in items.drain(..) {
+        let Some(kitsu) = item
+            .id
+            .strip_prefix(velvet_plugins::KITSU_ONLY_PREFIX)
+            .map(str::to_owned)
+        else {
+            resolved.push(item);
+            continue;
+        };
+        let Ok(Some(work_id)) = state
+            .db
+            .resolve_work_id("kitsu", "anime", &kitsu, None)
+            .await
+        else {
+            continue;
+        };
+        if let Ok(Some(work)) = state.db.get_work(work_id).await {
+            item.id = format!("work:{work_id}");
+            item.work_id = Some(work_id);
+            // Addons often list films as `anime`; a film opens and plays as one.
+            item.kind = if work.entity_kind == velvet_proto::EntityKind::Movie {
+                MediaKind::Movie
+            } else {
+                MediaKind::Anime
+            };
+            resolved.push(item);
+        }
+    }
+    *items = resolved;
+}
+
+fn artwork_fields(item: &mut MediaItem) -> [(ArtworkVariant, &mut Option<String>); 4] {
+    [
+        (ArtworkVariant::Poster, &mut item.poster_path),
+        (ArtworkVariant::Landscape, &mut item.landscape_path),
+        (ArtworkVariant::Backdrop, &mut item.backdrop_path),
+        (ArtworkVariant::Clearlogo, &mut item.clearlogo_path),
+    ]
+}
+
+/// Give each card the artwork Velvet already has for the title it goes by, as
+/// far as that works. What an addon sent only fills the gaps.
+pub(crate) async fn prefer_stored_artwork(state: &BrainState, mut items: Vec<&mut MediaItem>) {
+    let shared: Vec<&str> = items
+        .iter()
+        .filter(|item| item.ids.tmdb.is_some() || item.work_id.is_some())
+        .map(|item| item.id.as_str())
+        .collect();
+    let stored = state
+        .db
+        .get_catalog_items_with_raw_artwork(&shared)
+        .await
+        .unwrap_or_default()
+        .0;
+    for item in &mut items {
+        let Some(mut kept) = stored.get(&item.id).cloned() else {
+            continue;
+        };
+        // Merging never carries anything from a show to a film or back.
+        if (kept.kind == MediaKind::Movie) != (item.kind == MediaKind::Movie) {
+            continue;
+        }
+        state.strip_dead_artwork_paths(&mut kept).await;
+        for (_, field) in artwork_fields(&mut kept) {
+            field.take_if(|path| {
+                velvet_db::is_external_artwork(path)
+                    && velvet_artwork::validate_artwork_url(path).is_err()
+            });
+        }
+        if kept.poster_path.is_some() {
+            item.poster_has_title = kept.poster_has_title;
+            if kept.palette != AdaptivePalette::default() {
+                item.palette = kept.palette;
+            }
+        }
+        if kept.backdrop_path.is_some() {
+            item.backdrop_is_composed = kept.backdrop_is_composed;
+        }
+        for ((_, field), (_, kept)) in artwork_fields(item)
+            .into_iter()
+            .zip(artwork_fields(&mut kept))
+        {
+            if kept.is_some() {
+                *field = kept.take();
+            }
+        }
+    }
+}
+
+type ArtworkSource = (ArtworkVariant, String, String);
+
+/// Addon artwork URLs can carry the addon's own keys, so clients, the catalog
+/// and cached pages only ever get Brain artwork paths. Artwork the Brain
+/// would not fetch is left out. Returns the sources those paths need, which
+/// are not registered yet.
+pub(crate) fn proxy_artwork<'a>(
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
+) -> Vec<ArtworkSource> {
+    proxy_artwork_if(items, velvet_db::is_external_artwork)
+}
+
+fn proxy_artwork_if<'a>(
+    items: impl IntoIterator<Item = &'a mut MediaItem>,
+    wanted: fn(&str) -> bool,
+) -> Vec<ArtworkSource> {
+    let mut sources = Vec::new();
+    for item in items {
+        for (variant, field) in artwork_fields(item) {
+            let Some(url) = field.take_if(|path| wanted(path)) else {
+                continue;
+            };
+            if let Some((path, source)) = crate::brain_artwork_record(variant, &url) {
+                sources.push(source);
+                *field = Some(path);
+            }
+        }
+    }
+    sources
+}
+
+/// For cards of a native page cached earlier: merging once let catalog rows
+/// hand on addon artwork. URLs of the built-in catalogs stay as they are.
+pub(crate) async fn proxy_cached_artwork(state: &BrainState, items: &mut [MediaItem]) {
+    let sources = proxy_artwork_if(items, velvet_db::is_foreign_artwork);
+    for source in &sources {
+        state.defer_artwork(source);
+    }
+    state.persist_artwork_sources(&sources).await;
+}
+
+/// Store addon cards whose artwork went through [`proxy_artwork`], and only
+/// then register `sources`. `Ok(None)`, with nothing left behind, when
+/// `current` turned false on the way.
+pub(crate) async fn store_addon_cards(
+    state: &BrainState,
+    items: &[MediaItem],
+    sources: &[ArtworkSource],
+    observed_at: DateTime<Utc>,
+    current: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Option<Vec<MediaItem>>> {
+    let rows: Vec<_> = sources
+        .iter()
+        .map(|(variant, sha, url)| (crate::artwork_source_kv_key(*variant, sha), url.clone()))
+        .collect();
+    let stored = state
+        .db
+        .upsert_addon_catalog_items(items, &rows, observed_at, current)
+        .await;
+    if !matches!(stored, Ok(None)) {
+        for source in sources {
+            state.defer_artwork(source);
+        }
+    }
+    stored
+}
+
+/// A feed id in the addon-catalog namespace that names no enabled shelf.
+#[derive(Debug)]
+pub(crate) struct UnknownAddonCatalog;
+
+impl std::fmt::Display for UnknownAddonCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("unknown addon catalog feed")
+    }
+}
+
+impl std::error::Error for UnknownAddonCatalog {}
+
+/// The addon catalog shelves `profile` may see. A viewer without external
+/// sources gets none, and no addon is contacted for them.
+pub(crate) async fn viewer_addon_shelves(
+    state: &BrainState,
+    profile: &velvet_proto::profiles::Profile,
+) -> velvet_plugins::AddonShelves {
+    if crate::parental::external_sources_allowed(profile) {
+        state.plugins.addon_catalog_shelves().await
+    } else {
+        Default::default()
+    }
+}
+
+/// Key prefix of every cached addon-catalog page.
+fn addon_feed_cache_prefix() -> String {
+    format!(
+        "{FEED_PAGE_CACHE_VERSION}:{}",
+        velvet_plugins::ADDON_CATALOG_FEED_PREFIX
+    )
+}
+
+/// Cache key of one addon-catalog page. It ends in the addon configuration
+/// the page came from, so a page fetched from an old URL can never answer for
+/// the new one, whichever of the two finishes last.
+fn addon_feed_cache_key(feed: &str, page: u32, source: &str) -> String {
+    format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}:{source}")
+}
+
+/// Whether a cached feed page may stay: anything but an addon-catalog page
+/// whose addon was removed or re-pointed, or whose shelf was switched off,
+/// since. `sources` is [`velvet_plugins::PluginHost::addon_catalog_sources`].
+pub(crate) fn feed_page_is_live(
+    key: &str,
+    sources: &HashMap<String, velvet_plugins::AddonCatalogSource>,
+) -> bool {
+    let Some(rest) = key.strip_prefix(&addon_feed_cache_prefix()) else {
+        return true;
+    };
+    let mut parts = rest.rsplitn(3, ':');
+    let (Some(source), Some(_page), Some(shelf)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let feed = format!("{}{shelf}", velvet_plugins::ADDON_CATALOG_FEED_PREFIX);
+    shelf
+        .split(':')
+        .next()
+        .and_then(|id| sources.get(id))
+        .is_some_and(|live| live.keeps(&feed, source))
+}
+
+/// Orders the writes of durable addon-catalog pages. A deletion is decided
+/// when an addon changes but runs later, and switching a shelf back on brings
+/// its cache key back: what was published since then has to stay.
+#[derive(Clone, Default)]
+pub(crate) struct AddonFeedWrites(Arc<AddonFeedWritesInner>);
+
+#[derive(Default)]
+struct AddonFeedWritesInner {
+    /// Deletions decided so far.
+    prunes: AtomicU64,
+    /// By key, how many deletions had been decided when a page was published.
+    /// Held across each write, so none can land between check and deletion.
+    published: tokio::sync::Mutex<HashMap<String, u64>>,
+}
+
+impl AddonFeedWrites {
+    /// Decide now that the pages [`feed_page_is_live`] rejects are to go.
+    pub(crate) fn prune(
+        &self,
+        sources: HashMap<String, velvet_plugins::AddonCatalogSource>,
+    ) -> AddonFeedPrune {
+        AddonFeedPrune {
+            writes: self.clone(),
+            number: self.0.prunes.fetch_add(1, Ordering::AcqRel) + 1,
+            sources,
+        }
+    }
+}
+
+/// A deletion of dead addon-catalog pages that has yet to run.
+pub(crate) struct AddonFeedPrune {
+    writes: AddonFeedWrites,
+    number: u64,
+    sources: HashMap<String, velvet_plugins::AddonCatalogSource>,
+}
+
+impl AddonFeedPrune {
+    pub(crate) async fn run(self, db: &velvet_db::VelvetDb) -> Result<()> {
+        for key in db.kv_keys_with_prefix(&addon_feed_cache_prefix()).await? {
+            if feed_page_is_live(&key, &self.sources) {
+                continue;
+            }
+            let mut published = self.writes.0.published.lock().await;
+            if published.get(&key).is_some_and(|&at| at >= self.number) {
+                continue;
+            }
+            db.kv_delete(&key).await?;
+            published.remove(&key);
+        }
+        Ok(())
+    }
+}
+
+/// The cached copy of an addon-catalog page: the in-memory memo, else
+/// `brain_kv`. Durable rows are ignored while pages of an older addon
+/// configuration are still being deleted from there.
+async fn cached_addon_page(
+    state: &BrainState,
+    shelf: Option<&velvet_plugins::AddonCatalogFeed>,
+    cache_key: &str,
+) -> Option<(Arc<CachedFeedPage>, DateTime<Utc>)> {
+    if let Some(hit) = state.cached_feed_page(cache_key) {
+        return Some(hit);
+    }
+    if state.addon_feed_prune_pending() {
+        return None;
+    }
+    let (raw, updated_at) = state
+        .db
+        .kv_get_with_updated_at(cache_key)
+        .await
+        .ok()
+        .flatten()?;
+    let mut page = serde_json::from_str::<CachedFeedPage>(&raw).ok()?;
+    // Written before addon artwork was proxied: its URLs can carry keys.
+    let raw_artwork = page.items.iter_mut().any(|item| {
+        artwork_fields(item)
+            .into_iter()
+            .any(|(_, path)| path.as_deref().is_some_and(velvet_db::is_external_artwork))
+    });
+    if raw_artwork {
+        return None;
+    }
+    let page = Arc::new(page);
+    if let Some(shelf) = shelf {
+        remember_addon_page(state, shelf, cache_key, &page, updated_at);
+    }
+    Some((page, updated_at))
+}
+
+/// Memoize a page only while its shelf is configured as it was looked up.
+/// Checked again afterwards, because the configuration can change in between.
+/// Returns whether the page may stay.
+fn remember_addon_page(
+    state: &BrainState,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+    cache_key: &str,
+    page: &Arc<CachedFeedPage>,
+    updated_at: DateTime<Utc>,
+) -> bool {
+    if state.plugins.addon_catalog_is_current(shelf) {
+        state.remember_feed_page(cache_key, page.clone(), updated_at);
+        if state.plugins.addon_catalog_is_current(shelf) {
+            return true;
+        }
+        state.forget_feed_page(cache_key);
+    }
+    false
+}
+
+/// Cache what an addon answered. An empty catalog replaces what was cached
+/// before. An answer to a configuration that is gone is never kept; returns
+/// whether this one is still good.
+async fn publish_addon_page(
+    state: &BrainState,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+    cache_key: &str,
+    page: &Arc<CachedFeedPage>,
+) -> bool {
+    let writes = &state.addon_feed_writes.0;
+    let mut published = writes.published.lock().await;
+    if !state.plugins.addon_catalog_is_current(shelf) {
+        return false;
+    }
+    let number = writes.prunes.load(Ordering::Acquire);
+    let kept = !page.items.is_empty()
+        && match serde_json::to_string(&**page) {
+            Ok(raw) => state.db.kv_set(cache_key, &raw).await.is_ok(),
+            Err(_) => false,
+        }
+        && remember_addon_page(state, shelf, cache_key, page, Utc::now());
+    if kept {
+        published.insert(cache_key.to_owned(), number);
+    } else {
+        state.forget_feed_page(cache_key);
+        let _ = state.db.kv_delete(cache_key).await;
+        published.remove(cache_key);
+    }
+    state.plugins.addon_catalog_is_current(shelf)
+}
+
+/// Paginated Stremio addon catalog feed. Unknown and switched-off feeds are
+/// [`UnknownAddonCatalog`]. While the addon or its manifest does not answer,
+/// the last good page is served, or an empty one, so built-in shelves stay
+/// healthy. An empty catalog the addon confirms is shown as empty.
+/// Pages are cached like other feeds: repeat visits skip the addon, and a page
+/// past its lifetime is served as it is while it refreshes in the background.
+/// When the addon is edited while a page loads, the page is loaded again.
+///
+/// A viewer without external sources gets an empty page before any addon,
+/// cache or shelf name is touched: nothing says whether the shelf exists.
+async fn fetch_addon_catalog_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<FeedPageResponse> {
+    if velvet_plugins::parse_addon_catalog_feed(feed).is_none() {
+        return Err(UnknownAddonCatalog.into());
+    }
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow::anyhow!("profile unavailable"))?;
+    if !crate::parental::external_sources_allowed(&profile) {
+        let (title, section) = feed_meta(feed);
+        return Ok(FeedPageResponse {
+            feed: feed.into(),
+            title,
+            section,
+            page,
+            has_more: false,
+            items: Vec::new(),
+        });
+    }
+    let (title, section) = feed_meta(feed);
+    let mut loaded = AddonPage {
+        title,
+        section,
+        page: None,
+    };
+    for _ in 0..ADDON_CONFIG_RETRIES {
+        if let Some(current) = load_addon_page(state, feed, page).await? {
+            loaded = current;
+            break;
+        }
+    }
+    let (has_more, mut items) = loaded
+        .page
+        .map_or_else(Default::default, |page| (page.has_more, page.items.clone()));
+    // Ids learned since the page was cached.
+    crate::imdb::adopt_known_titles(state, &mut items).await;
+    let mut items = dedupe_by_id(items);
+    overlay_feed_items(state, feed, &loaded.section, &mut items).await;
+    Ok(FeedPageResponse {
+        feed: feed.into(),
+        title: loaded.title,
+        section: loaded.section,
+        page,
+        has_more,
+        items,
+    })
+}
+
+/// How often a page is asked for again because its addon was edited while it
+/// was loading.
+const ADDON_CONFIG_RETRIES: usize = 3;
+
+struct AddonPage {
+    title: String,
+    section: String,
+    /// `None` when there is nothing to show.
+    page: Option<Arc<CachedFeedPage>>,
+}
+
+/// One page of `feed` as its addon is configured now, or `None` when that
+/// changed on the way: what was loaded then belongs to nobody.
+async fn load_addon_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+) -> Result<Option<AddonPage>> {
+    use velvet_plugins::AddonCatalogLookup;
+    let lookup = state.plugins.addon_catalog_feed(feed).await;
+    let (shelf, title, section, source) = match &lookup {
+        AddonCatalogLookup::Unknown => return Err(UnknownAddonCatalog.into()),
+        AddonCatalogLookup::Unavailable(unread) => {
+            (None, &unread.label, &unread.section, &unread.source)
+        }
+        AddonCatalogLookup::Found(shelf) => {
+            (Some(shelf), &shelf.label, &shelf.section, &shelf.source)
+        }
+    };
+    let cache_key = addon_feed_cache_key(feed, page, source);
+    let cached = cached_addon_page(state, shelf, &cache_key).await;
+    let fresh = cached.as_ref().is_some_and(|(_, updated_at)| {
+        velvet_db::is_fresh(*updated_at, Utc::now(), feed_page_ttl_secs(feed))
+    });
+    // The durable copy was awaited, and the addon may have been edited since,
+    // even back to what it was: only the epoch tells.
+    let current = match &lookup {
+        AddonCatalogLookup::Unknown => false,
+        AddonCatalogLookup::Unavailable(unread) => {
+            state.plugins.unread_addon_catalog_is_current(unread)
+        }
+        AddonCatalogLookup::Found(shelf) => state.plugins.addon_catalog_is_current(shelf),
+    };
+    if !current {
+        return Ok(None);
+    }
+    let page_data = match (cached, shelf) {
+        (Some((page_data, _)), Some(shelf)) => {
+            if !fresh {
+                spawn_addon_page_refresh(state, feed, page, shelf.clone(), cache_key);
+            }
+            Some(page_data)
+        }
+        (Some((page_data, _)), None) => Some(page_data),
+        (None, Some(shelf)) => match read_addon_page(state, feed, page, shelf, &cache_key).await {
+            Ok(page_data) => page_data,
+            Err(ShelfChanged) => return Ok(None),
+        },
+        (None, None) => None,
+    };
+    Ok(Some(AddonPage {
+        title: title.clone(),
+        section: section.clone(),
+        page: page_data,
+    }))
+}
+
+/// The addon was edited while its page was being read.
+#[derive(Debug)]
+pub(crate) struct ShelfChanged;
+
+/// Read one page from the addon and cache what it says. `None` when it does
+/// not answer; whatever was cached before then stays.
+async fn read_addon_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+    cache_key: &str,
+) -> Result<Option<Arc<CachedFeedPage>>, ShelfChanged> {
+    let fetched = state.plugins.fetch_addon_catalog_page(shelf, page).await;
+    if !state.plugins.addon_catalog_is_current(shelf) {
+        return Err(ShelfChanged);
+    }
+    let fetched = match fetched {
+        Ok(fetched) => fetched,
+        Err(err) => {
+            tracing::debug!(feed, error = %err, "addon catalog fetch failed");
+            return Ok(None);
+        }
+    };
+    let observed_at = Utc::now();
+    let mut items = fetched.items;
+    resolve_kitsu_only_items(state, &mut items).await;
+    crate::imdb::adopt_known_ids(state, &mut items).await;
+    let items = dedupe_by_id(items);
+    let settled = Arc::new(CachedFeedPage {
+        has_more: fetched.has_more,
+        items: settle_addon_items(state, feed, shelf, items, observed_at).await?,
+    });
+    // Only the addon can say that its catalog is empty, not our being unable
+    // to open any of its titles.
+    if !settled.items.is_empty() || fetched.raw_count == 0 {
+        if !publish_addon_page(state, shelf, cache_key, &settled).await {
+            return Err(ShelfChanged);
+        }
+        crate::imdb::spawn_shelf_lookup(state, cache_key, &settled.items);
+    }
+    Ok(Some(settled))
+}
+
+/// Refresh a stale addon-catalog page off the request path (one per key). It
+/// publishes under the same rules as any read, so an answer to a shelf that
+/// was edited meanwhile is dropped.
+fn spawn_addon_page_refresh(
+    state: &Arc<BrainState>,
+    feed: &str,
+    page: u32,
+    shelf: velvet_plugins::AddonCatalogFeed,
+    cache_key: String,
+) {
+    let Some(job_guard) = state.try_begin_job(&cache_key) else {
+        return;
+    };
+    let state = state.clone();
+    let feed = feed.to_string();
+    tokio::spawn(async move {
+        let _job_guard = job_guard;
+        let _ = read_addon_page(&state, &feed, page, &shelf, &cache_key).await;
+    });
+}
+
+/// Per-viewer and live state of a feed page: attached on every read and never
+/// cached with it.
+async fn overlay_feed_items(
+    state: &Arc<BrainState>,
+    feed: &str,
+    section: &str,
+    items: &mut Vec<MediaItem>,
+) {
+    crate::wrestling::retain_visible(items, state.wrestling_enabled());
+    // Progress is per-user state: never cached, attached in one batched query.
+    if let Err(err) = state.db.attach_latest_progress(items).await {
+        tracing::debug!(feed, error = %err, "batched feed progress failed");
+    }
+    if section == "anime" {
+        // Ratings are a read-path overlay (never cached): linked cards get
+        // their AniList score, pending ones warm a forward link.
+        crate::anime_enrich::refresh_crosswalk_ratings(state, items, Some(state)).await;
+        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, items).await;
+    }
 }
 
 pub async fn fetch_feed_page(
@@ -355,6 +949,9 @@ pub async fn fetch_feed_page(
     }
     if crate::tonight::is_tonight_feed(feed) {
         return crate::tonight::fetch_tonight_feed(state, feed, page).await;
+    }
+    if velvet_plugins::is_addon_catalog_feed(feed) {
+        return fetch_addon_catalog_feed_page(state, feed, page).await;
     }
     if is_unknown_shelf_feed(feed) {
         bail!("unknown studio or network shelf");
@@ -390,20 +987,21 @@ pub async fn fetch_feed_page(
     let cache_key = format!("{FEED_PAGE_CACHE_VERSION}:{feed}:{page}");
     // Deserialized pages are memoized in memory; `brain_kv` is the durable
     // copy (first read after a restart).
-    let cached =
-        match state.cached_feed_page(&cache_key) {
-            Some(hit) => Some(hit),
-            None => match state.db.kv_get_with_updated_at(&cache_key).await {
-                Ok(Some((raw, updated_at))) => serde_json::from_str::<CachedFeedPage>(&raw)
-                    .ok()
-                    .map(|page_data| {
-                        let page_data = Arc::new(page_data);
-                        state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
-                        (page_data, updated_at)
-                    }),
-                _ => None,
+    let cached = match state.cached_feed_page(&cache_key) {
+        Some(hit) => Some(hit),
+        None => match state.db.kv_get_with_updated_at(&cache_key).await {
+            Ok(Some((raw, updated_at))) => match serde_json::from_str::<CachedFeedPage>(&raw) {
+                Ok(mut page_data) => {
+                    proxy_cached_artwork(state, &mut page_data.items).await;
+                    let page_data = Arc::new(page_data);
+                    state.remember_feed_page(&cache_key, page_data.clone(), updated_at);
+                    Some((page_data, updated_at))
+                }
+                Err(_) => None,
             },
-        };
+            _ => None,
+        },
+    };
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
             let mut needs_refresh =
@@ -428,17 +1026,7 @@ pub async fn fetch_feed_page(
         }
     };
 
-    crate::wrestling::retain_visible(&mut items, state.wrestling_enabled());
-    // Progress is per-user state: never cached, attached in one batched query.
-    if let Err(err) = state.db.attach_latest_progress(&mut items).await {
-        tracing::debug!(feed, error = %err, "batched feed progress failed");
-    }
-    if section == "anime" {
-        // Ratings are a read-path overlay (never cached): linked cards get
-        // their AniList score, pending ones warm a forward link.
-        crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
-        crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
-    }
+    overlay_feed_items(state, feed, &section, &mut items).await;
 
     Ok(FeedPageResponse {
         feed: feed.into(),
@@ -688,17 +1276,49 @@ fn spawn_warm_feed_materialization(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn finish_feed_page(
+/// The items of a fetched feed page as they are cached: without per-viewer
+/// state, anime unified, and merged with what the catalog already knew.
+async fn settle_feed_items(
     state: &Arc<BrainState>,
     feed: &str,
-    _is_boxoffice: bool,
-    cache_key: &str,
-    has_more: bool,
     mut items: Vec<MediaItem>,
     observed_at: chrono::DateTime<chrono::Utc>,
-) -> Result<Arc<CachedFeedPage>> {
-    for item in &mut items {
+) -> Vec<MediaItem> {
+    unify_feed_items(state, feed, &mut items).await;
+    let merged = state
+        .db
+        .upsert_catalog_items_observed(&items, observed_at)
+        .await;
+    merged_feed_items(feed, items, merged.ok())
+}
+
+/// [`settle_feed_items`] for a page of a custom addon. Its artwork mappings
+/// and catalog rows are written together, and only while the addon is still
+/// configured as when the page was asked for.
+pub(crate) async fn settle_addon_items(
+    state: &Arc<BrainState>,
+    feed: &str,
+    shelf: &velvet_plugins::AddonCatalogFeed,
+    mut items: Vec<MediaItem>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<MediaItem>, ShelfChanged> {
+    prefer_stored_artwork(state, items.iter_mut().collect()).await;
+    let sources = proxy_artwork(&mut items);
+    unify_feed_items(state, feed, &mut items).await;
+    let current = || state.plugins.addon_catalog_is_current(shelf);
+    let merged = match store_addon_cards(state, &items, &sources, observed_at, &current).await {
+        Ok(None) => return Err(ShelfChanged),
+        Ok(merged) => merged,
+        Err(err) => {
+            tracing::debug!(feed, error = %err, "addon catalog upsert failed");
+            None
+        }
+    };
+    Ok(merged_feed_items(feed, items, merged))
+}
+
+async fn unify_feed_items(state: &Arc<BrainState>, feed: &str, items: &mut [MediaItem]) {
+    for item in items.iter_mut() {
         item.up_next = None;
         item.progress = None;
         item.watched = false;
@@ -710,14 +1330,18 @@ async fn finish_feed_page(
         // This Season. No rating pass here: the TMDb score is what gets
         // cached and upserted; `fetch_feed_page` overlays AniList scores on
         // every read (a blank pending score must never pin for 12 hours).
-        crate::anime_enrich::unify_anime_cards_for_cache(state, &mut items, Some(state)).await;
+        crate::anime_enrich::unify_anime_cards_for_cache(state, items, Some(state)).await;
     }
+}
+
+fn merged_feed_items(
+    feed: &str,
+    mut items: Vec<MediaItem>,
+    merged: Option<Vec<MediaItem>>,
+) -> Vec<MediaItem> {
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
-    if let Ok(merged) = state
-        .db
-        .upsert_catalog_items_observed(&items, observed_at)
-        .await
+    if let Some(merged) = merged
         && merged.len() == items.len()
     {
         items = merged;
@@ -728,6 +1352,20 @@ async fn finish_feed_page(
     if keeps_anime_off_shelf(feed) {
         items.retain(|item| item.kind != MediaKind::Anime);
     }
+    items
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn finish_feed_page(
+    state: &Arc<BrainState>,
+    feed: &str,
+    _is_boxoffice: bool,
+    cache_key: &str,
+    has_more: bool,
+    items: Vec<MediaItem>,
+    observed_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Arc<CachedFeedPage>> {
+    let items = settle_feed_items(state, feed, items, observed_at).await;
     let page_data = Arc::new(CachedFeedPage { has_more, items });
     // An empty answer is normally not cached (a flaky upstream must not blank a
     // warm page), but a shelf page TMDb confirms is gone replaces the stale copy.
@@ -839,24 +1477,57 @@ struct AdapterSeries {
 
 /// Use the same normalized progress and episode coordinates on both endpoints.
 /// A season-only request need not retrieve the rest of the inventory.
+/// Combines permitted media-server adapter units and online local library units
+/// so TMDb-key-free Brains can open seasons and episodes for any owned show.
 async fn adapter_series(
     state: &Arc<BrainState>,
     tmdb_id: u64,
     filter: Option<u16>,
 ) -> Result<Option<AdapterSeries>> {
+    let profile = state
+        .content_profile()
+        .await
+        .map_err(|_| anyhow!("content profile unavailable"))?;
     let enabled = state.adapters.enabled_adapter_ids();
-    let rows = state
+    let adapter_rows: Vec<_> = state
         .db
         .adapter_series_units_by_tmdb(i64::try_from(tmdb_id)?, &enabled, filter)
-        .await?;
-    let Some((first, _)) = rows.first() else {
+        .await?
+        .into_iter()
+        .filter(|(row, _)| {
+            crate::parental::adapter_library_allowed(&profile, &row.adapter_id, &row.library_keys)
+        })
+        .collect();
+    let local_rows: Vec<_> = if state.has_local_libraries() {
+        state
+            .db
+            .local_series_units_by_tmdb(i64::try_from(tmdb_id)?, filter)
+            .await?
+            .into_iter()
+            .filter(|(file, _)| crate::parental::local_library_allowed(&profile, &file.library_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let item = if let Some((first, _)) = adapter_rows.first() {
+        crate::adapters::media_item_from_adapter(first, AdaptivePalette::default())
+    } else if let Some((first, _)) = local_rows.first() {
+        let Some(mut card) = crate::http::local_card(first.clone()) else {
+            return Ok(None);
+        };
+        if let Ok(Some(cached)) = state.db.get_catalog_item(&card.id).await {
+            card = cached;
+        }
+        card
+    } else {
         return Ok(None);
     };
-    let item = crate::adapters::media_item_from_adapter(first, AdaptivePalette::default());
+
     let progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
     let mut by_episode = build_progress_map(&progress);
     let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
-    for (row, unit) in rows {
+    for (row, unit) in adapter_rows {
         let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
         else {
             continue;
@@ -878,6 +1549,30 @@ async fn adapter_series(
             progress: by_episode.remove(&(season, episode)),
         });
     }
+    for (_file, unit) in local_rows {
+        let (Ok(season), Ok(episode)) = (u16::try_from(unit.season), u16::try_from(unit.episode))
+        else {
+            continue;
+        };
+        let episodes = seasons.entry(season).or_default();
+        if episodes.iter().any(|ep| ep.episode == episode) {
+            continue;
+        }
+        episodes.push(EpisodeItem {
+            season,
+            episode,
+            title: format!("Episode {episode}"),
+            overview: String::new(),
+            air_date: None,
+            runtime_mins: None,
+            rating: None,
+            still_path: item.backdrop_path.clone(),
+            progress: by_episode.remove(&(season, episode)),
+        });
+    }
+    for episodes in seasons.values_mut() {
+        episodes.sort_by_key(|ep| ep.episode);
+    }
     Ok((!seasons.is_empty()).then_some(AdapterSeries {
         item,
         seasons,
@@ -889,14 +1584,23 @@ async fn adapter_series_detail(
     state: &Arc<BrainState>,
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
-    let Some(AdapterSeries {
+    let Some(series) = adapter_series(state, tmdb_id, None).await? else {
+        bail!("TMDb API key is required for series seasons");
+    };
+    listed_series_detail(state, series).await
+}
+
+/// The detail of a show whose episodes come from a complete list, not from
+/// TMDb season by season.
+async fn listed_series_detail(
+    state: &Arc<BrainState>,
+    series: AdapterSeries,
+) -> Result<SeriesDetailResponse> {
+    let AdapterSeries {
         mut item,
         seasons: mut available,
         progress,
-    }) = adapter_series(state, tmdb_id, None).await?
-    else {
-        bail!("TMDb API key is required for series seasons");
-    };
+    } = series;
     let mut seasons = Vec::with_capacity(available.len());
     for (&season, episodes) in &available {
         let (watched_count, in_progress_episode) =
@@ -940,6 +1644,161 @@ async fn adapter_series_detail(
         active_season,
         episodes,
         next_up,
+    })
+}
+
+/// The show a client asked for: by TMDb id, or by IMDb id for a card nothing
+/// has matched to TMDb (yet).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ShowId {
+    Tmdb(u64),
+    Imdb(String),
+}
+
+impl ShowId {
+    /// The `{tmdb_id}` of `/api/v1/series/{tmdb_id}`.
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        if velvet_db::imdb::valid_imdb_id(raw) {
+            return Some(Self::Imdb(raw.to_owned()));
+        }
+        raw.parse().ok().map(Self::Tmdb)
+    }
+
+    pub(crate) fn media_id(&self) -> String {
+        match self {
+            Self::Tmdb(id) => format!("series:{id}"),
+            Self::Imdb(id) => format!("series:{id}"),
+        }
+    }
+
+    /// This show by TMDb id, where that can be found out.
+    pub(crate) async fn resolved(&self, state: &BrainState) -> Self {
+        crate::imdb::resolve_media_id(state, &self.media_id())
+            .await
+            .and_then(|id| velvet_db::parse_tmdb_media_id(&id))
+            .map_or_else(|| self.clone(), Self::Tmdb)
+    }
+}
+
+/// Episodes of a show nothing could match to TMDb, by season: Cinemeta lists
+/// them under the same IMDb numbering the addons use.
+async fn imdb_seasons(
+    state: &Arc<BrainState>,
+    imdb: &str,
+) -> Result<Option<(BTreeMap<u16, Vec<EpisodeItem>>, Vec<WatchProgress>)>> {
+    let Some(listed) = crate::episode_map::cinemeta_episodes(state, imdb).await else {
+        return Ok(None);
+    };
+    let progress = state.db.show_watch_progress(imdb).await?;
+    let mut by_episode = build_progress_map(&progress);
+    let mut seasons: BTreeMap<u16, Vec<EpisodeItem>> = BTreeMap::new();
+    for ep in listed {
+        let episodes = seasons.entry(ep.season).or_default();
+        if episodes.iter().any(|known| known.episode == ep.episode) {
+            continue;
+        }
+        episodes.push(EpisodeItem {
+            season: ep.season,
+            episode: ep.episode,
+            title: ep.name.unwrap_or_else(|| format!("Episode {}", ep.episode)),
+            overview: String::new(),
+            air_date: ep.released,
+            runtime_mins: None,
+            rating: None,
+            still_path: None,
+            progress: by_episode.remove(&(ep.season, ep.episode)),
+        });
+    }
+    for episodes in seasons.values_mut() {
+        episodes.sort_by_key(|ep| ep.episode);
+    }
+    Ok((!seasons.is_empty()).then_some((seasons, progress)))
+}
+
+/// [`fetch_series_detail`] for either kind of id. A show that was asked for by
+/// IMDb id always answers with that id among its `ids`, so a client can tell
+/// which request it answers.
+pub(crate) async fn fetch_show_detail(
+    state: &Arc<BrainState>,
+    asked: &ShowId,
+    show: &ShowId,
+) -> Result<SeriesDetailResponse> {
+    let mut detail = match show {
+        ShowId::Tmdb(id) => fetch_series_detail(state, *id).await?,
+        ShowId::Imdb(imdb) => imdb_series_detail(state, imdb).await?,
+    };
+    if let ShowId::Imdb(imdb) = asked {
+        detail.item.ids.imdb = Some(imdb.clone());
+    }
+    Ok(detail)
+}
+
+async fn imdb_series_detail(state: &Arc<BrainState>, imdb: &str) -> Result<SeriesDetailResponse> {
+    // The card came from an addon's shelf, which left its row behind.
+    let mut card = None;
+    for prefix in ["series", "anime"] {
+        if card.is_none() {
+            card = state
+                .db
+                .get_catalog_item(&format!("{prefix}:{imdb}"))
+                .await?;
+        }
+    }
+    if let Some(item) = card
+        && let Some((seasons, progress)) = imdb_seasons(state, imdb).await?
+    {
+        return listed_series_detail(
+            state,
+            AdapterSeries {
+                item,
+                seasons,
+                progress,
+            },
+        )
+        .await;
+    }
+    // A show in the house can be listed from its own files.
+    let kind = velvet_db::imdb::ImdbKind::Show;
+    if let Some(Some(tmdb_id)) = state.db.tmdb_ids_for_imdb(&[(kind, imdb)]).await?.first()
+        && let Some(series) = adapter_series(state, *tmdb_id, None).await?
+    {
+        return listed_series_detail(state, series).await;
+    }
+    Err(NoEpisodeList.into())
+}
+
+/// No source lists the episodes of an IMDb-only show.
+#[derive(Debug)]
+pub(crate) struct NoEpisodeList;
+
+impl std::fmt::Display for NoEpisodeList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no episode list for this show")
+    }
+}
+
+impl std::error::Error for NoEpisodeList {}
+
+/// [`fetch_season_episodes`] for either kind of id.
+pub(crate) async fn fetch_show_season(
+    state: &Arc<BrainState>,
+    show: &ShowId,
+    season: u16,
+) -> Result<SeasonEpisodesResponse> {
+    let imdb = match show {
+        ShowId::Tmdb(id) => return fetch_season_episodes(state, *id, season).await,
+        ShowId::Imdb(imdb) => imdb,
+    };
+    let episodes = imdb_seasons(state, imdb)
+        .await?
+        .and_then(|(mut seasons, _)| seasons.remove(&season))
+        .ok_or(NoEpisodeList)?;
+    Ok(SeasonEpisodesResponse {
+        media_id: show.media_id(),
+        tmdb_id: 0,
+        season,
+        name: adapter_season_name(season),
+        episodes,
     })
 }
 

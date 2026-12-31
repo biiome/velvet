@@ -1,14 +1,111 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Notify, mpsc, watch};
 use uuid::Uuid;
 use velvet_proto::{
-    ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, PlaybackBuffer, RemoteEvent,
+    ConnectedDeviceSummary, DeviceProfile, DeviceTelemetry, EffectiveDeviceProfile, PlaybackBuffer,
+    RemoteEvent,
 };
+
+/// Why a live `/ws/remote` socket ended. First reason wins so writer and reader
+/// halves agree on the close frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WsEnd {
+    WriterGone,
+    PeerClosed,
+    Silent,
+    Slow,
+    Replaced,
+    NotOwner,
+    Unavailable,
+}
+
+impl WsEnd {
+    pub(crate) fn close_frame_parts(self) -> Option<(u16, &'static str)> {
+        match self {
+            Self::Unavailable => Some((1013, "device_unavailable")),
+            Self::Slow => Some((1013, "slow_client")),
+            Self::NotOwner => Some((1008, "not_device_owner")),
+            Self::Replaced => Some((4001, "replaced_by_reconnect")),
+            Self::WriterGone | Self::PeerClosed | Self::Silent => None,
+        }
+    }
+}
+
+/// Per-connection coordination shared between [`RemoteHub`] and `remote_socket`.
+pub(crate) struct ConnCtl {
+    end: watch::Sender<Option<WsEnd>>,
+    inbound: watch::Sender<u64>,
+    probe: Notify,
+    has_socket: bool,
+}
+
+impl ConnCtl {
+    pub(crate) fn new(has_socket: bool) -> Self {
+        Self {
+            end: watch::channel(None).0,
+            inbound: watch::channel(0).0,
+            probe: Notify::new(),
+            has_socket,
+        }
+    }
+
+    pub(crate) fn request_end(&self, reason: WsEnd) {
+        self.end.send_if_modified(|cur| {
+            if cur.is_none() {
+                *cur = Some(reason);
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    pub(crate) fn end_reason(&self) -> Option<WsEnd> {
+        *self.end.borrow()
+    }
+
+    pub(crate) fn subscribe_end(&self) -> watch::Receiver<Option<WsEnd>> {
+        self.end.subscribe()
+    }
+
+    pub(crate) fn note_inbound(&self) {
+        self.inbound.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
+    pub(crate) fn subscribe_inbound(&self) -> watch::Receiver<u64> {
+        self.inbound.subscribe()
+    }
+
+    pub(crate) fn trigger_probe(&self) {
+        self.probe.notify_one();
+    }
+
+    pub(crate) async fn notified_probe(&self) {
+        self.probe.notified().await;
+    }
+
+    pub(crate) fn has_socket(&self) -> bool {
+        self.has_socket
+    }
+}
+
+/// Ownership replacement policy when claiming a `device_id` on `/ws/remote`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeviceReplaceMode {
+    /// Never displace a live owner (default).
+    Exclusive,
+    /// Authenticated device-bound TV token proved ownership of this exact ID:
+    /// atomically replace any existing connection.
+    ReplaceAny,
+    /// Open-LAN recovery after proving a specific incumbent connection is silent:
+    /// atomically replace only if the current owner is still that exact UUID.
+    ReplaceOwner(Uuid),
+}
 
 /// Per-connection outbound queue depth; a client that falls this far behind
 /// is evicted instead of growing memory without bound.
@@ -71,11 +168,15 @@ pub struct RemoteHub {
 struct HubInner {
     connections: HashMap<Uuid, ConnectionEntry>,
     devices: HashMap<String, DeviceEntry>,
+    /// Highest `room_rev` of any removed device. New rows start here, so a list built before a
+    /// removal never outranks the same ID registering again.
+    removed_room_rev: u64,
 }
 
 struct ConnectionEntry {
     tx: mpsc::Sender<String>,
     device_id: Option<String>,
+    ctl: Arc<ConnCtl>,
 }
 
 #[derive(Clone)]
@@ -202,8 +303,21 @@ pub(crate) fn audience_expired(
 impl RemoteHub {
     /// Register a new client, or `None` when [`MAX_CONNECTIONS`] are open.
     pub fn connect(&self) -> Option<(Uuid, mpsc::Receiver<String>)> {
+        self.connect_inner(false).map(|(id, rx, _)| (id, rx))
+    }
+
+    /// Register a real `/ws/remote` socket with per-connection lifecycle and probe control.
+    pub(crate) fn connect_socket(&self) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
+        self.connect_inner(true)
+    }
+
+    fn connect_inner(
+        &self,
+        has_socket: bool,
+    ) -> Option<(Uuid, mpsc::Receiver<String>, Arc<ConnCtl>)> {
         let (tx, rx) = mpsc::channel(CONNECTION_QUEUE);
         let id = Uuid::new_v4();
+        let ctl = Arc::new(ConnCtl::new(has_socket));
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.connections.len() >= MAX_CONNECTIONS {
@@ -214,12 +328,13 @@ impl RemoteHub {
                 ConnectionEntry {
                     tx,
                     device_id: None,
+                    ctl: Arc::clone(&ctl),
                 },
             );
         }
         let snapshot = self.device_list_message();
         self.send_to_connection(id, snapshot);
-        Some((id, rx))
+        Some((id, rx, ctl))
     }
 
     pub fn connection_count(&self) -> usize {
@@ -228,6 +343,31 @@ impl RemoteHub {
             .unwrap_or_else(|e| e.into_inner())
             .connections
             .len()
+    }
+
+    /// Number of currently connected registered TV sockets.
+    pub(crate) fn registered_tv_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .values()
+            .filter(|c| c.device_id.is_some())
+            .count()
+    }
+
+    /// Notify registered TVs of a Brain WAN connectivity transition.
+    pub(crate) fn broadcast_wan_connectivity(&self, wan_online: bool) {
+        if let Ok(message) = serde_json::to_string(&RemoteEvent::BrainConnectivity { wan_online }) {
+            self.broadcast_where(message, |c| c.device_id.is_some());
+        }
+    }
+
+    /// Send the current WAN state to one newly registered TV socket.
+    pub(crate) fn send_wan_connectivity(&self, connection_id: Uuid, wan_online: bool) {
+        if let Ok(message) = serde_json::to_string(&RemoteEvent::BrainConnectivity { wan_online }) {
+            self.send_to_connection(connection_id, message);
+        }
     }
 
     pub fn sever_rx(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -388,6 +528,7 @@ impl RemoteHub {
             }
             RemoteEvent::HistoryRemoved { .. } => {}
             RemoteEvent::SavedChanged { .. } => {}
+            RemoteEvent::BrainConnectivity { .. } => {}
             targeted => {
                 if let Some(target) = target_device_id(&targeted) {
                     self.send_to_device(target, &targeted);
@@ -398,10 +539,65 @@ impl RemoteHub {
     }
 
     pub fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+        self.can_claim_device_with_mode(connection_id, device_id, DeviceReplaceMode::Exclusive)
+    }
+
+    pub(crate) fn can_claim_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        device_id: &str,
+        mode: DeviceReplaceMode,
+    ) -> bool {
         self.inner
             .lock()
-            .unwrap()
-            .can_claim_device(connection_id, device_id)
+            .unwrap_or_else(|e| e.into_inner())
+            .can_claim_device_with_mode(connection_id, device_id, mode)
+    }
+
+    /// Snapshot the current owning connection of `device_id`, if any.
+    pub(crate) fn device_owner(&self, device_id: &str) -> Option<(Uuid, Arc<ConnCtl>)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let owner_id = inner.devices.get(device_id)?.connection_id?;
+        let ctl = Arc::clone(&inner.connections.get(&owner_id)?.ctl);
+        Some((owner_id, ctl))
+    }
+
+    /// Challenge an incumbent Open-LAN socket with a Ping and wait up to `timeout`
+    /// for any inbound frame (including Pong). Returns `true` only if `expected_owner`
+    /// is a real socket that stayed silent or ended before the deadline.
+    pub(crate) async fn probe_owner_silent(
+        &self,
+        device_id: &str,
+        expected_owner: Uuid,
+        timeout: Duration,
+    ) -> bool {
+        let Some((owner_id, ctl)) = self.device_owner(device_id) else {
+            return false;
+        };
+        if owner_id != expected_owner || !ctl.has_socket() {
+            return false;
+        }
+        if ctl.end_reason().is_some() {
+            return true;
+        }
+        let mut inbound_rx = ctl.subscribe_inbound();
+        let mut end_rx = ctl.subscribe_end();
+        ctl.trigger_probe();
+        tokio::time::timeout(timeout, async {
+            tokio::select! {
+                changed = inbound_rx.changed() => {
+                    // Any inbound frame (Pong/Text/etc.) proves the incumbent is live;
+                    // a closed watch channel means the socket already dropped.
+                    changed.is_err()
+                }
+                ended = end_rx.wait_for(|e| e.is_some()) => {
+                    let _ = ended;
+                    true
+                }
+            }
+        })
+        .await
+        .unwrap_or(true)
     }
 
     pub(crate) fn can_add_device(&self, device_id: &str) -> bool {
@@ -420,15 +616,49 @@ impl RemoteHub {
             .is_some_and(|device| device.connection_id.is_some())
     }
 
-    pub fn register_device(&self, connection_id: Uuid, profile: DeviceProfile) -> bool {
-        {
+    pub fn register_device(
+        &self,
+        connection_id: Uuid,
+        profile: impl Into<EffectiveDeviceProfile>,
+    ) -> bool {
+        self.register_device_with_mode(connection_id, profile, DeviceReplaceMode::Exclusive)
+    }
+
+    /// Claim `profile.device_id` for `connection_id`, optionally atomically replacing a
+    /// stale incumbent under one lock without an offline flicker or audience reset.
+    ///
+    /// The connection alone gets a `device_registered` acknowledgement, queued under that same
+    /// lock: every `device_list` built from the new row reaches it later, and one built earlier
+    /// carries an older `room_rev` even if it is delivered afterwards.
+    pub(crate) fn register_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        profile: impl Into<EffectiveDeviceProfile>,
+        mode: DeviceReplaceMode,
+    ) -> bool {
+        let EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        } = profile.into();
+        let (displaced_entry, acknowledged) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile)
-                || !claim_device(&mut inner, connection_id, &profile.device_id)
+                || !inner.can_claim_device_with_mode(connection_id, &profile.device_id, mode)
             {
                 return false;
             }
-            let entry = upsert_profile(&mut inner, profile);
+            let displaced = inner
+                .devices
+                .get(&profile.device_id)
+                .and_then(|d| d.connection_id)
+                .filter(|&old| old != connection_id)
+                .and_then(|old| inner.connections.remove(&old));
+            let connection = inner.connections.get_mut(&connection_id).unwrap();
+            connection
+                .device_id
+                .get_or_insert_with(|| profile.device_id.clone());
+            let tx = connection.tx.clone();
+            let entry = upsert_profile(&mut inner, profile, dolby_vision_override);
             if entry.connection_id != Some(connection_id) {
                 entry.reported_at = None;
                 entry.summary.screen = None;
@@ -438,6 +668,17 @@ impl RemoteHub {
             entry.summary.online = true;
             entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
+            let acknowledged = tx.try_send(device_registered_message(&entry.summary));
+            (displaced, acknowledged)
+        };
+        if let Some(old_entry) = displaced_entry {
+            // Signal Replaced BEFORE dropping old_entry.tx so the writer never races
+            // with channel closure (WriterGone) and always emits close code 4001.
+            old_entry.ctl.request_end(WsEnd::Replaced);
+            drop(old_entry);
+        }
+        if let Err(TrySendError::Full(_)) = acknowledged {
+            self.evict(connection_id);
         }
         self.broadcast_device_list();
         true
@@ -791,13 +1032,17 @@ impl RemoteHub {
         }
     }
 
-    pub fn register_disconnected_device(&self, profile: DeviceProfile) -> bool {
+    pub fn register_disconnected_device(&self, profile: impl Into<EffectiveDeviceProfile>) -> bool {
+        let EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        } = profile.into();
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if !valid_device_profile(&profile) || !inner.can_add_device(&profile.device_id) {
                 return false;
             }
-            upsert_profile(&mut inner, profile);
+            upsert_profile(&mut inner, profile, dolby_vision_override);
         }
         self.broadcast_device_list();
         true
@@ -810,6 +1055,7 @@ impl RemoteHub {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             match inner.devices.get(device_id) {
                 Some(entry) if entry.connection_id.is_none() => {
+                    inner.removed_room_rev = inner.removed_room_rev.max(entry.summary.room_rev);
                     inner.devices.remove(device_id).is_some()
                 }
                 _ => false,
@@ -906,10 +1152,20 @@ impl RemoteHub {
         }
     }
 
-    /// Drop a client whose queue is full. Dropping its sender ends the
-    /// socket's writer task, which closes the WebSocket.
+    /// Drop a client whose queue is full. Signals its socket control so both
+    /// writer and reader halves close promptly rather than lingering open.
     fn evict(&self, connection_id: Uuid) {
         tracing::warn!(%connection_id, "evicting slow remote client (outbound queue full)");
+        let ctl = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .connections
+            .get(&connection_id)
+            .map(|c| Arc::clone(&c.ctl));
+        if let Some(ctl) = ctl {
+            ctl.request_end(WsEnd::Slow);
+        }
         self.disconnect(connection_id);
     }
 
@@ -1088,6 +1344,16 @@ fn device_id_prefix(device_id: &str) -> Option<&str> {
     }
 }
 
+/// `{"type":"device_registered","device_id":<str>,"room_rev":<u64>}`.
+fn device_registered_message(device: &ConnectedDeviceSummary) -> String {
+    json!({
+        "type": "device_registered",
+        "device_id": device.device_id,
+        "room_rev": device.room_rev,
+    })
+    .to_string()
+}
+
 /// `{"type":"household_prefs","lights_out_mins":<num|null>,"rev":<u64>}`.
 pub(crate) fn household_prefs_message(prefs: &velvet_proto::HouseholdPrefs) -> String {
     json!({
@@ -1128,7 +1394,12 @@ impl HubInner {
         self.devices.len() < MAX_DEVICES || self.devices.contains_key(device_id)
     }
 
-    fn can_claim_device(&self, connection_id: Uuid, device_id: &str) -> bool {
+    fn can_claim_device_with_mode(
+        &self,
+        connection_id: Uuid,
+        device_id: &str,
+        mode: DeviceReplaceMode,
+    ) -> bool {
         valid_device_field(device_id)
             && self.can_add_device(device_id)
             && self
@@ -1144,22 +1415,21 @@ impl HubInner {
                 .devices
                 .get(device_id)
                 .and_then(|device| device.connection_id)
-                .is_none_or(|owner| owner == connection_id)
+                .is_none_or(|owner| match mode {
+                    DeviceReplaceMode::Exclusive => owner == connection_id,
+                    DeviceReplaceMode::ReplaceAny => true,
+                    DeviceReplaceMode::ReplaceOwner(expected) => {
+                        owner == connection_id || owner == expected
+                    }
+                })
     }
 }
 
-fn claim_device(inner: &mut HubInner, connection_id: Uuid, device_id: &str) -> bool {
-    if !inner.can_claim_device(connection_id, device_id) {
-        return false;
-    }
-    let connection = inner.connections.get_mut(&connection_id).unwrap();
-    connection
-        .device_id
-        .get_or_insert_with(|| device_id.to_owned());
-    true
-}
-
-fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEntry {
+fn upsert_profile(
+    inner: &mut HubInner,
+    profile: DeviceProfile,
+    dolby_vision_override: Option<bool>,
+) -> &mut DeviceEntry {
     let entry = inner
         .devices
         .entry(profile.device_id.clone())
@@ -1173,7 +1443,8 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 screen: None,
                 telemetry: None,
                 profile: None,
-                room_rev: 0,
+                dolby_vision_override: None,
+                room_rev: inner.removed_room_rev,
                 audience: None,
             },
             connection_id: None,
@@ -1185,6 +1456,7 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
     entry.summary.name.clone_from(&profile.name);
     entry.summary.model.clone_from(&profile.model);
     entry.summary.profile = Some(profile);
+    entry.summary.dolby_vision_override = dolby_vision_override;
     entry
 }
 
@@ -1589,6 +1861,114 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn room_rev_keeps_rising_when_a_removed_device_registers_again() {
+        let hub = RemoteHub::default();
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        let (old, _old_rx) = hub.connect().unwrap();
+        for _ in 0..8 {
+            assert!(hub.register_device(old, profile.clone()));
+        }
+        hub.disconnect(old);
+        let removed = hub.device("tv-1").unwrap().room_rev;
+        assert!(removed >= 8);
+        assert!(hub.remove_offline_device("tv-1"));
+        assert!(hub.device("tv-1").is_none());
+
+        // Removing a younger row must not lower the mark.
+        assert!(hub.register_disconnected_device(DeviceProfile::fire_tv_aftdct31("tv-2")));
+        assert!(hub.remove_offline_device("tv-2"));
+
+        let (new, mut rx) = hub.connect().unwrap();
+        while rx.try_recv().is_ok() {}
+        assert!(hub.register_device(new, profile));
+        let room_rev = hub.device("tv-1").unwrap().room_rev;
+        assert!(room_rev > removed, "{room_rev} <= {removed}");
+        let ack: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            ack,
+            json!({"type": "device_registered", "device_id": "tv-1", "room_rev": room_rev})
+        );
+    }
+
+    /// Android's `RegistrationWatch` trusts a `device_list` row only after this frame, and only
+    /// from its `room_rev` on.
+    #[tokio::test]
+    async fn registration_is_acknowledged_to_its_own_socket_before_the_new_row() {
+        fn frames(rx: &mut mpsc::Receiver<String>) -> Vec<serde_json::Value> {
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|frame| serde_json::from_str(&frame).unwrap())
+                .collect()
+        }
+        let hub = RemoteHub::default();
+        let mut profile = DeviceProfile::fire_tv_aftdct31("tv-1");
+        profile.supports_dolby_vision = true;
+        let (old, mut old_rx) = hub.connect().unwrap();
+        assert!(hub.register_device(old, profile.clone()));
+        let (_phone, mut phone_rx) = hub.connect().unwrap();
+        let (new, mut rx) = hub.connect().unwrap();
+        frames(&mut old_rx);
+
+        // The incumbent never reported a state, so an audience change looks just like a
+        // takeover: a new revision of an online row with nothing playing. It is no ack.
+        let sam = velvet_proto::Audience {
+            kind: velvet_proto::AudienceKind::Viewer,
+            name: Some("Sam".into()),
+            ..Default::default()
+        };
+        assert!(hub.set_audience("tv-1", sam));
+        let before = frames(&mut rx);
+        assert_eq!(before.len(), 2);
+        assert!(before.iter().all(|frame| frame["type"] == "device_list"));
+        let changed = &before[1]["devices"][0];
+        assert_ne!(changed["room_rev"], before[0]["devices"][0]["room_rev"]);
+        assert_eq!(changed["online"], true);
+        for empty in ["screen", "now_playing", "telemetry"] {
+            assert!(changed[empty].is_null(), "{empty}");
+        }
+
+        profile.supports_dolby_vision = false;
+        assert!(!hub.register_device(new, profile.clone()));
+        assert!(frames(&mut rx).is_empty(), "a refused claim gets no ack");
+        assert!(hub.register_device_with_mode(new, profile.clone(), DeviceReplaceMode::ReplaceAny));
+
+        let after = frames(&mut rx);
+        assert_eq!(after.len(), 2);
+        let room_rev = hub.device("tv-1").unwrap().room_rev;
+        assert!(room_rev > changed["room_rev"].as_u64().unwrap());
+        assert_eq!(
+            after[0],
+            json!({"type": "device_registered", "device_id": "tv-1", "room_rev": room_rev})
+        );
+        let row = &after[1]["devices"][0];
+        assert_eq!(row["room_rev"], room_rev);
+        assert_eq!(row["profile"]["supports_dolby_vision"], false);
+        assert_eq!(row.get("dolby_vision_override"), Some(&json!(null)));
+
+        // An explicit profile override keeps the acknowledged revision, and is named even when it
+        // matches what the TV registered.
+        for value in [false, true] {
+            profile.supports_dolby_vision = value;
+            assert!(hub.register_disconnected_device(EffectiveDeviceProfile {
+                profile: profile.clone(),
+                dolby_vision_override: Some(value),
+            }));
+            let overridden = frames(&mut rx);
+            let row = &overridden[0]["devices"][0];
+            assert_eq!(row["room_rev"], room_rev);
+            assert_eq!(row["profile"]["supports_dolby_vision"], value);
+            assert_eq!(row["dolby_vision_override"], value);
+        }
+
+        for others in [&mut old_rx, &mut phone_rx] {
+            assert!(
+                frames(others)
+                    .iter()
+                    .all(|frame| frame["type"] == "device_list")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn device_disconnect_broadcasts_offline_device_list() {
         let hub = RemoteHub::default();
         let (tv_conn, _tv_rx) = hub.connect().unwrap();
@@ -1908,5 +2288,100 @@ mod tests {
         );
         assert!(tv_rx.try_recv().is_err());
         assert!(phone_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn atomic_replacement_keeps_online_preserves_audience_and_ignores_late_old_disconnect() {
+        let hub = RemoteHub::default();
+        let (old_conn, mut old_rx, old_ctl) = hub.connect_socket().unwrap();
+        let (new_conn, mut new_rx, new_ctl) = hub.connect_socket().unwrap();
+        let (observer, mut obs_rx) = hub.connect().unwrap();
+        let _ = observer;
+
+        let profile = DeviceProfile::fire_tv_aftdct31("tv-r");
+        assert!(hub.register_device(old_conn, profile.clone()));
+        assert!(hub.set_audience(
+            "tv-r",
+            velvet_proto::Audience {
+                kind: velvet_proto::AudienceKind::Guest,
+                name: None,
+                profile_id: None,
+            },
+        ));
+        while obs_rx.try_recv().is_ok() {}
+        while old_rx.try_recv().is_ok() {}
+        while new_rx.try_recv().is_ok() {}
+
+        assert!(hub.register_device_with_mode(new_conn, profile, DeviceReplaceMode::ReplaceAny,));
+        assert_eq!(old_ctl.end_reason(), Some(WsEnd::Replaced));
+        assert_eq!(new_ctl.end_reason(), None);
+
+        // Observer sees a single update with the TV still online and Guest audience preserved.
+        let update = obs_rx.try_recv().unwrap();
+        assert!(update.contains("\"online\":true"));
+        assert!(obs_rx.try_recv().is_err());
+        let dev = hub.device("tv-r").unwrap();
+        assert!(dev.online);
+        assert_eq!(
+            dev.audience.as_ref().map(|a| a.kind),
+            Some(velvet_proto::AudienceKind::Guest)
+        );
+
+        // Late disconnect from the old socket is a complete no-op.
+        hub.disconnect(old_conn);
+        assert!(obs_rx.try_recv().is_err());
+        let dev_after = hub.device("tv-r").unwrap();
+        assert!(dev_after.online);
+        assert_eq!(
+            dev_after.audience.as_ref().map(|a| a.kind),
+            Some(velvet_proto::AudienceKind::Guest)
+        );
+    }
+
+    #[tokio::test]
+    async fn evict_signals_slow_socket_control() {
+        let hub = RemoteHub::default();
+        let (slow_conn, _slow_rx, slow_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(slow_conn, DeviceProfile::fire_tv_aftdct31("tv-slow")));
+        // Fill outbound queue beyond CONNECTION_QUEUE so broadcast triggers eviction.
+        for _ in 0..=CONNECTION_QUEUE {
+            hub.broadcast_history_removed("movie:1");
+        }
+        assert_eq!(slow_ctl.end_reason(), Some(WsEnd::Slow));
+        assert!(!hub.device("tv-slow").unwrap().online);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn probe_owner_silent_distinguishes_live_silent_and_in_process() {
+        let hub = RemoteHub::default();
+        // 1. In-process owner (connect(), no real socket) stays protected.
+        let (in_proc, _rx1) = hub.connect().unwrap();
+        assert!(hub.register_device(in_proc, DeviceProfile::fire_tv_aftdct31("tv-inproc")));
+        assert!(
+            !hub.probe_owner_silent("tv-inproc", in_proc, Duration::from_secs(2))
+                .await
+        );
+
+        // 2. Socket owner that replies with inbound frame (Pong) stays protected.
+        let (live_id, _rx2, live_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(live_id, DeviceProfile::fire_tv_aftdct31("tv-live")));
+        let reply_ctl = Arc::clone(&live_ctl);
+        let replier = tokio::spawn(async move {
+            reply_ctl.notified_probe().await;
+            reply_ctl.note_inbound();
+        });
+        assert!(
+            !hub.probe_owner_silent("tv-live", live_id, Duration::from_secs(2))
+                .await
+        );
+        replier.await.unwrap();
+
+        // 3. Silent half-open socket owner times out and is reported silent.
+        let (ghost_id, _rx3, _ghost_ctl) = hub.connect_socket().unwrap();
+        assert!(hub.register_device(ghost_id, DeviceProfile::fire_tv_aftdct31("tv-ghost")));
+        assert!(
+            hub.probe_owner_silent("tv-ghost", ghost_id, Duration::from_millis(2500))
+                .await
+        );
     }
 }

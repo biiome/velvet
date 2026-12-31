@@ -419,6 +419,15 @@ async fn at_most_two_children_run_brain_wide_and_ending_a_session_frees_its_slot
     rig.service.vod_file(&a, None).await.unwrap();
     rig.service.vod_file(&b, None).await.unwrap();
     assert_eq!(rig.service.running_children().await, 2);
+    // Two remuxes that are keeping up do not stop subtitles from being timed. One that has
+    // produced nothing does, and so does one its viewer has caught up with.
+    assert!(!rig.service.speech.held_back());
+    for (started, polls, yields) in [(true, 10, false), (true, 60, true), (false, 0, true)] {
+        let mut held = None;
+        rig.service.yield_sampling(&mut held, started, polls);
+        assert_eq!(rig.service.speech.held_back(), yields);
+    }
+    assert!(!rig.service.speech.held_back());
     assert_eq!(
         rig.service.vod_file(&c, None).await,
         Err(WatchError::Busy),
@@ -1075,6 +1084,18 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
     let _ = std::fs::remove_dir_all(&rig.data);
 }
 
+/// A fake `ffmpeg` publishes its playlist before its shell exits, so a poll can still see it alive.
+#[cfg(unix)]
+async fn wait_for_no_children(service: &WatchService) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while service.running_children().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fake ffmpeg exits");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_exited_event_generation_only_serves_a_finished_playlist() {
@@ -1084,13 +1105,7 @@ async fn an_exited_event_generation_only_serves_a_finished_playlist() {
     let _ = rig.service.event_playlist(&session).await;
     let (_, dir, _) = session.generation_for_tests().await;
     assert!(dir.unwrap().join("index.m3u8").is_file());
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while rig.service.running_children().await != 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
+    wait_for_no_children(&rig.service).await;
     assert_eq!(
         rig.service.event_playlist(&session).await,
         Err(WatchError::Failed)
@@ -1108,6 +1123,9 @@ async fn an_exited_event_generation_only_serves_a_finished_playlist() {
     );
     assert_eq!(rig.spawns().len(), 1);
     rig.service.reposition(&session, Some(12.0)).await;
+    // Repositioning only discards the old generation; this poll starts the second child.
+    let _ = rig.service.event_playlist(&session).await;
+    wait_for_no_children(&rig.service).await;
     assert_eq!(
         rig.service.event_playlist(&session).await,
         Err(WatchError::Failed)

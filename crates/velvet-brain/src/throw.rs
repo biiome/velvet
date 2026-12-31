@@ -417,21 +417,23 @@ pub(crate) enum FindHit {
     },
 }
 
+/// The id of the first title in one result list of a `/find` response.
+pub(crate) fn first_find_id(json: &serde_json::Value, list: &str) -> Option<u64> {
+    json.get(list)?
+        .as_array()?
+        .first()?
+        .get("id")?
+        .as_u64()
+        .filter(|&id| id > 0)
+}
+
 /// The first hit of a TMDb `/find/{imdb}?external_source=imdb_id` response.
 pub(crate) fn parse_tmdb_find(body: &str) -> Option<FindHit> {
     let json: serde_json::Value = serde_json::from_str(body).ok()?;
-    let first_id = |key: &str| {
-        json.get(key)?
-            .as_array()?
-            .first()?
-            .get("id")?
-            .as_u64()
-            .filter(|&id| id > 0)
-    };
-    if let Some(id) = first_id("movie_results") {
+    if let Some(id) = first_find_id(&json, "movie_results") {
         return Some(FindHit::Movie(id));
     }
-    if let Some(id) = first_id("tv_results") {
+    if let Some(id) = first_find_id(&json, "tv_results") {
         return Some(FindHit::Tv(id));
     }
     let episode = json.get("tv_episode_results")?.as_array()?.first()?;

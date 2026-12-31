@@ -4,7 +4,8 @@
 #   scripts/sync-assets.sh           copy masters into public/assets, regenerate src/cla/text.ts and src/skill-text.ts
 #   scripts/sync-assets.sh --check   verify every bundled copy still matches its master (exit 1 on drift)
 #
-# Byte copies: brand SVGs (assets/brand), Velvet v3 OFL fonts (web-remote/fonts), captures (docs/images).
+# Byte copies: brand SVGs (assets/brand), OFL license texts (web-remote/fonts), captures (docs/images).
+# The variable fonts in public/assets/fonts are masters themselves: only the site loads them.
 # Derived: brand/og-titlecard.png, a 1200x675 Pressed-Merino Wool Felt render of the title card
 # (rendered by scripts/render-brand-assets.mjs, or rsvg-convert fallback), and screens/<name>-960.webp,
 # phone-width copies of the TV captures the hero cycles through (needs ImageMagick). --check verifies
@@ -23,11 +24,8 @@ COPIES=(
   "assets/brand/velvet-lockup-dark.svg:brand/velvet-lockup-dark.svg"
   "assets/brand/velvet-mark-color.svg:brand/velvet-mark-color.svg"
   "assets/brand/velvet-favicon-32.svg:brand/velvet-favicon-32.svg"
-  "web-remote/fonts/fraunces-variable.woff2:fonts/fraunces-variable.woff2"
   "web-remote/fonts/Fraunces-OFL.txt:fonts/Fraunces-OFL.txt"
-  "web-remote/fonts/plus-jakarta-sans-variable.woff2:fonts/plus-jakarta-sans-variable.woff2"
   "web-remote/fonts/PlusJakartaSans-OFL.txt:fonts/PlusJakartaSans-OFL.txt"
-  "web-remote/fonts/jetbrains-mono-variable.woff2:fonts/jetbrains-mono-variable.woff2"
   "web-remote/fonts/JetBrainsMono-OFL.txt:fonts/JetBrainsMono-OFL.txt"
   "docs/images/browse.webp:screens/browse.webp"
   "docs/images/detail-trailer.webp:screens/detail-trailer.webp"

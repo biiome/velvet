@@ -537,6 +537,9 @@ pub const StreamCandidate = struct {
 };
 
 pub const StreamResolveResponse = struct {
+    issue: ?Service = null,
+    offline: bool = false,
+
     can_forget_print: bool = false,
     elapsed_ms: u64 = 0,
     candidates: []StreamCandidate = &.{},
@@ -552,6 +555,12 @@ pub const StreamResolveResponse = struct {
     percent: ?f32 = null,
     close: bool = false,
 
+    pub fn notice(self: *const StreamResolveResponse, buf: []u8) ?[]const u8 {
+        if (self.unsolicited != true) return null;
+        if (self.offline) return "Velvet Brain can’t reach the internet.";
+        const issue = self.issue orelse return null;
+        return std.fmt.bufPrint(buf, "{s} {s}", .{ issue.name, issue.reason }) catch null;
+    }
     pub fn deinit(self: *StreamResolveResponse, allocator: std.mem.Allocator) void {
         for (self.candidates) |*c| c.deinit(allocator);
         if (self.candidates.len > 0) allocator.free(self.candidates);
@@ -644,14 +653,27 @@ pub const Section = enum(usize) {
     wrestling = 5,
     /// Household Saved ("save for later") wall, placed in the left drawer above Search.
     saved = 6,
+    /// Unified owned-media Library wall (local folders + media-server adapters), shown only
+    /// when the viewer has at least one configured library or enabled adapter.
+    library = 7,
 
-    /// The drawer while wrestling is off.
+    /// Non-section sentinel ID used in webOS/Tizen drawer snapshots for the household profile row.
+    pub const DRAWER_PROFILE_ID: u32 = 255;
+
+    /// The drawer while wrestling and library are both off.
     pub const drawer_core = [_]Section{ .movies, .tv_shows, .anime, .saved, .search, .settings };
-    /// The drawer once the household opts in: Wrestling joins the browsable group.
+    /// The drawer once the household opts in to Wrestling (no library).
     pub const drawer_with_wrestling = [_]Section{ .movies, .tv_shows, .anime, .wrestling, .saved, .search, .settings };
+    /// The drawer when owned libraries exist (wrestling off).
+    pub const drawer_with_library = [_]Section{ .movies, .tv_shows, .anime, .saved, .library, .search, .settings };
+    /// The drawer when both Wrestling and owned libraries are active.
+    pub const drawer_with_wrestling_and_library = [_]Section{ .movies, .tv_shows, .anime, .wrestling, .saved, .library, .search, .settings };
 
-    pub fn drawerSections(wrestling_enabled: bool) []const Section {
-        return if (wrestling_enabled) &drawer_with_wrestling else &drawer_core;
+    pub fn drawerSections(wrestling_enabled: bool, library_enabled: bool) []const Section {
+        if (wrestling_enabled and library_enabled) return &drawer_with_wrestling_and_library;
+        if (wrestling_enabled) return &drawer_with_wrestling;
+        if (library_enabled) return &drawer_with_library;
+        return &drawer_core;
     }
 
     pub fn label(self: Section) []const u8 {
@@ -660,6 +682,7 @@ pub const Section = enum(usize) {
             .tv_shows => "TV Shows",
             .anime => "Anime",
             .saved => "Saved",
+            .library => "Library",
             .search => "Search",
             .settings => "Settings",
             .wrestling => "Wrestling",
@@ -667,7 +690,7 @@ pub const Section = enum(usize) {
     }
 
     pub fn isBrowsable(self: Section) bool {
-        return self == .movies or self == .tv_shows or self == .anime or self == .wrestling or self == .saved;
+        return self == .movies or self == .tv_shows or self == .anime or self == .wrestling or self == .saved or self == .library;
     }
 
     pub fn railSectionKey(self: Section) []const u8 {
@@ -676,11 +699,39 @@ pub const Section = enum(usize) {
             .tv_shows => "tv",
             .anime => "anime",
             .saved => "saved",
+            .library => "library",
             .search => "search",
             .settings => "settings",
             .wrestling => "wrestling",
         };
     }
+};
+
+pub const LibrarySort = enum(u8) {
+    recent = 0,
+    az = 1,
+
+    pub fn label(self: LibrarySort) []const u8 {
+        return switch (self) {
+            .recent => "Recent",
+            .az => "A–Z",
+        };
+    }
+
+    pub fn wire(self: LibrarySort) []const u8 {
+        return switch (self) {
+            .recent => "recent",
+            .az => "az",
+        };
+    }
+};
+
+pub const LibraryDiscovery = struct {
+    enabled: bool = false,
+    library_only: bool = false,
+    has_movies: bool = false,
+    has_tv: bool = false,
+    has_anime: bool = false,
 };
 
 pub const FilterTab = enum(usize) {
@@ -927,6 +978,7 @@ pub const SettingsRowId = enum {
     wrestling_section,
     clear_cache,
     reset_settings,
+    service_status,
 
     pub fn isTucked(self: SettingsRowId) bool {
         return switch (self) {
@@ -999,7 +1051,7 @@ pub const SettingsRowId = enum {
 
     pub fn isReadOnly(self: SettingsRowId) bool {
         return switch (self) {
-            .device_codecs, .about_velvet => true,
+            .device_codecs, .about_velvet, .service_status => true,
             else => false,
         };
     }
@@ -1172,11 +1224,13 @@ pub const DiscoveryCategory = struct {
 
 pub const DiscoveryCatalog = struct {
     categories: []DiscoveryCategory = &.{},
+    library: LibraryDiscovery = .{},
 
     pub fn deinit(self: *DiscoveryCatalog, allocator: std.mem.Allocator) void {
         for (self.categories) |*c| c.deinit(allocator);
         if (self.categories.len > 0) allocator.free(self.categories);
         self.categories = &.{};
+        self.library = .{};
     }
 };
 
@@ -2053,6 +2107,13 @@ pub const LightsOut = struct {
         if (left < 30) return null;
         return @intCast(@min(left, 600));
     }
+};
+
+/// Which web TV shell hosts the core. `none` is every native client.
+pub const WebPlatform = enum {
+    none,
+    webos,
+    tizen,
 };
 
 pub const SeekStep = enum(u16) {
@@ -3047,3 +3108,42 @@ pub fn sanitizeDurSecs(v: f64) ?f64 {
 pub fn sanitizePercent(v: f32) f32 {
     return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 100.0) else 0.0;
 }
+
+pub const Service = struct {
+    name: []const u8 = "Provider",
+    reason: []const u8 = "couldn’t check every source.",
+    state: []const u8 = "No recent activity",
+    debrid: bool = false,
+    days: ?u32 = null,
+    quota: ?u8 = null,
+    stale: bool = false,
+    warning: bool = false,
+    expired: bool = false,
+    pub fn detail(self: Service, buf: []u8) []const u8 {
+        if (self.warning or self.stale) return self.state;
+        if (self.days) |days| {
+            if (self.quota) |pct| return std.fmt.bufPrint(buf, "{d}d left · {d}% used", .{ days, pct }) catch self.state;
+            return std.fmt.bufPrint(buf, "{d} days left", .{days}) catch self.state;
+        }
+        if (self.quota) |pct| return std.fmt.bufPrint(buf, "{d}% used", .{pct}) catch self.state;
+        return self.state;
+    }
+};
+
+pub const ServiceStatus = struct {
+    summary: []const u8 = "Unavailable",
+    rows: [32]Service = @splat(.{}),
+    count: usize = 0,
+    page: usize = 0,
+    pip: bool = false,
+    critical: bool = false,
+    pub fn visible(self: *const ServiceStatus) []const Service {
+        return self.rows[self.page..@min(self.page + 6, self.count)];
+    }
+    pub fn advance(self: *ServiceStatus) void {
+        self.page = if (self.page + 6 < self.count) self.page + 6 else 0;
+    }
+    pub fn footer(self: *const ServiceStatus) []const u8 {
+        return if (self.count > 6) "Press OK for more services." else "Based on recent activity on your Velvet Brain.";
+    }
+};

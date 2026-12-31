@@ -938,9 +938,7 @@ impl LogSink {
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .with_filter(
-                tracing_subscriber::filter::Targets::new()
-                    .with_default(tracing::Level::TRACE)
-                    .with_target("turso_core", tracing::Level::INFO),
+                tracing_subscriber::filter::Targets::new().with_default(tracing::Level::TRACE),
             );
         tracing::subscriber::set_default(tracing_subscriber::registry().with(layer))
     }
@@ -1007,6 +1005,7 @@ async fn a_relayed_stream_plays_and_seeks_from_a_brain_url() {
     let object = played.body.as_object().unwrap();
     let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
     keys.sort();
+    assert_eq!(played.body["stream_route"], "brain_online");
     assert_eq!(
         keys,
         [
@@ -1015,7 +1014,8 @@ async fn a_relayed_stream_plays_and_seeks_from_a_brain_url() {
             "headers",
             "lease_id",
             "playback_id",
-            "size_bytes"
+            "size_bytes",
+            "stream_route"
         ],
         "no LAN stream URL, no hash, nothing else"
     );

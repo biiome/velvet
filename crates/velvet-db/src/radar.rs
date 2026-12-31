@@ -2,8 +2,8 @@
 //! are also keyed by the target screen. No playback credentials are persisted.
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::sqlite::{Connection, Row, Value};
 use anyhow::Result;
-use turso::{Connection, Row, Value};
 
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -945,7 +945,7 @@ impl VelvetDb {
     pub async fn radar_inventory_changes(&self, media_ids: &[String]) -> Result<InventoryChanges> {
         let mut keys: HashSet<_> = media_ids
             .iter()
-            .map(|id| canonical_history_key(id.trim()))
+            .flat_map(|id| self.cache.title_keys(id.trim()))
             .collect();
         let mut works = HashSet::new();
         let mut probes = HashMap::<_, Vec<&str>>::new();

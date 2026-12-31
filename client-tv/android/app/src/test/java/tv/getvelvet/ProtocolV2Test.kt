@@ -35,6 +35,17 @@ class ProtocolV2Test {
         assertEquals(EngineCommand.LoadSeries(7, null), parse("""{"cmd":"load_series","tmdb_id":7}"""))
         assertNull(parse("""{"cmd":"load_series","media_id":"series:7"}"""))
         assertNull(parse("""{"cmd":"load_series","tmdb_id":0}"""))
+        assertEquals(
+            EngineCommand.LoadImdbSeries("tt0944947", "series:tt0944947"),
+            parse("""{"cmd":"load_series","imdb_id":"tt0944947","media_id":"series:tt0944947"}"""),
+        )
+        assertEquals(EngineCommand.LoadImdbSeason("tt1", 2), parse("""{"cmd":"load_season","imdb_id":"tt1","season":2}"""))
+        assertNull(parse("""{"cmd":"load_series","imdb_id":"tt1/../x","media_id":"series:tt1"}"""))
+        assertNull(parse("""{"cmd":"load_season","imdb_id":"1","season":2}"""))
+        assertEquals(
+            EngineCommand.LoadWork("anime:tt1", null, null, "tt1"),
+            parse("""{"cmd":"load_work","media_id":"anime:tt1","imdb_id":"tt1"}"""),
+        )
         assertEquals(EngineCommand.LoadSeason(105248, 2), parse("""{"cmd":"load_season","tmdb_id":105248,"season":2}"""))
         assertEquals(EngineCommand.LoadSeason(105248, 0), parse("""{"cmd":"load_season","tmdb_id":105248,"season":0}"""))
         assertNull(parse("""{"cmd":"load_season","tmdb_id":105248}"""))

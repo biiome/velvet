@@ -61,12 +61,15 @@ pub(crate) async fn mark(
     if viewer::current() == viewer::GUEST {
         return Err(bad("Guest doesn't save watched status"));
     }
-    let media_id = request.media_id.trim().to_string();
+    let mut media_id = request.media_id.trim().to_string();
     if media_id.is_empty() {
         return Err(bad("media_id must not be empty"));
     }
     if media_id.len() > MAX_MEDIA_ID {
         return Err(bad("media_id is too long"));
+    }
+    if let Some(id) = crate::imdb::known_media_id(state, &media_id).await {
+        media_id = id;
     }
     if request.episodes.len() > MAX_EPISODES {
         return Err(bad(format!("at most {MAX_EPISODES} episodes per request")));
@@ -169,7 +172,10 @@ async fn season_units(
     let episodes = match (show, work) {
         (Some(tmdb_id), _) => aired_tmdb_episodes(state, tmdb_id, season).await?,
         (None, Some(work_id)) => aired_work_units(state, work_id).await?,
-        (None, None) => return Err(bad("season scope needs episodes or a show/work id")),
+        (None, None) => match crate::imdb::parse_media_id(media_id) {
+            Some((_, imdb)) => aired_imdb_episodes(state, imdb, season).await?,
+            None => return Err(bad("season scope needs episodes or a show/work id")),
+        },
     };
     Ok(episodes
         .into_iter()
@@ -208,6 +214,25 @@ async fn work_target(
             .map_err(|err| WatchedError::NotFound(err.to_string()));
     }
     Ok(None)
+}
+
+/// Episodes of an IMDb-only show's season that have aired.
+async fn aired_imdb_episodes(
+    state: &Arc<BrainState>,
+    imdb: &str,
+    season: u16,
+) -> Result<Vec<u16>, WatchedError> {
+    let show = crate::series::ShowId::Imdb(imdb.to_owned());
+    let today = Utc::now().date_naive().to_string();
+    let listed = crate::series::fetch_show_season(state, &show, season)
+        .await
+        .map_err(|err| WatchedError::NotFound(err.to_string()))?;
+    Ok(listed
+        .episodes
+        .into_iter()
+        .filter(|ep| ep.air_date.as_ref().is_some_and(|date| *date <= today))
+        .map(|ep| ep.episode)
+        .collect())
 }
 
 /// Episodes of a TMDb season that have aired (dated today or earlier).

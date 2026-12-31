@@ -11,6 +11,7 @@ pub mod webdav;
 pub mod xml;
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -527,10 +528,12 @@ impl AdaptersService {
         Ok(service)
     }
 
-    /// Start the background scrobble worker once `VelvetDb` is available.
-    pub(crate) fn start_scrobble_worker(self: &Arc<Self>, db: VelvetDb) {
-        let tx = sync::spawn_scrobble_worker(db, Arc::downgrade(self));
+    /// Start the background scrobble worker once `VelvetDb` is available. It
+    /// ends when the returned handle, which `BrainState` owns, is dropped.
+    pub(crate) fn start_scrobble_worker(self: &Arc<Self>, db: VelvetDb) -> sync::ScrobbleWorker {
+        let (tx, worker) = sync::spawn_scrobble_worker(Arc::downgrade(self), self.http.clone(), db);
         *self.scrobble_tx.write().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+        worker
     }
 
     fn alloc_generation(&self) -> u64 {
@@ -1356,27 +1359,33 @@ impl BrainState {
     ) -> Vec<MediaItem> {
         let enabled: std::collections::HashSet<_> =
             self.adapters.enabled_adapter_ids().into_iter().collect();
-        let mut cards = Vec::new();
         if enabled.is_empty() || limit == 0 {
-            return cards;
-        }
-        let result = self
-            .db
-            .visit_adapter_search(query, kind.map(MediaKind::as_str), |item| {
-                if enabled.contains(&item.adapter_id) {
-                    merge_search_card(
-                        &mut cards,
-                        media_item_from_adapter(&item, AdaptivePalette::default()),
-                    );
-                }
-                cards.len() < limit
-            })
-            .await;
-        if let Err(err) = result {
-            tracing::debug!(error = %err, "adapter search failed");
             return Vec::new();
         }
-        cards
+        self.db
+            .visit_adapter_search(
+                query,
+                kind.map(MediaKind::as_str),
+                Vec::new(),
+                move |cards, item| {
+                    if enabled.contains(&item.adapter_id) {
+                        merge_search_card(
+                            cards,
+                            media_item_from_adapter(&item, AdaptivePalette::default()),
+                        );
+                    }
+                    if cards.len() < limit {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(())
+                    }
+                },
+            )
+            .await
+            .unwrap_or_else(|err| {
+                tracing::debug!(error = %err, "adapter search failed");
+                Vec::new()
+            })
     }
 
     /// Resolve a live media detail card from enabled adapter inventory (covers both

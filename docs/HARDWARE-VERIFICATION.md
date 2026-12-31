@@ -4,6 +4,7 @@ Repeatable, non-intrusive hardware QA workflow for verifying Velvet across physi
 
 - **Amazon Fire TV** (e.g. `AFTDCT31`, Fire OS 7 / API 28, `armeabi-v7a`, optical S/PDIF)
 - **Chromecast with Google TV 4K** (`sabrina`, Android 14 / API 34, HDMI eARC)
+- **NVIDIA Shield TV** (manual checks below, including Android 11 / API 30)
 - **LG webOS TV** (webOS 6–25, Path A2 Wasm32 + retained-DOM shell)
 
 ## Quick Start
@@ -38,9 +39,9 @@ By default, `scripts/tv-qa-matrix.py` runs in **read-only** mode and enforces th
 
 | Layer | Checks |
 | --- | --- |
-| **Velvet Brain** | `/health` latency, plugin count & Goose C ranker status; `/api/v1/home`; live `VET2`/`ETC2` artwork header & mip-chain byte validation (`application/vnd.velvet.etc2`) + VRAM reduction ratio vs RGBA8; `/api/v1/streams/resolve` latency & candidate ranking; `/api/v1/subtitles/search` reachability |
+| **Velvet Brain** | `/health` latency, plugin count & ranker status; `/api/v1/home`; live `VET2`/`ETC2` artwork header & mip-chain byte validation (`application/vnd.velvet.etc2`) + VRAM reduction ratio vs RGBA8; `/api/v1/streams/resolve` latency & candidate ranking; `/api/v1/subtitles/search` reachability |
 | **Android / Fire TV (ADB)** | OS/ABI props, installed APK SHA-256 + `libvelvet_engine.so` + `assets/licenses/`, display modes & HDR flags, `media.audio_policy` / `media.audio_flinger` formats (`AC3`, `E_AC3`, `DTS`, `DTS_HD`, `TrueHD`), hardware `media_codecs*.xml` decoders (HEVC/AV1/DV), `dumpsys meminfo` (`TOTAL PSS`, `GL mtrack`), `VelvetPerf` / `VelvetState` / `VelvetEngineView` (`etc2=true`) logcat telemetry, crash/ANR audit, optional D-pad browse sweep (`--allow-input`) |
-| **LG webOS (SSH + Luna + CDP)** | Luna `getSystemInfo` / `soundOutput` / HDR & optical hardware config, byte-for-byte SHA-256 bundle parity against `client-tv/webos/`, stale-renderer detection (`handlesRelaunch` check), Velvet v3 Nap × Oxblood CSS tokens & loaded WOFF2 fonts, Wasm32 SIMD and the reported ABI version, cold-launch Brain URL persistence (`velvet_brain_url_v2`, `velvet_brain_id_v2`), Starfish `<video>.canPlayType` codec matrix, renderer `VmRSS`, zero JS exceptions, optional silent D-pad + pointer modality-latch + `rAF` / `longtask` sweep (`--allow-input`) |
+| **LG webOS (SSH + Luna + CDP)** | Luna `getSystemInfo` / `soundOutput` / HDR & optical hardware config, byte-for-byte SHA-256 bundle parity against the bundle this checkout would install, stale-renderer detection (`handlesRelaunch` check), Velvet v3 Nap × Oxblood CSS tokens & loaded WOFF2 fonts, Wasm32 SIMD and the reported ABI version, cold-launch Brain URL persistence (`velvet_brain_url_v2`, `velvet_brain_id_v2`), Starfish `<video>.canPlayType` codec matrix, renderer `VmRSS`, zero JS exceptions, optional silent D-pad + pointer modality-latch + `rAF` / `longtask` sweep (`--allow-input`) |
 
 ## Sanitized Reporting
 
@@ -53,6 +54,14 @@ Hardware telemetry verifies codecs, HAL passthrough formats, `VET2` compression,
 - **TV picture-mode badge:** Confirm TV displays `HDR10` or `Dolby Vision` banner on 4K HDR/DV P8 direct play and switches refresh rate (`24p`) cleanly when Match Frame Rate is enabled.
 - **AVR / soundbar display:** Confirm optical S/PDIF shows Dolby Digital (`AC-3`) / `DTS 5.1` and HDMI eARC receiver shows `Dolby TrueHD` / `DTS-HD MA` / `DD+ Atmos` with zero lip-sync drift.
 - **LG Magic Remote ergonomics:** Confirm physical pointer wake/sleep, wheel scroll, and Back button feel natural from the couch.
+
+### NVIDIA Shield TV and digital audio
+
+1. Record the Android version, Shield codename and HDMI chain. Check the [device profile](../client-tv/android/README.md#device-profiles) against the highest supported display mode. Try a 1080p display and a 4K display with a 1080p interface.
+2. On an SDR display, verify that the Shield profile reports neither HDR10 nor Dolby Vision. On an HDR10-only display, expect HDR10 alone. On a 2019 Tube (`sif`) or Pro (`mdarcy`), direct-play known Dolby Vision Profile 5 and Profile 8.1 clips on a Dolby Vision display. Confirm the TV’s Dolby Vision badge and correct colors for each. On 2015 (`foster`) and 2017 (`darcy`) units, verify that Dolby Vision stays off even on a Dolby Vision display.
+3. Set both Velvet audio output and Android surround sound to Auto. With a compatible HDMI receiver or eARC chain, check the `VelvetState` event `audio_route_resolved` for `source=probed` and `resolved=hdmi_earc`. Play separate TrueHD and DTS-HD MA tracks and verify both formats on the receiver. On the full-size models, also seek through a high-bitrate UHD remux and check for stalls or audio drift.
+4. With an optical S/PDIF output and confirmed AC-3 or DTS passthrough, expect `optical_spdif`. Play each supported format and verify the receiver’s 5.1 indicator. Expect `stereo_pcm` on ARC, on HDMI or eARC without lossless passthrough (including DD+ Atmos with AC-3), and with competing HDMI and optical outputs before API 33.
+5. Connect Bluetooth headphones, check for stereo, then disconnect and confirm the digital profile returns. Repeat with an explicit Velvet override and verify it survives the route change. Restore the original settings.
 
 ### Household profiles and Release Radar
 

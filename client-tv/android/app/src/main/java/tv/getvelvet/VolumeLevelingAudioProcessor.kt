@@ -2,15 +2,23 @@
 
 package tv.getvelvet
 
+import android.content.Context
+import android.os.Handler
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.audio.AudioProcessor
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException
 import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.FormatHolder
 import androidx.media3.exoplayer.audio.AudioOffloadSupport
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.ForwardingAudioSink
+import androidx.media3.exoplayer.audio.MediaCodecAudioRenderer
+import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import java.nio.ByteBuffer
@@ -207,7 +215,7 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
         partialFrameLen = 0
     }
 
-    override fun onFlush() {
+    override fun onFlush(streamMetadata: AudioProcessor.StreamMetadata) {
         activeConfig = pendingConfig
         resetDspState()
     }
@@ -377,11 +385,17 @@ internal class VolumeLevelingAudioProcessor : BaseAudioProcessor() {
  *
  * Formats with no platform PCM decoder (e.g. DTS on devices that only support DTS passthrough)
  * fall back to passthrough instead of going silent.
+ *
+ * Also decides how DTS-HD tracks play on this device; see [playableFormat].
  */
 internal class PcmPreferringAudioSink(
     delegate: AudioSink,
-    private val hasPcmDecoder: (Format) -> Boolean = ::defaultHasPcmDecoder,
+    private val hasPcmDecoder: (Format) -> Boolean,
 ) : ForwardingAudioSink(delegate) {
+    constructor(context: Context, delegate: AudioSink) : this(
+        delegate = delegate,
+        hasPcmDecoder = { format -> defaultHasPcmDecoder(context.applicationContext ?: context, format) },
+    )
 
     @Volatile
     var preferPcmForLeveling: Boolean = false
@@ -390,7 +404,32 @@ internal class PcmPreferringAudioSink(
         if (!preferPcmForLeveling) return false
         val mime = format.sampleMimeType ?: return false
         if (mime == MimeTypes.AUDIO_RAW) return false
-        return hasPcmDecoder(format)
+        // A core decoder plays DTS-HD too, once [playableFormat] presents it as core DTS.
+        return hasPcmDecoder(format) || dtsCoreOf(format)?.let(hasPcmDecoder) == true
+    }
+
+    /**
+     * The format [format] should be rendered as: [format] itself, or for DTS-HD the core DTS stream
+     * embedded in every access unit when only that is playable here.
+     *
+     * Media3 already sends DTS-HD to core-only sinks, but keeps the DTS-HD channel count, so a 7.1
+     * track exceeds the 5.1 limit of optical S/PDIF. It has no such fallback for core DTS decoders.
+     */
+    fun playableFormat(format: Format): Format {
+        val core = dtsCoreOf(format) ?: return format
+        return when {
+            supportsFormat(format) -> format
+            preferPcmForLeveling && hasPcmDecoder(format) -> format
+            supportsFormat(core) -> core
+            hasPcmDecoder(format) -> format
+            hasPcmDecoder(core) -> core
+            // Nothing fully supports either. Keep DTS-HD only if it has a decoder at all, so the
+            // track selector can still try a decoder whose limits the track exceeds.
+            hasPcmDecoder(
+                format.buildUpon().setChannelCount(Format.NO_VALUE).setSampleRate(Format.NO_VALUE).build(),
+            ) -> format
+            else -> core
+        }
     }
 
     override fun supportsFormat(format: Format): Boolean =
@@ -403,6 +442,24 @@ internal class PcmPreferringAudioSink(
         if (shouldDecodeToPcm(format)) AudioOffloadSupport.DEFAULT_UNSUPPORTED else super.getFormatOffloadSupport(format)
 
     internal companion object {
+        /** Core DTS carries at most 5.1. */
+        private const val MAX_DTS_CORE_CHANNELS = 6
+
+        /**
+         * The core DTS stream inside [format], or null if there is none or [format] already is it.
+         * A 7.1 DTS-HD track that [BoundedDtsMatroskaExtractor] stopped waiting for is declared as
+         * plain DTS with 8 channels, so that counts too.
+         */
+        private fun dtsCoreOf(format: Format): Format? {
+            val hasCore = format.sampleMimeType == MimeTypes.AUDIO_DTS_HD ||
+                (format.sampleMimeType == MimeTypes.AUDIO_DTS && format.channelCount > MAX_DTS_CORE_CHANNELS)
+            if (!hasCore) return null
+            return format.buildUpon()
+                .setSampleMimeType(MimeTypes.AUDIO_DTS)
+                .setChannelCount(minOf(format.channelCount, MAX_DTS_CORE_CHANNELS))
+                .build()
+        }
+
         private data class DecoderKey(
             val mime: String,
             val sampleRate: Int,
@@ -412,22 +469,52 @@ internal class PcmPreferringAudioSink(
 
         private val decoderCache = ConcurrentHashMap<DecoderKey, Boolean>()
 
-        internal fun defaultHasPcmDecoder(format: Format): Boolean {
+        internal fun defaultHasPcmDecoder(context: Context, format: Format): Boolean {
             val mime = format.sampleMimeType ?: return false
             if (mime == MimeTypes.AUDIO_RAW) return false
             val cacheKey = DecoderKey(mime, format.sampleRate, format.channelCount, format.codecs)
             return decoderCache.getOrPut(cacheKey) {
                 runCatching {
                     val decoders = MediaCodecUtil.getDecoderInfos(mime, /* secure = */ false, /* tunneling = */ false)
-                    decoders.any { it.isFormatSupported(format) } ||
+                    decoders.any { it.isFormatSupported(context, format) } ||
                         MediaCodecUtil.getAlternativeDecoderInfos(
                             MediaCodecSelector.DEFAULT,
                             format,
                             /* requiresSecureDecoder = */ false,
                             /* requiresTunnelingDecoder = */ false,
-                        ).any { it.isFormatSupported(format) }
+                        ).any { it.isFormatSupported(context, format) }
                 }.getOrDefault(false)
             }
         }
+    }
+}
+
+/**
+ * Stock audio renderer that renders every track as [PcmPreferringAudioSink.playableFormat], both when
+ * reporting support to the track selector and when choosing passthrough or a decoder for playback.
+ */
+internal class VelvetAudioRenderer(
+    context: Context,
+    codecAdapterFactory: MediaCodecAdapter.Factory,
+    mediaCodecSelector: MediaCodecSelector,
+    enableDecoderFallback: Boolean,
+    eventHandler: Handler?,
+    eventListener: AudioRendererEventListener?,
+    private val sink: PcmPreferringAudioSink,
+) : MediaCodecAudioRenderer(
+    context,
+    codecAdapterFactory,
+    mediaCodecSelector,
+    enableDecoderFallback,
+    eventHandler,
+    eventListener,
+    sink,
+) {
+    override fun supportsFormat(mediaCodecSelector: MediaCodecSelector, format: Format): Int =
+        super.supportsFormat(mediaCodecSelector, sink.playableFormat(format))
+
+    override fun onInputFormatChanged(formatHolder: FormatHolder): DecoderReuseEvaluation? {
+        formatHolder.format = formatHolder.format?.let(sink::playableFormat)
+        return super.onInputFormatChanged(formatHolder)
     }
 }

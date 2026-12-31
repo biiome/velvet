@@ -5,10 +5,11 @@
 //! the previously published view untouched.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::ControlFlow;
 
-use anyhow::Result;
+use crate::sqlite::{Connection, Row, params};
+use anyhow::{Context, Result};
 use serde::Serialize;
-use turso::{Connection, Row, params};
 use velvet_proto::profiles::AdapterLibraryEntry;
 
 use crate::{
@@ -74,6 +75,11 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS adapter_items_imdb ON adapter_items(imdb_id);
         CREATE INDEX IF NOT EXISTS adapter_items_tvdb ON adapter_items(tvdb_id);
         CREATE INDEX IF NOT EXISTS adapter_items_norm_title ON adapter_items(norm_title);
+        -- Display order, with what a search filters by. `migration_rows_present`
+        -- looks for the name.
+        CREATE INDEX IF NOT EXISTS adapter_items_newest ON adapter_items(
+            COALESCE(date_added, indexed_at) DESC, item_uid, norm_title, media_kind
+        ) WHERE missing_since IS NULL;
 
         CREATE TABLE IF NOT EXISTS adapter_variants (
             variant_uid TEXT PRIMARY KEY,
@@ -320,10 +326,10 @@ struct PlaybackFacts {
     evidence: i64,
 }
 
-fn parse_playback_facts(r: &Row, offset: usize) -> Result<Option<PlaybackFacts>> {
+fn parse_playback_facts(r: &rusqlite::Row<'_>, offset: usize) -> Result<Option<PlaybackFacts>> {
     // The non-null container distinguishes a missing left join from a probe
     // with an empty track list.
-    let Some(container) = r.get::<Option<String>>(offset)? else {
+    let Some(container) = r.get::<_, Option<String>>(offset)? else {
         return Ok(None);
     };
     Ok(Some(PlaybackFacts {
@@ -356,6 +362,27 @@ const ITEM_WIDTH: usize = 26;
 const VARIANT_COLS: &str = "v.variant_uid, v.item_uid, v.adapter_id, v.locator_kind,
     v.locator_value, v.filename, v.container, v.size_bytes, v.duration_ms, v.bitrate_bps,
     v.revision, v.facts_hash, v.missing_since";
+
+/// The two passes of [`VelvetDb::visit_adapter_search`]: exact titles, then
+/// the others that contain `?1`. Each walks an index that is in display order
+/// already. One query for both would have to sort every match, and hold them
+/// all in memory, before it returned the first.
+fn adapter_search_sql() -> [String; 2] {
+    [
+        "i.norm_title = ?1",
+        "i.norm_title <> ?1 AND i.norm_title LIKE '%' || ?1 || '%'",
+    ]
+    .map(|title_matches| {
+        format!(
+            "SELECT {ITEM_COLS}
+             FROM adapter_items i INDEXED BY adapter_items_newest
+             WHERE i.missing_since IS NULL
+               AND {title_matches}
+               AND (?2 IS NULL OR i.media_kind = ?2)
+             ORDER BY COALESCE(i.date_added, i.indexed_at) DESC, i.item_uid ASC"
+        )
+    })
+}
 
 fn parse_item_row(r: &Row, offset: usize) -> Result<AdapterItem> {
     let genres_json: String = r.get(offset + 9)?;
@@ -471,46 +498,54 @@ impl VelvetDb {
         adapter_id: &str,
         mut visit: impl FnMut(AdapterFileIdentity<'_>),
     ) -> Result<()> {
-        let mut rows = conn
-            .query(
-                "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
-                    v.variant_uid, v.revision, v.filename, v.size_bytes,
-                    (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
-                       FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
-                    (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
-                       FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid),
-                    i.parent_upstream_id, f.container, f.duration_ms, f.size_bytes,
-                    f.vcodec, f.width, f.height, f.bit_depth, f.hdr, f.dv_profile,
-                    f.dv_bl_compat, f.dv_has_el, f.has_cues, f.has_ordered_chapters,
-                    f.audio_tracks_json, f.sub_tracks_json, f.evidence
-             FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
-             LEFT JOIN release_facts f ON f.info_hash=v.facts_hash AND f.file_idx=0
-             WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
-                (adapter_id,),
-            )
-            .await?;
-        while let Some(r) = rows.next().await? {
-            visit(
-                AdapterFileIdentity {
-                    item_uid: &r.get::<String>(0)?,
-                    media_kind: &r.get::<String>(1)?,
-                    work_id: r.get(2)?,
-                    tmdb_id: r.get(3)?,
-                    imdb_id: r.get::<Option<String>>(4)?.as_deref(),
-                    match_state: r.get(5)?,
-                    variant_uid: &r.get::<String>(6)?,
-                    revision: &r.get::<String>(7)?,
-                    filename: &r.get::<String>(8)?,
-                    size_bytes: r.get(9)?,
-                    units: serde_json::from_str(&r.get::<String>(10)?)?,
-                    subtitles: serde_json::from_str(&r.get::<String>(11)?)?,
-                    parent_upstream_id: r.get::<Option<String>>(12)?.as_deref(),
-                    facts: parse_playback_facts(&r, 13)?,
-                }
-                .ordered(),
-            );
-        }
-        Ok(())
+        conn.for_each(
+            "SELECT i.item_uid, i.media_kind, i.work_id, i.tmdb_id, i.imdb_id, i.match_state,
+                v.variant_uid, v.revision, v.filename, v.size_bytes,
+                (SELECT json_group_array(json_array(u.season, u.episode, u.abs_episode))
+                   FROM adapter_item_units u WHERE u.item_uid=i.item_uid),
+                (SELECT json_group_array(json_array(s.lang, s.forced, s.revision))
+                   FROM adapter_sidecars s WHERE s.variant_uid=v.variant_uid),
+                i.parent_upstream_id, f.container, f.duration_ms, f.size_bytes,
+                f.vcodec, f.width, f.height, f.bit_depth, f.hdr, f.dv_profile,
+                f.dv_bl_compat, f.dv_has_el, f.has_cues, f.has_ordered_chapters,
+                f.audio_tracks_json, f.sub_tracks_json, f.evidence
+         FROM adapter_variants v JOIN adapter_items i ON i.item_uid=v.item_uid
+         LEFT JOIN release_facts f ON f.info_hash=v.facts_hash AND f.file_idx=0
+         WHERE v.adapter_id=?1 AND i.missing_since IS NULL AND v.missing_since IS NULL",
+            (adapter_id,),
+            |r| {
+                let item_uid: String = r.get(0)?;
+                let media_kind: String = r.get(1)?;
+                let imdb_id: Option<String> = r.get(4)?;
+                let variant_uid: String = r.get(6)?;
+                let revision: String = r.get(7)?;
+                let filename: String = r.get(8)?;
+                let units_json: String = r.get(10)?;
+                let subs_json: String = r.get(11)?;
+                let parent_upstream_id: Option<String> = r.get(12)?;
+                visit(
+                    AdapterFileIdentity {
+                        item_uid: &item_uid,
+                        media_kind: &media_kind,
+                        work_id: r.get(2)?,
+                        tmdb_id: r.get(3)?,
+                        imdb_id: imdb_id.as_deref(),
+                        match_state: r.get(5)?,
+                        variant_uid: &variant_uid,
+                        revision: &revision,
+                        filename: &filename,
+                        size_bytes: r.get(9)?,
+                        units: serde_json::from_str(&units_json)?,
+                        subtitles: serde_json::from_str(&subs_json)?,
+                        parent_upstream_id: parent_upstream_id.as_deref(),
+                        facts: parse_playback_facts(r, 13)?,
+                    }
+                    .ordered(),
+                );
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Map existing `(locator_kind, locator_value) -> revision` for delta skipping.
@@ -519,18 +554,18 @@ impl VelvetDb {
         adapter_id: &str,
     ) -> Result<HashMap<(String, String), String>> {
         let conn = self.lock_conn().await?;
-        let mut rows = conn
-            .query(
-                "SELECT locator_kind, locator_value, revision
-                 FROM adapter_variants
-                 WHERE adapter_id = ?1 AND missing_since IS NULL",
-                (adapter_id,),
-            )
-            .await?;
         let mut out = HashMap::new();
-        while let Some(r) = rows.next().await? {
-            out.insert((r.get(0)?, r.get(1)?), r.get(2)?);
-        }
+        conn.for_each(
+            "SELECT locator_kind, locator_value, revision
+             FROM adapter_variants
+             WHERE adapter_id = ?1 AND missing_since IS NULL",
+            (adapter_id,),
+            |r| {
+                out.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+                Ok(())
+            },
+        )
+        .await?;
         Ok(out)
     }
 
@@ -806,48 +841,101 @@ impl VelvetDb {
         media_kind: Option<&str>,
         limit: usize,
     ) -> Result<Vec<AdapterItem>> {
-        let mut out = Vec::new();
-        if limit != 0 {
-            self.visit_adapter_search(query, media_kind, |row| {
-                out.push(row);
-                out.len() < limit
-            })
-            .await?;
+        if limit == 0 {
+            return Ok(Vec::new());
         }
-        Ok(out)
+        self.visit_adapter_search(query, media_kind, Vec::new(), move |out, row| {
+            out.push(row);
+            if out.len() < limit {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        })
+        .await
     }
 
-    /// Visit matches in display order. The caller can stop on a *card* budget
-    /// even when an entire season precedes the next title in the index.
-    pub async fn visit_adapter_search(
+    /// Fold matches in display order into `found`. The caller can break on a
+    /// *card* budget even when an entire season precedes the next title in the
+    /// index; no row after that is read or decoded.
+    ///
+    /// The title filter cannot seek, so the scan runs on the blocking pool.
+    /// If the caller is cancelled, it stops at the next row.
+    pub async fn visit_adapter_search<T: Send + 'static>(
         &self,
         query: &str,
         media_kind: Option<&str>,
-        mut visit: impl FnMut(AdapterItem) -> bool,
-    ) -> Result<()> {
+        mut found: T,
+        mut visit: impl FnMut(&mut T, AdapterItem) -> ControlFlow<()> + Send + 'static,
+    ) -> Result<T> {
         let norm = crate::works::normalize_title(query);
         if norm.is_empty() {
-            return Ok(());
+            return Ok(found);
         }
-        let pattern = format!("%{norm}%");
+        let media_kind = media_kind.map(str::to_owned);
+        let conn = self.lock_conn_owned().await?;
+        // Closed as soon as this future is dropped.
+        let (abandoned, _caller) = tokio::sync::oneshot::channel::<()>();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let scan = async {
+                // Both passes see one snapshot, whatever a sync commits.
+                conn.execute("BEGIN", ()).await?;
+                let mut flow = ControlFlow::Continue(());
+                for sql in adapter_search_sql() {
+                    if flow.is_break() || abandoned.is_closed() {
+                        break;
+                    }
+                    conn.try_for_each(&sql, params![&norm, media_kind.as_deref()], |row| {
+                        flow = if abandoned.is_closed() {
+                            ControlFlow::Break(())
+                        } else {
+                            let row = Row::from_rusqlite(row, ITEM_WIDTH)?;
+                            visit(&mut found, parse_item_row(&row, 0)?)
+                        };
+                        Ok(flow)
+                    })
+                    .await?;
+                }
+                anyhow::Ok(())
+            };
+            let scanned = runtime.block_on(scan);
+            // It only read. The snapshot has to end after an error as well.
+            let ended = conn.rollback_sync();
+            scanned?;
+            ended?;
+            Ok(found)
+        })
+        .await
+        .context("adapter search did not finish")?
+    }
+
+    /// Live indexed items across enabled adapters, including `indexed_at` for unified library browsing.
+    pub async fn adapter_browse_rows(
+        &self,
+        enabled_adapters: &[String],
+    ) -> Result<Vec<(AdapterItem, String)>> {
+        if enabled_adapters.is_empty() {
+            return Ok(Vec::new());
+        }
+        let allowed: HashSet<&str> = enabled_adapters.iter().map(String::as_str).collect();
         let conn = self.lock_conn().await?;
         let sql = format!(
-            "SELECT {ITEM_COLS}
+            "SELECT {ITEM_COLS}, i.indexed_at
              FROM adapter_items i
-             WHERE i.missing_since IS NULL
-               AND i.norm_title LIKE ?1
-               AND (?2 IS NULL OR i.media_kind = ?2)
-             ORDER BY CASE WHEN i.norm_title = ?3 THEN 0 ELSE 1 END,
-                      COALESCE(i.date_added, i.indexed_at) DESC,
-                      i.item_uid ASC"
+             WHERE i.missing_since IS NULL"
         );
-        let mut rows = conn.query(&sql, params![pattern, media_kind, norm]).await?;
+        let mut rows = conn.query(&sql, ()).await?;
+        let mut out = Vec::new();
         while let Some(r) = rows.next().await? {
-            if !visit(parse_item_row(&r, 0)?) {
-                break;
+            let item = parse_item_row(&r, 0)?;
+            if !allowed.contains(item.adapter_id.as_str()) {
+                continue;
             }
+            let indexed_at: String = r.get(ITEM_WIDTH)?;
+            out.push((item, indexed_at));
         }
-        Ok(())
+        Ok(out)
     }
 
     pub async fn adapter_feed(
@@ -1300,9 +1388,13 @@ async fn mark_missing(
             "UPDATE {table} SET missing_since = ?1 WHERE missing_since IS NULL AND {key} IN ({})",
             list.join(",")
         );
-        let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-        params.push(turso::Value::Text(now.to_owned()));
-        params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+        let mut params: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+        params.push(crate::sqlite::Value::Text(now.to_owned()));
+        params.extend(
+            chunk
+                .iter()
+                .map(|u| crate::sqlite::Value::Text((*u).to_owned())),
+        );
         conn.prepare_cached(&sql).await?.execute(params).await?;
     }
     Ok(())
@@ -1575,9 +1667,13 @@ async fn write_adapter_sync(
                 "UPDATE adapter_items SET indexed_at = ?1 WHERE item_uid IN ({})",
                 list.join(",")
             );
-            let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-            params.push(turso::Value::Text(now.clone()));
-            params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+            let mut params: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+            params.push(crate::sqlite::Value::Text(now.clone()));
+            params.extend(
+                chunk
+                    .iter()
+                    .map(|u| crate::sqlite::Value::Text((*u).to_owned())),
+            );
             conn.prepare_cached(&sql).await?.execute(params).await?;
         }
     }
@@ -1793,7 +1889,7 @@ mod tests {
         use std::time::Duration;
         let (db, _dir) = test_db("bulk-snapshot").await;
         assert!(
-            db.bulk.lock().await.is_some(),
+            db.bulk.conn.lock().await.is_some(),
             "file-backed databases get a bulk connection"
         );
         publish(
@@ -2371,5 +2467,197 @@ mod tests {
             db.kv_get("probe_key").await.unwrap().as_deref(),
             Some("updated")
         );
+    }
+
+    /// The checkpoint after a publish holds the bulk connection for a while.
+    /// The next publish waits for that, and must not hold up others meanwhile.
+    #[tokio::test]
+    async fn a_publish_behind_a_checkpoint_does_not_block_foreground_writes() {
+        let (db, _dir) = test_db("adapter-checkpoint-gate").await;
+        let checkpoint = db.bulk.conn.clone().lock_owned().await;
+        let updates = [update(1, "Story", None, &[], &[])];
+        let mut publish = std::pin::pin!(publish(&db, &updates, true));
+        // One poll takes it to the first lock that it has to wait for.
+        let waits = std::future::poll_fn(|cx| {
+            std::task::Poll::Ready(publish.as_mut().poll(cx).is_pending())
+        });
+        assert!(waits.await);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db.kv_set("probe_key", "written"),
+        )
+        .await
+        .expect("a foreground write waited for the checkpoint")
+        .unwrap();
+
+        drop(checkpoint);
+        publish.await.unwrap();
+        assert_eq!(db.adapter_search("Story", None, 9).await.unwrap().len(), 1);
+    }
+
+    /// Enough rows to notice when a search decodes all of them. Every one but
+    /// the first in display order has a title that is not UTF-8, and fails.
+    async fn undecodable_after_the_first(db: &VelvetDb) {
+        let updates: Vec<_> = (1000..1500)
+            .map(|n| update(n, "Story", None, &[], &[]))
+            .collect();
+        publish(db, &updates, true).await.unwrap();
+        db.write_tx("test", async |conn: &Connection| {
+            let sql = "UPDATE adapter_items SET title = CAST(X'FF' AS TEXT)
+                       WHERE item_uid <> 'item1000'";
+            assert_eq!(conn.execute(sql, ()).await?, 499);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_search_reads_no_row_after_its_visitor_breaks() {
+        let (db, _dir) = test_db("adapter-search-break").await;
+        undecodable_after_the_first(&db).await;
+
+        let worker = std::thread::current().id();
+        let (visits, first) = db
+            .visit_adapter_search("story", None, (0, None), move |(visits, first), item| {
+                assert_ne!(
+                    std::thread::current().id(),
+                    worker,
+                    "scan on a Tokio worker"
+                );
+                *visits += 1;
+                *first = Some(item.item_uid);
+                ControlFlow::Break(())
+            })
+            .await
+            .unwrap();
+        assert_eq!((visits, first.as_deref()), (1, Some("item1000")));
+        assert_eq!(db.adapter_search("story", None, 1).await.unwrap().len(), 1);
+
+        // The second row does fail, for whoever asks for it.
+        assert!(db.adapter_search("story", None, 2).await.is_err());
+        // Neither way of stopping leaves a statement or a lock behind.
+        db.kv_set("probe_key", "written").await.unwrap();
+    }
+
+    /// A sort would hold every match in memory before the first one is visited.
+    #[tokio::test]
+    async fn a_search_never_sorts() {
+        async fn assert_no_sort(db: &VelvetDb) {
+            let conn = db.lock_conn().await.unwrap();
+            for sql in adapter_search_sql() {
+                for (explain, column, expected) in [
+                    ("EXPLAIN QUERY PLAN", 3, "USING INDEX adapter_items_newest"),
+                    ("EXPLAIN", 1, "ResultRow"),
+                ] {
+                    let mut rows = conn
+                        .query(format!("{explain} {sql}"), params!["story", None::<&str>])
+                        .await
+                        .unwrap();
+                    let mut steps = Vec::new();
+                    while let Some(row) = rows.next().await.unwrap() {
+                        steps.push(row.get::<String>(column).unwrap());
+                    }
+                    let steps = steps.join("\n");
+                    assert!(steps.contains(expected), "{sql}\n{steps}");
+                    for sort in ["TEMP B-TREE", "Sorter", "OpenEphemeral"] {
+                        assert!(!steps.contains(sort), "{sql}\n{steps}");
+                    }
+                }
+            }
+        }
+
+        let (db, dir) = test_db("adapter-search-plan").await;
+        assert_no_sort(&db).await;
+        publish(&db, &[update(1, "Story", None, &[], &[])], true)
+            .await
+            .unwrap();
+
+        // A database of the same epoch from before the index, with a stamp that
+        // is otherwise current.
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute("DROP INDEX adapter_items_newest", ())
+                .await
+                .unwrap();
+            let stamp = crate::schema_stamp(&conn).await.unwrap().unwrap();
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await
+                .unwrap();
+        }
+        drop(db);
+        let db = VelvetDb::open(dir.0.join("velvet.db")).await.unwrap();
+        assert_no_sort(&db).await;
+        assert_eq!(db.adapter_search("story", None, 9).await.unwrap().len(), 1);
+    }
+
+    /// Exact titles first, then the others; each newest first, then by id.
+    #[tokio::test]
+    async fn a_search_keeps_display_order_across_both_passes() {
+        let (db, _dir) = test_db("adapter-search-order").await;
+        let updates: Vec<_> = [
+            (1, "Story Time", Some("2026-03-01"), "movie"),
+            (2, "Story", Some("2026-01-01"), "series"),
+            (3, "Story", Some("2026-02-01"), "movie"),
+            (4, "A Story", Some("2026-04-01"), "series"),
+            (5, "Story", Some("2026-01-01"), "movie"),
+            // Falls back to when it was indexed, which is now.
+            (6, "Toy Story", None, "movie"),
+            (7, "Other", Some("2026-05-01"), "movie"),
+        ]
+        .into_iter()
+        .map(|(n, title, date_added, kind)| {
+            let mut update = update(n, title, None, &[], &[]);
+            update.item.date_added = date_added.map(str::to_owned);
+            update.item.media_kind = kind.into();
+            update
+        })
+        .collect();
+        publish(&db, &updates, true).await.unwrap();
+
+        for (kind, limit, expected) in [
+            (None, 9, &[3, 2, 5, 6, 4, 1][..]),
+            (None, 3, &[3, 2, 5]),
+            (None, 4, &[3, 2, 5, 6]),
+            (Some("movie"), 9, &[3, 5, 6, 1]),
+        ] {
+            let found = db.adapter_search("story", kind, limit).await.unwrap();
+            let found: Vec<_> = found.into_iter().map(|item| item.item_uid).collect();
+            let expected: Vec<_> = expected.iter().map(|n| format!("item{n}")).collect();
+            assert_eq!(found, expected, "{kind:?}, {limit}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_search_stops_at_the_next_row() {
+        let (db, _dir) = test_db("adapter-search-cancel").await;
+        let updates: Vec<_> = (1..=50)
+            .map(|n| update(n, "Story", None, &[], &[]))
+            .collect();
+        publish(&db, &updates, true).await.unwrap();
+
+        let visits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (entered, mut inside) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let search = tokio::spawn({
+            let (db, visits) = (db.clone(), visits.clone());
+            async move {
+                db.visit_adapter_search("story", None, (), move |(), _| {
+                    visits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                    ControlFlow::Continue(())
+                })
+                .await
+            }
+        });
+        inside.recv().await.unwrap();
+        search.abort();
+        assert!(search.await.unwrap_err().is_cancelled());
+        drop(release);
+        // Waits for the connection, which the scan has until it ends.
+        assert_eq!(db.kv_get("probe_key").await.unwrap(), None);
+        assert_eq!(visits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

@@ -189,9 +189,9 @@ Every face is SIL OFL-licensed and bundled locally (zero remote font requests at
 
 | Role | Family | Files | Strict Rule |
 | :--- | :--- | :--- | :--- |
-| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
-| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
-| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
+| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-soft-semibold.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/web-shell/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
+| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-{regular,semibold,bold}.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
+| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-medium.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
 
 **TV font atlas** (`render/text.zig` / Kiln `kiln-bake-atlas` in `build.zig`): five baked static OFL cuts — Plus Jakarta Sans
@@ -264,13 +264,19 @@ From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 | Element | Spec |
 | :--- | :--- |
 | Brand wordmark | Inline outlined Notched Swatch + `Fraunces` Soft SemiBold lowercase `velvet` lockup SVG (`22px` tall) |
-| Editorial titles & sheets | `Fraunces` (`SOFT 100`, `opsz 72`, `400–700`, variable WOFF2 preloaded) for Now Playing, idle, detail, rail, and sheet titles |
-| Body & controls | `Plus Jakarta Sans` (`400–700`, variable WOFF2 preloaded). `Noto Sans` stays as glyph fallback |
+| Editorial titles & sheets | `Fraunces` Soft SemiBold (`600` only; static WOFF2 cut at `SOFT 100`, `opsz 72`, preloaded) for Now Playing, idle, detail, rail, and sheet titles |
+| Body & controls | `Plus Jakarta Sans` (static WOFF2 cuts at `400`, `600` and `700`; `400` and `600` preloaded). `Noto Sans` (`400`, `500`, `700`) is the glyph fallback and the Watch Here caption face |
 | Pair code | `JetBrains Mono` `36px`, `+0.08em`, tabular numerals |
 | OK key label | `Plus Jakarta Sans 600` `14.5px`, `+0.14em` |
 | Panel labels | `Plus Jakarta Sans 600` `13px`, active dye muted ink (`--accent-text`) |
-| Badges, timecode, pair input, sleep pills | `JetBrains Mono` (`400–600`, preloaded, `11–18px`). The pair input uses `+0.14em` |
+| Badges, timecode, pair input, sleep pills | `JetBrains Mono` Medium (`500` only, static WOFF2 cut, preloaded, `11–18px`). The pair input uses `+0.14em` |
 | Search input | `17px` (≥16px, so iOS doesn't zoom on focus) |
+
+Each static cut is a subset of the full TTF master in `client-tv/engine/assets/` or
+`client-tv/android/app/src/main/assets/fonts/`. The Plus Jakarta Sans and JetBrains Mono cuts must keep
+`−` (U+2212), `↑` and `↓`, which the skip and timing controls use. `scripts/check-contracts.py` holds the
+byte budgets. The variable fonts belong to `getvelvet.tv` alone (`site/public/assets/fonts/`), so the
+Brain never embeds them.
 
 ---
 
@@ -561,7 +567,7 @@ Android/browser error look.
 ### 6.6 Title card, GitHub & social collateral
 
 - **Title card & Open Graph** (`velvet-titlecard-16x9.svg`, baked with Pressed-Merino Wool Felt via `scripts/render-brand-assets.mjs` to `site/public/assets/brand/og-titlecard.png` at `1200×675` and `assets/brand/velvet-github-social-1280x640.png` at `1280×640` for GitHub social previews): the centered Two-Nap horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) over the full-bleed Pressed-Merino Velvet Oxblood wool field, finished with a subtle 1px Quiet Champagne (`#E9DABB`) top-edge lamplight hairline.
-- **GitHub README:** the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`), with accessible `alt="Velvet"`, paired directly with a real product capture above the fold. Keep badges restrained (licenses and release status only — never toolchain walls) using brand tokens only: Velvet Oxblood `#5C1420`, Smoked Espresso `#131110`, Warm Basalt `#1C1917`, and Quiet Champagne `#E9DABB`. No ecosystem or rainbow colors.
+- **GitHub README:** Treat `README.md` as the product's compact front page (reference matrices, hardware compatibility, CLI catalogs, and roadmap belong in `docs/`). Lead with the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`, `alt="Velvet"`), restrained `flat-square` badges in brand tokens only (Velvet Oxblood `#5C1420`, Smoked Espresso `#131110`, Warm Basalt `#1C1917`, Quiet Champagne `#E9DABB` — licenses and release status only, never toolchain walls), the Pressed-Merino Oxblood TV + Phone composite hero (`docs/images/readme-hero.webp`), and the light/dark split-brain overview SVG (`assets/brand/velvet-architecture-{dark,light}.svg`). No ecosystem or rainbow colors, and no version numbers baked into images.
 - **Writing about Velvet:** **Velvet** (capitalized) in prose, never `VELVET` or `velvet` outside the
   wordmark itself.
 
@@ -639,7 +645,7 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 | Caption tokens and behavior | `CaptionConfig.kt`, `VelvetSubtitleView.kt`, `CaptionNormalizer.kt` |
 | TV fallback | `VelvetFallbackView.kt` |
 | Web Remote | `web-remote/index.html`, `styles.css`, `app.js`, `manifest.webmanifest` |
-| webOS TV & marketing site | `client-tv/webos/styles.css`, `site/public/assets/site.css` |
+| webOS TV & marketing site | `client-tv/web-shell/styles.css`, `site/public/assets/site.css` |
 | Brain fallback page and branding test | `crates/velvet-brain/src/http.rs` |
 | Cross-surface focus/lamp contract gate | `scripts/check-contracts.py` (`check_focus_lamp_parity`) |
 | Adaptive palette | `crates/velvet-artwork/src/lib.rs`, `crates/velvet-proto/src/lib.rs` |

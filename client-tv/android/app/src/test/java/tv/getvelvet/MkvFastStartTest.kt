@@ -4,6 +4,7 @@ package tv.getvelvet
 
 import android.net.Uri
 import androidx.media3.common.C
+import androidx.media3.common.MediaItem
 import androidx.media3.common.Timeline
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.okhttp.OkHttpDataSource
@@ -11,6 +12,8 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.analytics.PlayerId
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
+import androidx.media3.exoplayer.source.TrackGroupArray
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -203,10 +206,20 @@ class MkvFastStartTest {
         val ctrl = IgnitionLoadControl(base, initialPlaybackUs = 42_000L)
         ctrl.onPrepared(PlayerId.UNSET)
 
+        val timeline = SinglePeriodTimeline(
+            /* durationUs = */ 60_000_000L,
+            /* isSeekable = */ true,
+            /* isDynamic = */ false,
+            /* useLiveConfiguration = */ false,
+            /* manifest = */ null,
+            MediaItem.fromUri("http://127.0.0.1:7420/test.mkv"),
+        )
+        val periodUid = timeline.getUidOfPeriod(0)
+
         fun params(bufferedUs: Long, rebuffering: Boolean) = LoadControl.Parameters(
             PlayerId.UNSET,
-            Timeline.EMPTY,
-            MediaSource.MediaPeriodId(Any()),
+            timeline,
+            MediaSource.MediaPeriodId(periodUid),
             0L,
             bufferedUs,
             1.0f,
@@ -234,20 +247,37 @@ class MkvFastStartTest {
             .setTargetBufferBytes(tinyByteCap)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
-        val ctrl = IgnitionLoadControl(base, initialPlaybackUs = 42_000L, minRecoveryBufferUs = 5_000_000L)
+        val recoveryByteCap = 4 * tinyByteCap
+        val ctrl = IgnitionLoadControl(
+            base,
+            initialPlaybackUs = 42_000L,
+            minRecoveryBufferUs = 5_000_000L,
+            maxRecoveryBufferBytes = recoveryByteCap,
+        )
         ctrl.onPrepared(PlayerId.UNSET)
         ctrl.onFirstFrameRendered()
 
         // Exhaust the allocator up to the byte cap so DefaultLoadControl.shouldContinueLoading() returns false.
+        val allocator = ctrl.getAllocator(PlayerId.UNSET)
         val allocs = ArrayList<androidx.media3.exoplayer.upstream.Allocation>()
-        while (ctrl.allocator.totalBytesAllocated < tinyByteCap) {
-            allocs += ctrl.allocator.allocate()
+        while (allocator.totalBytesAllocated < tinyByteCap) {
+            allocs += allocator.allocate()
         }
+
+        val timeline = SinglePeriodTimeline(
+            /* durationUs = */ 60_000_000L,
+            /* isSeekable = */ true,
+            /* isDynamic = */ false,
+            /* useLiveConfiguration = */ false,
+            /* manifest = */ null,
+            MediaItem.fromUri("http://127.0.0.1:7420/test.mkv"),
+        )
+        val periodUid = timeline.getUidOfPeriod(0)
 
         fun params(bufferedUs: Long) = LoadControl.Parameters(
             PlayerId.UNSET,
-            Timeline.EMPTY,
-            MediaSource.MediaPeriodId(Any()),
+            timeline,
+            MediaSource.MediaPeriodId(periodUid),
             0L,
             bufferedUs,
             1.0f,
@@ -257,12 +287,33 @@ class MkvFastStartTest {
             C.TIME_UNSET,
         )
 
+        assertFalse("Byte cap holds while the period is still preparing", ctrl.shouldContinueLoading(params(0L)))
+        ctrl.onTracksSelected(params(0L), TrackGroupArray.EMPTY, emptyArray())
+        assertTrue("A prepared period may always reach the recovery floor", ctrl.shouldContinueLoading(params(0L)))
+
         assertFalse("Delegate byte cap blocks loading at 1s buffered", base.shouldContinueLoading(params(1_000_000L)))
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (1s)", ctrl.shouldContinueLoading(params(1_000_000L)))
         assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (4.5s)", ctrl.shouldContinueLoading(params(4_500_000L)))
         assertFalse("IgnitionLoadControl still enforces byte cap above recovery floor (6s)", ctrl.shouldContinueLoading(params(6_000_000L)))
 
-        for (a in allocs) ctrl.allocator.release(a)
+        // An empty selected track reports 0 buffered forever, so the override itself has a hard cap.
+        while (allocator.totalBytesAllocated < recoveryByteCap) {
+            assertTrue("Below the recovery cap", ctrl.shouldContinueLoading(params(0L)))
+            allocs += allocator.allocate()
+        }
+        assertFalse("The recovery cap holds at 0s buffered", ctrl.shouldContinueLoading(params(0L)))
+        assertFalse("The recovery cap holds at 4.5s buffered", ctrl.shouldContinueLoading(params(4_500_000L)))
+        assertTrue("A stream stopped by the recovery cap still leaves the rebuffer", ctrl.shouldStartPlayback(params(1_000_000L)))
+        val maxUhdBluRayBytes = 128_000_000L / 8 * IgnitionLoadControl.MIN_RECOVERY_BUFFER_US / 1_000_000L
+        assertTrue(
+            "The default cap must fit the recovery floor at the UHD Blu-ray peak bitrate",
+            IgnitionLoadControl.MAX_RECOVERY_BUFFER_BYTES >= maxUhdBluRayBytes,
+        )
+
+        ctrl.onPrepared(PlayerId.UNSET)
+        assertFalse("Re-preparing restores the byte cap", ctrl.shouldContinueLoading(params(0L)))
+
+        for (a in allocs) allocator.release(a)
     }
 
     @Test

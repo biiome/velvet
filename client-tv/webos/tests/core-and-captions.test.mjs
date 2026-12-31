@@ -4,15 +4,16 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+import { es5Violations } from "../../web-shell/tests/es5.mjs";
 
 const require = createRequire(import.meta.url);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const webosDir = path.resolve(__dirname, "..");
-const repoRoot = path.resolve(webosDir, "../..");
+const shellDir = path.resolve(__dirname, "../../web-shell");
+const repoRoot = path.resolve(shellDir, "../..");
 
 function readWasm(wasmName) {
   for (const candidate of [
-    path.join(webosDir, "wasm", wasmName),
+    path.join(shellDir, "wasm", wasmName),
     path.join(repoRoot, "client-tv/engine/zig-out/web", wasmName),
   ]) {
     if (fs.existsSync(candidate)) return fs.readFileSync(candidate);
@@ -20,9 +21,9 @@ function readWasm(wasmName) {
   throw new Error(`Missing ${wasmName}. Build it first with: (cd client-tv/engine && zig build wasm)`);
 }
 
-const ABI = require(path.join(webosDir, "js/abi_layout.js"));
-const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
-const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(webosDir, "js/captions.js"));
+const ABI = require(path.join(shellDir, "js/abi_layout.js"));
+const { CoreHost } = require(path.join(shellDir, "js/core-host.js"));
+const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(shellDir, "js/captions.js"));
 const {
   normalizeBaseUrl,
   isSafeHttpUrl,
@@ -30,7 +31,7 @@ const {
   mergeDiscoveryPayloads,
   composeSearchHomeSnapshot,
   adaptWorkDetailToSeries,
-} = require(path.join(webosDir, "js/brain.js"));
+} = require(path.join(shellDir, "js/brain.js"));
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) instantiates, replays contract home/series/streams, and enforces pointer rules`, async () => {
@@ -565,109 +566,6 @@ test("velvet_core.wasm is strict WebAssembly MVP (webOS 5 / Chromium 68 baseline
 });
 
 // ---------------- Shell JS stays ES5 / Chromium 68 safe ----------------
-// A small tokenizer (comments, strings, regex literals) followed by a deny-list of ES2015+
-// syntax. It checks syntax only; runtime APIs are feature-detected in the shell.
-function es5Violations(source) {
-  const out = [];
-  const banned = new Set(["let", "const", "class", "extends", "super", "async", "await", "yield", "import", "export", "of"]);
-  const regexAfterWord = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else"]);
-  let i = 0;
-  let line = 1;
-  let prev = ""; // last significant token
-  const n = source.length;
-  const flag = (what) => out.push(what + " (line " + line + ")");
-  while (i < n) {
-    const c = source[i];
-    if (c === "\n") { line++; i++; continue; }
-    if (c === " " || c === "\t" || c === "\r") { i++; continue; }
-    if (c === "/" && source[i + 1] === "/") {
-      while (i < n && source[i] !== "\n") i++;
-      continue;
-    }
-    if (c === "/" && source[i + 1] === "*") {
-      const end = source.indexOf("*/", i + 2);
-      const stop = end < 0 ? n : end + 2;
-      for (; i < stop; i++) if (source[i] === "\n") line++;
-      continue;
-    }
-    if (c === '"' || c === "'") {
-      i++;
-      while (i < n && source[i] !== c) {
-        if (source[i] === "\\") i++;
-        if (source[i] === "\n") line++;
-        i++;
-      }
-      i++;
-      prev = "str";
-      continue;
-    }
-    if (c === "`") {
-      flag("template literal");
-      i++;
-      while (i < n && source[i] !== "`") {
-        if (source[i] === "\\") i++;
-        if (source[i] === "\n") line++;
-        i++;
-      }
-      i++;
-      prev = "str";
-      continue;
-    }
-    if (c === "/") {
-      const valueBefore = prev === "str" || prev === "num" || prev === ")" || prev === "]" || prev === "}" ||
-        (/^[A-Za-z_$]/.test(prev) && !regexAfterWord.has(prev));
-      if (!valueBefore) {
-        i++;
-        let inClass = false;
-        while (i < n && (inClass || source[i] !== "/")) {
-          if (source[i] === "\\") i++;
-          else if (source[i] === "[") inClass = true;
-          else if (source[i] === "]") inClass = false;
-          i++;
-        }
-        i++;
-        const flagsStart = i;
-        while (i < n && /[a-z]/.test(source[i])) i++;
-        if (/[suy]/.test(source.slice(flagsStart, i))) flag("ES2015+ regex flag");
-        prev = "str";
-        continue;
-      }
-    }
-    if (/[A-Za-z_$]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j++;
-      const word = source.slice(i, j);
-      let k = j;
-      while (k < n && /\s/.test(source[k])) k++;
-      const isProperty = prev === "." || (source[k] === ":" && prev !== "?" && prev !== "case");
-      if (banned.has(word) && !isProperty) flag("`" + word + "`");
-      if (word === "catch" && prev !== "." && source[k] === "{") flag("optional catch binding");
-      prev = word;
-      i = j;
-      continue;
-    }
-    if (/[0-9]/.test(c)) {
-      let j = i + 1;
-      while (j < n && /[0-9A-Za-z_.]/.test(source[j])) j++;
-      const num = source.slice(i, j);
-      if (/^0[bBoO]/.test(num) || /_/.test(num) || /n$/.test(num)) flag("ES2015+ numeric literal " + num);
-      prev = "num";
-      i = j;
-      continue;
-    }
-    const three = source.slice(i, i + 3);
-    const two = source.slice(i, i + 2);
-    if (three === "...") { flag("spread / rest `...`"); prev = "..."; i += 3; continue; }
-    if (two === "=>") { flag("arrow function"); prev = "=>"; i += 2; continue; }
-    if (two === "??") { flag("nullish coalescing `??`"); prev = "??"; i += 2; continue; }
-    if (two === "?." && !/[0-9]/.test(source[i + 2] || "")) { flag("optional chaining `?.`"); prev = "?."; i += 2; continue; }
-    if (two === "**") { flag("exponent operator `**`"); prev = "**"; i += 2; continue; }
-    prev = c;
-    i++;
-  }
-  return out;
-}
-
 test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
   assert.deepEqual(es5Violations('var a = b ? c : d; var re = /[/"]=>/g; x.catch(function () {}); var o = { of: 1, class: 2 }; // let => `'), []);
   for (const [code, what] of [
@@ -687,15 +585,16 @@ test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
   }
 });
 
-for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "luna.js", "captions.js", "nav-sounds.js", "player.js"]) {
+for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "platform.js", "captions.js", "nav-sounds.js", "player.js"]) {
   test(`js/${file} is ES5 / Chromium 68 safe (no let/const/arrows/?./??/spread/async)`, () => {
-    const source = fs.readFileSync(path.join(webosDir, "js", file), "utf8");
+    const dir = file === "platform.js" ? path.resolve(__dirname, "..") : shellDir;
+    const source = fs.readFileSync(path.join(dir, "js", file), "utf8");
     assert.deepEqual(es5Violations(source), []);
   });
 }
 
 test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
-  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const css = fs.readFileSync(path.join(shellDir, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   const rule = /([^{}]+)\{([^{}]*)\}/g;
   let m;
   while ((m = rule.exec(css)) !== null) {
@@ -706,7 +605,7 @@ test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
 });
 
 test("styles.css never leaves unfocused .action-btn:first-child highlighted and core defaults adaptive_color Off", async () => {
-  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8");
+  const css = fs.readFileSync(path.join(shellDir, "styles.css"), "utf8");
   assert.ok(!/\.action-btn:first-child\b/.test(css), "unfocused first action button must not keep a dyed highlight");
   assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-with\)/.test(css));
   assert.ok(/\.brand-lockup-svg\s+\.swatch-sheen\s*\{[^}]*var\(--dye-sheen\)/.test(css));
@@ -937,6 +836,17 @@ test("Brain helpers compose Search HomeSnapshot, merge Discovery lanes, and adap
   ));
   assert.equal(merged.categories.length, 3);
 
+  // Custom addon shelves survive the anime merge, whether or not the anime catalog repeats them.
+  const addonShelf = { id: "addoncat:lists:anime:cours", section: "anime", group: "list", label: "Cours" };
+  for (const anime of [[addonShelf], []]) {
+    const withAddons = JSON.parse(mergeDiscoveryPayloads(
+      JSON.stringify({ categories: [{ id: "popular_anime", section: "anime", group: "list", label: "Popular" }, addonShelf] }),
+      JSON.stringify({ categories: [{ id: "lens:films", section: "anime", group: "list", label: "Films" }, ...anime] }),
+      null,
+    ));
+    assert.deepEqual(withAddons.categories.map((c) => c.id), ["popular_anime", "addoncat:lists:anime:cours", "lens:films"]);
+  }
+
   const adapted = JSON.parse(adaptWorkDetailToSeries(JSON.stringify({
     work_id: 117,
     active_work_id: 118,
@@ -1033,4 +943,39 @@ test("Wasm32 core exports POSTER_SIZES table, updates browse cols for compact, a
   assert.equal(b1.poster_size, "compact");
   assert.equal(b1.cols, 8);
   assert.equal(host.u32("grid_cols"), 8);
+});
+
+test("service status renders a bounded System inspector and clears account warnings", async () => {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(readWasm("velvet_core.wasm"), 0);
+  host.feed(ABI.FeedKind.home, fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8"), 0);
+  const press = (key, count = 1) => {
+    for (let i = 0; i < count; i++) host.dpad(ABI.DpadAction[key], false);
+    host.tick(0.016);
+  };
+  press("left");
+  press("down", 5);
+  press("select");
+  press("left");
+  press("down", 4);
+  press("right");
+  const settings = () => host.readSnapshot(1 << ABI.Region.settings).settings;
+  assert.equal(settings().tab, 4);
+  const idx = settings().rows.findIndex(r => r.label === "Service status");
+  assert.ok(idx >= 0);
+  press("down", idx);
+  assert.equal(ABI.FeedKind.service_status, 21);
+  const status = { summary: "degraded", providers: [
+    { provider: "premiumize", kind: "debrid", runtime_health: { state: "expired" } },
+    { provider: "private", kind: "addon", runtime_health: { state: "unknown" } },
+  ] };
+  assert.equal(host.feed(ABI.FeedKind.service_status, JSON.stringify(status), 0), 0);
+  host.tick(0.016);
+  assert.equal(settings().rows[idx].warning, "expired");
+  assert.match(JSON.stringify(settings().inspector), /Premiumize/);
+  assert.doesNotMatch(JSON.stringify(settings().inspector), /private/);
+  host.feed(ABI.FeedKind.service_status, "{}", 0);
+  host.tick(0.016);
+  assert.equal(settings().rows[idx].warning, undefined);
+  assert.doesNotMatch(JSON.stringify(settings().inspector), /Premiumize/);
 });

@@ -3,7 +3,7 @@
 Start with what you already use. These guides explain what you can keep, what Velvet adds, and what you need to connect.
 
 - **[AIOStreams and Usenet](for-users/AIOSTREAMS.md)** — Connect your existing setup, check one stream and troubleshoot playback without sharing private links.
-- **[Stremio users](for-users/STREMIO.md)** — Bring compatible stream and subtitle addons into Velvet, with setup handled on your home computer.
+- **[Stremio users](for-users/STREMIO.md)** — Bring compatible stream, subtitle, and catalog addons into Velvet, with setup handled on your home computer.
 - **[Debrid users](for-users/DEBRID.md)** — Connect your existing account to Velvet's browsing and playback experience.
 - **[Jellyfin users](for-users/JELLYFIN.md)** — Keep your Jellyfin server and play its library through Velvet.
 - **[Plex users](for-users/PLEX.md)** — Connect your Plex library alongside your other sources.
@@ -12,6 +12,6 @@ Start with what you already use. These guides explain what you can keep, what Ve
 
 You may fit more than one guide. A Jellyfin library and a streaming account can sit together in the same Velvet setup.
 
-Velvet runs on a home computer that stays on, with apps for supported Android TV, Google TV, and Fire TV devices, an LG webOS preview, and playback in a phone or laptop browser. Video compatibility still depends on the screen: Velvet doesn't convert video into a different format to make an unsupported file play.
+Velvet runs on a home computer that stays on, with apps for supported Android TV, Google TV, and Fire TV devices, an LG webOS preview, a self-signed Samsung Tizen beta, and playback in a phone or laptop browser. Video compatibility still depends on the screen: Velvet doesn't convert video into a different format to make an unsupported file play.
 
-[Install Velvet](https://getvelvet.tv/#install) · [Device requirements](../README.md#tv-hardware) · [Setup reference](AGENT-SETUP.md)
+[Install Velvet](https://getvelvet.tv/#install) · [Device requirements](COMPATIBILITY.md#tv-hardware) · [Setup reference](AGENT-SETUP.md)

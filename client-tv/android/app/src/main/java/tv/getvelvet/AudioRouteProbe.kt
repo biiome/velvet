@@ -25,8 +25,7 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
  * Thin Android SDK / Media3 adapter that collects raw audio route and bitstream capability facts
  * into a pure [AudioRouteCapabilities] snapshot for [DeviceProfiles.detectAutoAudioOutput].
  *
- * Never uses Google Play Services; all API 29/30/31/33/34 calls and constants are isolated behind
- * `@TargetApi` helpers gated by `Build.VERSION.SDK_INT` checks so `minSdk = 28` lint stays clean.
+ * Newer device types, encodings and routing calls are gated by `Build.VERSION.SDK_INT`.
  */
 object AudioRouteProbe {
     private const val SETTING_ENCODED_SURROUND_OUTPUT = "encoded_surround_output"
@@ -53,7 +52,7 @@ object AudioRouteProbe {
     fun probe(context: Context): AudioRouteCapabilities? = runCatching {
         val audioManager = context.getSystemService(AudioManager::class.java) ?: return null
         val media3Attrs = VelvetPlaybackController.movieAudio
-        val platformAttrs = media3Attrs.audioAttributesV21.audioAttributes
+        val platformAttrs = media3Attrs.platformAudioAttributes
 
         val surroundSettingUntrusted = readSurroundSettingUntrusted(context)
         val connectedDevices = runCatching {
@@ -61,47 +60,25 @@ object AudioRouteProbe {
         }.getOrDefault(emptyList())
         val connectedSinks = connectedDevices.map(::toSinkCapabilities)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val routedDevices = Api33.getRoutedDevices(audioManager, platformAttrs)
-            // Fail closed on API 33+ when the authoritative routed-device query fails or is empty.
-            val routedSinks = routedDevices?.map(::toSinkCapabilities) ?: emptyList()
-            val directEncodings = Api33.getDirectEncodings(audioManager, platformAttrs)
-            val directLossless = directEncodings.any(::isLosslessEncoding)
-            return AudioRouteCapabilities(
-                routedSinks = routedSinks,
-                connectedSinks = connectedSinks,
-                directEncodings = directEncodings,
-                hasDirectPlaybackProbe = true,
-                directPlaybackLosslessConfirmed = directLossless,
-                surroundSettingUntrusted = surroundSettingUntrusted,
-            )
+        // API 33+ has authoritative movie routing. A failed or empty query must not fall
+        // back to the list of connected devices.
+        val routedSinks = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Api33.getRoutedDevices(audioManager, platformAttrs).orEmpty().map(::toSinkCapabilities)
+        } else {
+            null
         }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            // API 29–32: match Media3 1.6.1's direct-playback oracle (`AudioTrack.isDirectPlaybackSupported`)
-            // and do not merge raw `ACTION_HDMI_AUDIO_PLUG` extras (which lack IEC61937 encapsulation
-            // metadata and ignore Surround Sound = Never/Manual).
-            val directLossless = Api29.isDirectLosslessSupported(platformAttrs)
-            return AudioRouteCapabilities(
-                routedSinks = null,
-                connectedSinks = connectedSinks,
-                directEncodings = emptySet(),
-                hasDirectPlaybackProbe = true,
-                directPlaybackLosslessConfirmed = directLossless,
-                surroundSettingUntrusted = surroundSettingUntrusted,
-            )
+        val directEncodings = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU ->
+                Api33.getDirectEncodings(audioManager, platformAttrs)
+            // Do not merge sticky HDMI extras or raw device encodings with direct playback results.
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q -> Api29.getDirectEncodings(platformAttrs)
+            // Media3 reads the sticky HDMI broadcast and handles Bluetooth and external surround flags.
+            else -> readMedia3Encodings(context, media3Attrs)
         }
-
-        // API 28: delegate passthrough encoding discovery to Media3 `AudioCapabilities`, which
-        // reads sticky `ACTION_HDMI_AUDIO_PLUG` while respecting Bluetooth and Amazon/Xiaomi
-        // `use_external_surround_sound_flag`.
-        val directEncodings = readMedia3LosslessEncodings(context, media3Attrs)
         AudioRouteCapabilities(
-            routedSinks = null,
+            routedSinks = routedSinks,
             connectedSinks = connectedSinks,
             directEncodings = directEncodings,
-            hasDirectPlaybackProbe = false,
-            directPlaybackLosslessConfirmed = false,
             surroundSettingUntrusted = surroundSettingUntrusted,
         )
     }.getOrNull()
@@ -183,19 +160,19 @@ object AudioRouteProbe {
         ) != ENCODED_SURROUND_OUTPUT_AUTO
     }.getOrDefault(true)
 
-    private fun readMedia3LosslessEncodings(
+    private val passthroughCandidates = intArrayOf(
+        C.ENCODING_DOLBY_TRUEHD,
+        C.ENCODING_DTS_HD,
+        C.ENCODING_AC3,
+        C.ENCODING_DTS,
+    )
+
+    private fun readMedia3Encodings(
         context: Context,
         attrs: androidx.media3.common.AudioAttributes,
     ): Set<AudioPassthroughEncoding> = runCatching {
         val caps = AudioCapabilities.getCapabilities(context, attrs, null)
-        buildSet {
-            if (caps.supportsEncoding(C.ENCODING_DOLBY_TRUEHD)) {
-                add(AudioPassthroughEncoding.DOLBY_TRUEHD)
-            }
-            if (caps.supportsEncoding(C.ENCODING_DTS_HD)) {
-                add(AudioPassthroughEncoding.DTS_HD)
-            }
-        }
+        passthroughCandidates.filter { caps.supportsEncoding(it) }.map(::mapEncoding).toSet()
     }.getOrDefault(emptySet())
 
     private fun toSinkCapabilities(device: AudioDeviceInfo): AudioSinkCapabilities {
@@ -225,6 +202,12 @@ object AudioRouteProbe {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             Api30.mapDeviceType(type)?.let { return it }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && type == AudioDeviceInfo.TYPE_HEARING_AID) {
+            return AudioSinkKind.BLUETOOTH
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+            return AudioSinkKind.USB_OR_WIRED
+        }
         return when (type) {
             AudioDeviceInfo.TYPE_HDMI -> AudioSinkKind.HDMI
             AudioDeviceInfo.TYPE_HDMI_ARC -> AudioSinkKind.HDMI_ARC
@@ -232,11 +215,9 @@ object AudioRouteProbe {
             AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioSinkKind.BUILTIN_SPEAKER
             AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
             AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-            AudioDeviceInfo.TYPE_HEARING_AID,
             -> AudioSinkKind.BLUETOOTH
             AudioDeviceInfo.TYPE_USB_ACCESSORY,
             AudioDeviceInfo.TYPE_USB_DEVICE,
-            AudioDeviceInfo.TYPE_USB_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADSET,
             AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
             AudioDeviceInfo.TYPE_LINE_ANALOG,
@@ -254,10 +235,12 @@ object AudioRouteProbe {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             Api29.mapEncoding(encoding)?.let { return it }
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && encoding == AudioFormat.ENCODING_E_AC3_JOC) {
+            return AudioPassthroughEncoding.EAC3_JOC
+        }
         return when (encoding) {
             AudioFormat.ENCODING_DOLBY_TRUEHD -> AudioPassthroughEncoding.DOLBY_TRUEHD
             AudioFormat.ENCODING_DTS_HD -> AudioPassthroughEncoding.DTS_HD
-            AudioFormat.ENCODING_E_AC3_JOC -> AudioPassthroughEncoding.EAC3_JOC
             AudioFormat.ENCODING_E_AC3 -> AudioPassthroughEncoding.EAC3
             AudioFormat.ENCODING_AC3 -> AudioPassthroughEncoding.AC3
             AudioFormat.ENCODING_DTS -> AudioPassthroughEncoding.DTS
@@ -269,10 +252,6 @@ object AudioRouteProbe {
         }
     }
 
-    private fun isLosslessEncoding(encoding: AudioPassthroughEncoding): Boolean =
-        encoding == AudioPassthroughEncoding.DOLBY_TRUEHD ||
-            encoding == AudioPassthroughEncoding.DTS_HD
-
     @TargetApi(Build.VERSION_CODES.Q)
     private object Api29 {
         fun mapEncoding(encoding: Int): AudioPassthroughEncoding? = when (encoding) {
@@ -281,13 +260,10 @@ object AudioRouteProbe {
         }
 
         @Suppress("DEPRECATION")
-        fun isDirectLosslessSupported(attrs: AudioAttributes): Boolean {
-            val candidates = intArrayOf(
-                AudioFormat.ENCODING_DOLBY_TRUEHD,
-                AudioFormat.ENCODING_DTS_HD,
-            )
-            return candidates.any { encoding ->
-                runCatching {
+        fun getDirectEncodings(attrs: AudioAttributes): Set<AudioPassthroughEncoding> = buildSet {
+            // Mirror Media3 1.9.5's 48 kHz stereo capability query for each encoding.
+            for (encoding in passthroughCandidates) {
+                val supported = runCatching {
                     val format = AudioFormat.Builder()
                         .setEncoding(encoding)
                         .setSampleRate(PROBE_SAMPLE_RATE_HZ)
@@ -295,6 +271,7 @@ object AudioRouteProbe {
                         .build()
                     AudioTrack.isDirectPlaybackSupported(format, attrs)
                 }.getOrDefault(false)
+                if (supported) add(AudioRouteProbe.mapEncoding(encoding))
             }
         }
     }
@@ -319,7 +296,7 @@ object AudioRouteProbe {
 
         /**
          * Returns mapped encodings from [AudioDeviceInfo.getAudioProfiles] skipping app-side
-         * IEC61937 profiles (which Media3 1.6.1 cannot use). Returns `null` when the device
+         * IEC61937 profiles (which Media3 1.9.5 cannot use). Returns `null` when the device
          * reports no [AudioProfile] entries at all so the caller can fall back to `getEncodings()`.
          */
         fun extractUsableProfileEncodings(device: AudioDeviceInfo): Set<AudioPassthroughEncoding>? {

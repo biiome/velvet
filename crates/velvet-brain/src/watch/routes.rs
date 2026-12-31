@@ -511,11 +511,20 @@ fn pipe_body_stream(
             if prog.done {
                 return None;
             }
+            let next = async {
+                let stall = std::time::Duration::from_secs(1);
+                if let Ok(changed) = tokio::time::timeout(stall, st.rx.changed()).await {
+                    return changed;
+                }
+                // The viewer has run dry: sampling waits until media flows again.
+                let _priority = st.watch_svc.speech.playback();
+                st.rx.changed().await
+            };
             let changed = tokio::select! {
                 biased;
                 _ = st.shutdown.wait_for(|s| *s) => return None,
                 _ = st.cancel.wait_for(|s| *s) => return None,
-                res = tokio::time::timeout(proxy::RELAY_IDLE, st.rx.changed()) => res,
+                res = tokio::time::timeout(proxy::RELAY_IDLE, next) => res,
             };
             match changed {
                 Ok(Ok(())) => continue,
@@ -742,7 +751,19 @@ async fn subtitle_file(
             }
         };
         let duration = session.meta.duration_secs.unwrap_or(4.0 * 3600.0);
-        let q = session.media_query_for(revision);
+        let mut q = session.media_query_for(revision);
+        if let Some(v) = query_param(query.as_deref(), "timing")
+            && state
+                .watch
+                .speech
+                .variant(v, &session.source, Some(&sid), id, None)
+                .is_some()
+        {
+            q.push_str(&format!("&timing={v}"));
+        }
+        if query_param(query.as_deref(), "original") == Some("1") {
+            q.push_str("&original=1");
+        }
         return if progressive {
             playlist_reply(hls::vtt_segmented_playlist(
                 id,
@@ -760,10 +781,18 @@ async fn subtitle_file(
     let hls_seg = query_param(query.as_deref(), "seg")
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|&n| n < 480);
-    match session.subtitle_vtt(&state, id, from_secs, hls_seg).await {
+    let original = query_param(query.as_deref(), "original") == Some("1");
+    let variant = query_param(query.as_deref(), "timing").filter(|_| !original);
+    match session
+        .subtitle_vtt(&state, id, from_secs, hls_seg, variant)
+        .await
+    {
         Some(vtt) if !session.is_closed() && revision == session.revision() => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/vtt; charset=utf-8"),
+                (header::CACHE_CONTROL, "private, no-store"),
+            ],
             vtt,
         )
             .into_response(),
@@ -1593,12 +1622,9 @@ async fn start_for_viewer(
     // Snapshot the unit's current playhead lease BEFORE any slow scraping or debrid I/O.
     let existing = match viewer_id.as_deref() {
         Some(viewer) => {
-            let key = velvet_db::PlayheadKey::for_media(
-                viewer,
-                &wire_media_id,
-                wire_season,
-                wire_episode,
-            );
+            let key = state
+                .db
+                .playhead_key(viewer, &wire_media_id, wire_season, wire_episode);
             match state.db.playhead(&key).await {
                 Ok(found) => found,
                 Err(err) => {
@@ -1636,6 +1662,7 @@ async fn start_for_viewer(
     let expected_lease = viewer_id.as_ref().map(|_| velvet_db::LeaseExpectation {
         playback_id: existing.as_ref().map(|p| p.playback_id.clone()),
         epoch: existing.as_ref().map(|p| p.epoch),
+        ..Default::default()
     });
     let start_secs = request
         .start_secs
@@ -1888,6 +1915,7 @@ async fn start_for_viewer(
     let mut skipped_language_conflict = false;
     let mut last_error: Option<crate::http::ApiError> = None;
     let mut queue = SourceQueue::default();
+    let mut skipped = std::collections::HashSet::new();
 
     let selection = if explicit_stream_id.is_some() {
         crate::http::WatchChoice::Manual
@@ -1900,7 +1928,13 @@ async fn start_for_viewer(
             CandidateChoice::Ticketed(id) => velvet_plugins::PluginHost::playback_stream_addon(id),
             CandidateChoice::Resolved { .. } => None,
         };
-        if explicit_stream_id.is_none() && !queue.admit(addon) {
+        let debrid = match choice {
+            CandidateChoice::Resolved { candidate, .. } => candidate.debrid_provider.as_deref(),
+            _ => None,
+        };
+        if explicit_stream_id.is_none()
+            && (debrid.is_some_and(|d| skipped.contains(d)) || !queue.admit(addon))
+        {
             continue;
         }
         // A start on an addon's stream is answered by one deadline, as a
@@ -1961,7 +1995,15 @@ async fn start_for_viewer(
                 // own meaning decides (never its HTTP status): stop, skip the
                 // addon's other sources, or allow it one more.
                 if explicit_stream_id.is_some() || queue.failed(addon, err.fallback) {
-                    return err.error.into_response();
+                    return crate::http::playback_error_for_viewer(&state, &headers, err.error)
+                        .await
+                        .into_response();
+                }
+                if let Some(fields) = err.error.2.as_ref()
+                    && fields["skip_provider"] == true
+                    && let Some(id) = fields["provider"].as_str().or(debrid)
+                {
+                    skipped.insert(id.to_owned());
                 }
                 last_error = Some(err.error);
                 continue;
@@ -2073,7 +2115,9 @@ async fn start_for_viewer(
             return no_matching_source().into_response();
         }
         if let Some(err) = last_error {
-            return err.into_response();
+            return crate::http::playback_error_for_viewer(&state, &headers, err)
+                .await
+                .into_response();
         }
         return crate::http::coded_error(
             StatusCode::NOT_FOUND,
@@ -2207,13 +2251,40 @@ async fn start_for_viewer(
     Json(wire).into_response()
 }
 
+async fn timing_wire(state: &BrainState, session: &Arc<Session>, peer: Option<IpAddr>) -> Response {
+    let mut wire = full_wire(session).await;
+    let subs = session.subtitles.lock().unwrap();
+    state.watch.speech.inventory(
+        &session.source,
+        Some(&session.sid),
+        peer,
+        wire.audio_index,
+        session.subtitle_index(),
+        &subs.entries,
+        &mut wire.subtitles,
+    );
+    wire.auto_subtitle = state
+        .watch
+        .speech
+        .ranked(&wire.subtitles, wire.auto_subtitle)
+        .or(wire.auto_subtitle);
+    Json(wire).into_response()
+}
+
 async fn session_info(
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     State(state): State<Arc<BrainState>>,
     Extension(session): Extension<Arc<Session>>,
 ) -> Response {
     // Subtitles are looked up once, on the first ask (never on the catch path).
     session.ensure_subtitles(&state).await;
-    Json(full_wire(&session).await).into_response()
+    timing_wire(
+        &state,
+        &session,
+        crate::http::direct_peer(connect.as_ref(), &headers),
+    )
+    .await
 }
 
 /// The wire session with whatever subtitle list it already has.
@@ -2321,6 +2392,8 @@ struct ResumeRequest {
 }
 
 async fn audio(
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     State(state): State<Arc<BrainState>>,
     Extension(session): Extension<Arc<Session>>,
     Json(request): Json<AudioRequest>,
@@ -2335,7 +2408,14 @@ async fn audio(
         )
         .await
     {
-        Ok(_) => Json(full_wire(&session).await).into_response(),
+        Ok(_) => {
+            timing_wire(
+                &state,
+                &session,
+                crate::http::direct_peer(connect.as_ref(), &headers),
+            )
+            .await
+        }
         Err(err) => error_reply(err),
     }
 }
@@ -2344,6 +2424,8 @@ async fn audio(
 /// viewer moved far within) restarts at `position_secs`. The reply's `url` carries a new
 /// revision and `offset_secs` maps the fresh playlist's zero to that title time.
 async fn resume(
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     State(state): State<Arc<BrainState>>,
     Extension(session): Extension<Arc<Session>>,
     body: Option<Json<ResumeRequest>>,
@@ -2354,7 +2436,12 @@ async fn resume(
         .watch
         .reposition(&session, request.position_secs)
         .await;
-    Json(full_wire(&session).await).into_response()
+    timing_wire(
+        &state,
+        &session,
+        crate::http::direct_peer(connect.as_ref(), &headers),
+    )
+    .await
 }
 
 async fn end(
@@ -2444,6 +2531,12 @@ impl Session {
         format!("?c={}&v={revision}", self.capability())
     }
 
+    fn subtitle_index(&self) -> Option<&Arc<crate::preflight::cues::CueIndex>> {
+        self.cue_index
+            .as_ref()
+            .or_else(|| self.tx3g.get()?.as_ref())
+    }
+
     /// Look up external/sidecar subtitles for the session's title once (OpenSubtitles + addons),
     /// appending them after any embedded MKV tracks seeded at session creation without shifting IDs.
     pub(crate) async fn ensure_subtitles(&self, state: &Arc<BrainState>) {
@@ -2463,6 +2556,21 @@ impl Session {
             .externals_loaded
         {
             return;
+        }
+        if self.cue_index.is_none() && self.source.demuxer() == "mov" && self.tx3g.get().is_none() {
+            let index = self
+                .tx3g
+                .get_or_init(|| async {
+                    let p = crate::plans::probe_source(state, &self.source).await?;
+                    crate::subsync::speech::mp4_index(state, &self.source, &p).await
+                })
+                .await;
+            if let Some(idx) = index {
+                let mut subs = self.subtitles.lock().unwrap();
+                if subs.entries.is_empty() {
+                    *subs = super::seed_embedded_subtitles(Some(idx));
+                }
+            }
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
         let (found, preferred_tracks, sidecars) = match self.source.origin() {
@@ -2506,7 +2614,18 @@ impl Session {
         id: u32,
         from_secs: Option<f64>,
         hls_seg: Option<u32>,
+        variant: Option<&str>,
     ) -> Option<String> {
+        let model = if let Some(v) = variant {
+            Some(
+                state
+                    .watch
+                    .speech
+                    .variant(v, &self.source, Some(&self.sid), id, None)?,
+            )
+        } else {
+            None
+        };
         let (entry, siblings) = {
             let slot = self.subtitles.lock().unwrap_or_else(|e| e.into_inner());
             let picked = slot.by_id(id)?.clone();
@@ -2537,7 +2656,7 @@ impl Session {
 
         if let super::SessionSubKind::Embedded { track_slot, .. } = entry.kind {
             return self
-                .embedded_subtitle_vtt(state, track_slot, from_secs, hls_seg)
+                .embedded_subtitle_vtt(state, track_slot, from_secs, hls_seg, model)
                 .await;
         }
 
@@ -2545,7 +2664,7 @@ impl Session {
             return None;
         };
         let vtt_title_time =
-            external_title_vtt(state, &self.source, &subtitle, &siblings, self.sync_peer()).await?;
+            external_title_vtt(state, &self.source, &subtitle, &siblings, variant).await?;
 
         // Windowed client requests (`?from=`) always receive title-time WebVTT with a complete NOTE
         // so the browser's single TextTrack engine can rebase across offset changes without refetching.
@@ -2573,8 +2692,9 @@ impl Session {
         track_slot: usize,
         from_secs: Option<f64>,
         hls_seg: Option<u32>,
+        model: Option<crate::subsync::align::Model>,
     ) -> Option<String> {
-        let index = self.cue_index.as_ref()?;
+        let index = self.subtitle_index()?;
         let src = super::SubSource {
             source: &self.source,
             cue_index: index,
@@ -2589,6 +2709,7 @@ impl Session {
             from_secs,
             hls_seg,
             offset_ms,
+            model,
         )
         .await
     }
@@ -2645,7 +2766,7 @@ pub(crate) async fn external_title_vtt(
     source: &super::SourceRecord,
     subtitle: &ExternalSubtitle,
     siblings: &[ExternalSubtitle],
-    sync_peer: Option<IpAddr>,
+    variant: Option<&str>,
 ) -> Option<String> {
     let sidecar = match source.origin() {
         SourceOrigin::Local(local) => {
@@ -2677,6 +2798,9 @@ pub(crate) async fn external_title_vtt(
         .next()?
         .to_string();
     let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
+    if let Some(v) = variant {
+        state.watch.speech.verify_bytes(v, &bytes)?;
+    }
     if !subtitle.forced {
         let extra: Vec<crate::subtitles::CompanionCandidate> = siblings
             .iter()
@@ -2701,29 +2825,9 @@ pub(crate) async fn external_title_vtt(
             bytes = merged_bytes;
         }
     }
-    // A sync lease is only ever given for a source with a URL of its own
-    // (`source_subtitles`): a relayed addon stream has none to read here.
-    let bytes = match subtitle
-        .sync_id
-        .as_deref()
-        .filter(|_| source.addon_relay().is_none())
-    {
-        Some(lease) => {
-            state
-                .subsync
-                .serve(
-                    state.preflight.prober(),
-                    lease,
-                    &filename,
-                    sync_peer,
-                    &mime,
-                    bytes,
-                )
-                .await
-                .body
-        }
-        None => bytes,
-    };
+    if let Some(v) = variant {
+        return hls::to_webvtt(&state.watch.speech.retime(v, &mime, &bytes)?, &mime);
+    }
     hls::to_webvtt(&bytes, &mime)
 }
 
@@ -2740,6 +2844,7 @@ pub(crate) async fn embedded_window_vtt(
     from_secs: Option<f64>,
     hls_seg: Option<u32>,
     offset_ms: i64,
+    model: Option<crate::subsync::align::Model>,
 ) -> Option<String> {
     let track = src.cue_index.tracks.get(track_slot)?;
     let codec = track.sub.codec;
@@ -2755,6 +2860,72 @@ pub(crate) async fn embedded_window_vtt(
         .max(1.0);
     let max_window = ((total_secs.ceil() as u64) / super::SUB_WINDOW_SECS) as u32;
 
+    if let Some(m) = model {
+        let asked = hls_seg
+            .map(|n| n as f64 * super::SUB_WINDOW_SECS as f64)
+            .or(from_secs)
+            .unwrap_or(default_start_secs);
+        if !asked.is_finite() || asked < 0. || asked > total_secs + 300. {
+            return None;
+        }
+        let span = if hls_seg.is_some() {
+            super::SUB_WINDOW_SECS as f64
+        } else {
+            90.
+        };
+        // At or past the end there is nothing after `asked` to cover, so the answer is the
+        // last window: a real range the client can hold, never an empty one it would refetch.
+        let start = if hls_seg.is_none() && asked + 1. > total_secs {
+            (total_secs - span).max(0.)
+        } else {
+            asked
+        };
+        let end = (start + span).min(total_secs);
+        let (from_ms, until_ms) = ((start * 1000.) as u64, (end * 1000.) as u64);
+        let inverse =
+            |t: f64| ((t * 1000. - m.offset_ms) / m.ratio).max(0.) as u64 / super::SUB_WINDOW_MS;
+        let mut merged = Vec::new();
+        for win in inverse(start)..=inverse(end) {
+            let part = state
+                .watch
+                .extract_embedded_window(src, track_slot, u32::try_from(win).ok()?)
+                .await
+                .ok()?;
+            if !part.complete {
+                return None;
+            }
+            for mut e in part.events.iter().cloned() {
+                e.start_ms = m.apply(e.start_ms as i64) as u64;
+                e.end_ms = m.apply(e.end_ms as i64) as u64;
+                // Clients join `from=` windows by exact cue times, so those stay whole. An
+                // HLS segment stands alone and must keep to its own span.
+                if hls_seg.is_some() {
+                    e.start_ms = e.start_ms.max(from_ms);
+                    e.end_ms = e.end_ms.min(until_ms);
+                }
+                if e.end_ms > e.start_ms && e.start_ms < until_ms && e.end_ms > from_ms {
+                    merged.push(e);
+                }
+            }
+        }
+        merged.sort_by(|a, b| {
+            (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload))
+        });
+        merged.dedup();
+        let note = if hls_seg.is_some() {
+            "X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000".into()
+        } else {
+            let complete = usize::from(end >= total_secs);
+            format!("NOTE velvet from={start:.3} until={end:.3} complete={complete}")
+        };
+        return Some(super::subtitle_text::embedded_events_to_vtt(
+            codec,
+            codec_private,
+            &merged,
+            if from_secs.is_some() { 0 } else { offset_ms },
+            Some(&note),
+        ));
+    }
     // 1. Native HLS segmented WebVTT rendition (`&seg=N`, 60 s segment with X-TIMESTAMP-MAP).
     if let Some(seg) = hls_seg {
         if seg > max_window.saturating_add(1) {
@@ -2892,6 +3063,8 @@ async fn preferred_session_subtitles(
         return Vec::new();
     }
     let request = velvet_proto::SubtitleSearchRequest {
+        playback_id: None,
+        audio_index: None,
         kind,
         imdb_id,
         tmdb_id,
@@ -2903,26 +3076,10 @@ async fn preferred_session_subtitles(
         file_idx: None,
     };
     let peer = session.sync_peer();
-    let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
+    let Ok(response) = state.search_subtitles_for_peer(request, peer).await else {
         return Vec::new();
     };
-    if peer.is_some()
-        && let (Some(hash), Some(key)) =
-            (session.source.info_hash.as_deref(), session.source.file_key)
-        && session.source.is_matroska()
-        && let Some(http) = session.source.http()
-    {
-        state.subsync.remember_stream(
-            &crate::preflight::normalize_hash(hash),
-            key,
-            peer,
-            http.url,
-            http.headers,
-        );
-        state
-            .lease_subtitle_sync(&request, &mut response.subtitles, peer)
-            .await;
-    }
+    // Issue async timing only after track ids and the selected audio are known.
     response.subtitles
 }
 
@@ -3345,6 +3502,50 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn watch_start_provider_failures_hide_account_details_behind_guardian() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        let pin = crate::pin_auth::hash_pin("household", "1234").unwrap();
+        state.db.set_profile_pin(&pin).await.unwrap();
+        let mut unlocked = HeaderMap::new();
+        let grant = state.pin_auth.issue_unlock_token("household").unwrap();
+        unlocked.insert("x-velvet-parental-token", grant.token.parse().unwrap());
+        for code in ["PROVIDER_EXPIRED", "PROVIDER_QUOTA", "TORBOX_MONTHLY_LIMIT"] {
+            for (headers, restricted, expected) in [
+                (&HeaderMap::new(), false, "UPSTREAM_ERROR"),
+                (&unlocked, false, code),
+                (&unlocked, true, "UPSTREAM_ERROR"),
+            ] {
+                let mut profile = velvet_proto::profiles::Profile::everyone();
+                profile.is_kids = restricted;
+                state
+                    .content_profiles
+                    .write()
+                    .unwrap()
+                    .insert(profile.id.clone(), profile);
+                let err = crate::http::coded_error(
+                    StatusCode::BAD_GATEWAY,
+                    code,
+                    "private",
+                    Some("private"),
+                )
+                .with_fields(serde_json::json!({"skip_provider": true}));
+                let response = crate::http::playback_error_for_viewer(&state, headers, err)
+                    .await
+                    .into_response();
+                let body = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(json["code"], expected);
+                assert_eq!(json["skip_provider"], true);
+                if expected != code {
+                    assert!(!json.to_string().contains("private"));
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_failed_source_rules_out_only_what_its_meaning_says() {
         use crate::http::SourceFallback::{Continue, OneMoreFromAddon, SkipAddon, Stop};
@@ -3538,6 +3739,8 @@ mod tests {
         };
         let candidate = |id| test_candidate(id, "Movie.2025.1080p.WEB-DL", "AVC", "SDR", 0, 20);
         let mut resolved = velvet_proto::StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: None,
             preferred_audio_lang: None,
             preferred_subtitle_lang: None,

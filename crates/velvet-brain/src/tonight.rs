@@ -451,7 +451,10 @@ pub async fn fetch_tonight_feed(
         _ => None,
     };
     let built = match cached {
-        Some(page) => page,
+        Some(mut page) => {
+            crate::series::proxy_cached_artwork(state, &mut page.items).await;
+            page
+        }
         None => {
             let BuiltPage {
                 page: built,

@@ -14,7 +14,7 @@ Read this alongside [AGENTS.md](../AGENTS.md) before making changes, deploying, 
 - **Config & data:**
   - `~/.config/velvet/velvet.toml` (brain config) and `~/.config/velvet/secrets.toml` (**never read or print** — see the Golden Secret Rule in [AGENTS.md](../AGENTS.md)).
   - `~/.local/share/velvet/data/` (`velvet.db`, artwork cache, identity/pairing files).
-  - `~/.local/share/velvet/plugins/` (3 core Wasm plugins: `anilist`, `tmdb`, `trakt` + companion `provider-pack` scraper/debrid plugins).
+  - `~/.local/share/velvet/plugins/` (only the 3 core metadata/catalog Wasm plugins: `anilist`, `tmdb`, `trakt`; AIOStreams is the sole stream source, with all companion scraper/debrid plugins removed).
 - **Source checkout:** `~/projects/velvet` on the Pi (`origin` → `https://github.com/biiome/velvet`).
 - **Build offload machine:** A faster Windows x86_64 PC (linked via T3 Code when available) used for running the Rust test suite and cross-compiling `aarch64-unknown-linux-gnu` release binaries.
 
@@ -24,25 +24,9 @@ Read this alongside [AGENTS.md](../AGENTS.md) before making changes, deploying, 
 
 ## 2. Fork Customizations (vs. Upstream `getvelvet/velvet`)
 
-All fork customizations live in `crates/velvet-brain` so that `crates/velvet-ranker` (and its Goose C kernel hash verified by `scripts/check-contracts.py`), `crates/velvet-proto`, and the TV clients remain 100% compatible with upstream.
+All fork customizations live in `crates/velvet-brain` so that `crates/velvet-ranker`, `crates/velvet-proto`, and the TV clients remain 100% compatible with upstream. (REMUX blocking is handled directly in AIOStreams.)
 
-### A. Block REMUX Streams From Playback
-
-Untouched 40–80 GB Blu-ray/UHD REMUX disc rips are filtered out everywhere while normal encodes (WEB-DL, WEBRip, BluRay x264/x265/HEVC/AV1) remain untouched. Watch Here's browser `ffmpeg` container remuxing (`Lane::Remux`) is unaffected.
-
-- **Detection & resolution filtering ([`crates/velvet-brain/src/lib.rs`](../crates/velvet-brain/src/lib.rs)):**
-  - `is_remux_release` / `is_remux_candidate` combines `velvet_ranker::parse_release(...).is_remux` with compound tokens (`bdremux`, `brremux`, `blurayremux`, `uhdremux`, `dvdremux`, `4kremux`, `2160premux`, `1080premux`, `hybridremux`) while avoiding false positives on movie title words (e.g. *"The Remux Archive [1080p WEBRip]"*).
-  - `BrainState::gather_resolve` strips REMUX candidates from scraped results (before debrid cache checks) and from owned local/adapter candidates.
-- **Release Radar & Season Planner:**
-  - [`crates/velvet-brain/src/season/radar/providers.rs`](../crates/velvet-brain/src/season/radar/providers.rs) (`source_hash`)
-  - [`crates/velvet-brain/src/season/radar.rs`](../crates/velvet-brain/src/season/radar.rs) (`Hint::matches`)
-  - [`crates/velvet-brain/src/season/radar/fit.rs`](../crates/velvet-brain/src/season/radar/fit.rs) (`score`)
-  - [`crates/velvet-brain/src/season/evidence.rs`](../crates/velvet-brain/src/season/evidence.rs) (`fit` & `assess`)
-  - [`crates/velvet-brain/src/radar/play.rs`](../crates/velvet-brain/src/radar/play.rs) (`eligible` & `movie_identity`)
-- **Playback safety net ([`crates/velvet-brain/src/http.rs`](../crates/velvet-brain/src/http.rs)):**
-  - `play_stream_inner`, `finish_debrid_play`, and `resolve_candidate_for_watch` reject REMUX candidates or unlabeled torrents whose resolved filename is a REMUX with HTTP `422` (`REMUX_DISABLED`). In Watch Here, `WatchResolveError` uses `SourceFallback::Continue` so automatic playback advances to the next non-REMUX candidate.
-
-### B. Hide Titles Without a Digital Release
+### A. Hide Titles Without a Digital Release
 
 Movies that have not yet been released digitally (future releases or theatrical-only movies) and unreleased/upcoming shows are hidden from browse and search surfaces.
 
@@ -59,9 +43,9 @@ Movies that have not yet been released digitally (future releases or theatrical-
   - `search` (all search paths) and `recall` (local-only cache check so theatrical-only titles never flash before `/api/v1/search` merges).
   - `filter_discovery` (`/api/v1/discovery` lens pages, active for both restricted and unrestricted profiles).
 
-### C. Preserve AIOStreams / Custom-Addon Stream Order
+### B. Preserve AIOStreams / Custom-Addon Stream Order
 
-When `builtin_scrapers` is disabled and a custom Stremio addon (such as AIOStreams) is active, Velvet trusts the addon's own sorting/filtering and uses its first playable cached result as the default (`auto_play`) instead of letting Goose v2 scramble the list.
+When `builtin_scrapers` is disabled and a custom Stremio addon (such as AIOStreams) is active, Velvet trusts the addon's own sorting/filtering and uses its first playable cached result as the default (`auto_play`) instead of letting `velvet-ranker` scramble the list.
 
 - **Order preservation ([`crates/velvet-brain/src/lib.rs`](../crates/velvet-brain/src/lib.rs)):**
   - In `rank_with_goose_v2_signals`, activates automatically when `!self.plugins.builtin_scrapers_enabled() && self.plugins.active_addon_count() > 0`.
@@ -69,7 +53,7 @@ When `builtin_scrapers` is disabled and a custom Stremio addon (such as AIOStrea
   - Keeps addon streams intact through the English movie title-token filter and trusts the addon's episode matcher (avoiding false `VETO_IDENTITY_AMBIGUOUS` vetoes on playback links).
   - `restore_addon_stream_order` immediately restores input order: on 4K TVs (`device_class.is_tv() && max_height >= 2160`), feasible cached 4K streams (`resolution >= 2160`) come first in exact addon order followed by feasible cached non-4K streams in addon order (so the first playable 4K stream becomes `auto_play`, with clean fallback when no 4K exists); on 1080p TVs and browsers, feasible cached streams stay in exact addon order. Uncached and hardware-vetoed streams follow at the bottom with `veto_line` intact. Owned local/adapter files still precede remote streams when present.
 
-### D. Fork-Scoped Self-Updater & GitHub Actions Pi Release
+### C. Fork-Scoped Self-Updater & GitHub Actions Pi Release
 
 - **Updater target ([`crates/velvet-brain/src/update_check.rs`](../crates/velvet-brain/src/update_check.rs)):** `GITHUB_OWNER` is set to `"biiome"` so `velvet-brain update` and background update checks target `biiome/velvet` releases instead of upstream `getvelvet/velvet`.
 - **Automated ARM64 CI releases ([`.github/workflows/pi-release.yml`](../.github/workflows/pi-release.yml)):** Runs on `ubuntu-24.04-arm`, executes `velvet-brain` library tests, builds the release binary with `VELVET_BUILD_VERSION`, packages `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` + `SHA256SUMS.txt`, and publishes a GitHub Release on `biiome/velvet` (triggered via `pi-vX.Y.Z` tags or manual `workflow_dispatch`).
@@ -127,9 +111,9 @@ systemctl --user status velvet-brain.service --no-pager
 
 ### Live Smoke Tests
 
-1. **REMUX filter:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` for a popular 4K movie should return `0` REMUX candidates; `POST /api/v1/streams/play` with a REMUX candidate should return HTTP `422` (`REMUX_DISABLED`).
-2. **Digital-release filter:** `GET http://127.0.0.1:7420/api/v1/home` should not list upcoming or theatrical-only movies in `warm-movies`.
-3. **AIOStreams order preservation:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` with `builtin_scrapers = false` and AIOStreams active should pick AIOStreams' first playable cached 4K stream on 4K TVs (`max_height >= 2160`, falling back to non-4K in addon order when no 4K exists) and AIOStreams' first playable cached stream on 1080p TVs.
+1. **Digital-release filter:** `GET http://127.0.0.1:7420/api/v1/home` should not list upcoming or theatrical-only movies in `warm-movies`.
+2. **AIOStreams order preservation:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` with `builtin_scrapers = false` and AIOStreams active should pick AIOStreams' first playable cached 4K stream on 4K TVs (`max_height >= 2160`, falling back to non-4K in addon order when no 4K exists) and AIOStreams' first playable cached stream on 1080p TVs.
+3. **AIOStreams-only plugins:** `velvet-brain doctor --json` should show only the 3 core metadata/catalog plugins (`anilist`, `tmdb`, `trakt`) and `aiostreams` as the sole stream provider.
 
 ### TV Provisioning Notes
 
@@ -174,7 +158,7 @@ git fetch upstream --tags
 git checkout -b upgrade/vX.Y.Z
 git rebase upstream/master   # or: git rebase vX.Y.Z
 ```
-- Resolve any merge conflicts while preserving all fork features (REMUX blocking, digital-release filtering, and AIOStreams/custom-addon order preservation).
+- Resolve any merge conflicts while preserving all fork features (digital-release filtering, AIOStreams/custom-addon order preservation with 4K-first on 4K TVs, and fork-scoped updater/CI).
 - If `rust-toolchain.toml` bumped the Rust version, make sure the build PC installs the new pinned toolchain (`rustup target add aarch64-unknown-linux-gnu`) before cross-compiling (or offload the ARM64 build to GitHub Actions via `gh workflow run pi-release.yml -R biiome/velvet --ref master`).
 
 ### 4. Verify Contracts, Hygiene, and Tests
@@ -188,7 +172,7 @@ Download `velvet-plugins.tar.gz` and `SHA256SUMS.txt` from the matching `getvelv
 1. Atomically swap `~/.local/bin/velvet-brain` and run `systemctl --user restart velvet-brain.service`.
 2. Run `velvet-brain doctor --probe --json` and verify:
    - `brain_reachable: true`, `config_ok: true`, updated `version`, `TMDb` & `TorBox` slots `status: "ok"`.
-   - Live REMUX filter, digital-release filter, and AIOStreams order preservation smoke tests pass.
+   - Live digital-release filter, AIOStreams order preservation, and plugins smoke tests pass.
 3. Update TV APKs (`velvet-tv.apk` from the matching release) when desired, and verify connected TVs in `doctor --json`.
 4. Merge/fast-forward `upgrade/vX.Y.Z` into `master` and push to `origin` (`biiome/velvet`) — use `--force-with-lease` only if you rebased already-pushed fork commits; otherwise prefer a normal merge commit on `master` to avoid rewriting published history.
 

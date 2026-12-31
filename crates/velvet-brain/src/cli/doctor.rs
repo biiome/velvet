@@ -758,7 +758,7 @@ async fn inspect_local_libraries(
 async fn inspect_macos_power() -> Option<PowerCheck> {
     let output = tokio::time::timeout(
         Duration::from_secs(2),
-        tokio::process::Command::new("/usr/bin/pmset")
+        crate::process::tokio_command("/usr/bin/pmset")
             .arg("-g")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -913,20 +913,23 @@ async fn offline(
         let trakt = secret_for_slot("trakt_access_token", &secrets);
         let http = &http;
         async move {
-            let (status, account) = match secret {
+            let (status, subscription) = match secret {
                 None => (ProviderStatus::Missing, None),
                 Some(key) if probe => {
-                    providers::validate_with_account(http, spec.name, key, trakt, None).await
+                    let r = providers::probe(http, spec.name, key, trakt, None, None).await;
+                    (r.status, r.subscription)
                 }
                 Some(_) => (ProviderStatus::Unchecked, None),
             };
             ProviderSlotStatus {
+                runtime_health: None,
+                subscription,
                 slot: spec.name.into(),
                 configured: secret.is_some(),
                 label: spec.label.into(),
                 role: spec.role.into(),
                 status,
-                account,
+                account: None,
             }
         }
     }));

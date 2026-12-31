@@ -9,7 +9,7 @@ plugins {
 val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
 val appVersionName: String =
-    (project.findProperty("velvetVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.5.0"
+    (project.findProperty("velvetVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.8.0"
 val appVersionCode: Int =
     (project.findProperty("velvetVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
@@ -53,13 +53,17 @@ android {
 
     defaultConfig {
         applicationId = "tv.getvelvet"
-        minSdk = 28
+        minSdk = 25
+        // Keep the target paired with compileSdk until the next SDK upgrade.
+        //noinspection OldTargetApi
         targetSdk = 35
         versionCode = appVersionCode
         versionName = appVersionName
         buildConfigField("String", "DEFAULT_BRAIN_URL", "\"$defaultBrainUrl\"")
         ndk {
             // Fire TV AFTDCT31 is 32-bit only; sabrina runs either.
+            // The Zig engine ships only for ARM TVs.
+            //noinspection ChromeOsAbiSupport
             abiFilters += listOf("armeabi-v7a", "arm64-v8a")
         }
     }
@@ -82,6 +86,7 @@ android {
     }
 
     compileOptions {
+        isCoreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -97,6 +102,10 @@ android {
             val scratch = layout.buildDirectory.dir("tmp/unit-test-io").get().asFile
             it.doFirst { scratch.mkdirs() }
             it.systemProperty("java.io.tmpdir", scratch.absolutePath)
+            // Tests read these shared fixtures by path; undeclared, an edit would reuse old results.
+            it.inputs.files(fileTree(repoRoot.dir("testdata")) { include("**/*.json") })
+                .withPropertyName("sharedTestdata")
+                .withPathSensitivity(PathSensitivity.RELATIVE)
             // Fan Robolectric/JVM suites across half the available cores (2 forks on 4-vCPU CI),
             // but only when Robolectric's ~/.m2 jar cache is already warm: MavenArtifactFetcher
             // is not multi-process safe when multiple forks download the same SDK jar concurrently.
@@ -107,7 +116,7 @@ android {
             val cachedRobolectricSdks = robolectricCache.listFiles()
                 ?.count { dir -> dir.isDirectory && dir.list()?.any { name -> name.endsWith(".jar") } == true }
                 ?: 0
-            if (cachedRobolectricSdks >= 3) {
+            if (cachedRobolectricSdks >= 4) {
                 it.maxParallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceAtLeast(1)
             }
         }
@@ -136,7 +145,9 @@ configurations.configureEach {
 }
 
 dependencies {
-    val media3 = "1.6.1" // newest 1.6.x line on compileSdk 35 / AGP 8.7.3
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+
+    val media3 = "1.9.5" // newest 1.9.x line on compileSdk 35 / AGP 8.7.3 (adds Matroska DTS-HD detection)
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
     // OkHttpDataSource: the player's HTTP goes through PlaybackHttp's DNS and redirect guards.

@@ -2,7 +2,9 @@
 
 The Kotlin host for the Velvet TV client, with no Google Play Services. Media3 decodes straight into a full-screen `SurfaceView`, and the Zig + Clay engine draws on a translucent `GLSurfaceView` above it, so video never takes a trip through GL.
 
-It targets the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi-v7a`) and Chromecast with Google TV (`sabrina`). It builds and boots without `libvelvet_engine.so`: you get a status and pairing screen, and the phone remote can still start playback.
+Velvet supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+. Community testing confirmed the Fire OS 6 Stick (`AFTMM`) works. Full hardware verification is pending for that model. It uses live codec, display and audio probes.
+
+Hardware testing on Fire OS 7+ and Android 9+ includes the Insignia Fire TV (`AFTDCT31`, Fire OS 7 / API 28, 32-bit `armeabi-v7a`) and Chromecast with Google TV (`sabrina`). It builds and boots without `libvelvet_engine.so`: you get a status and pairing screen, and the phone remote can still start playback.
 
 ## Build
 
@@ -18,21 +20,44 @@ cd client-tv/android
 ./gradlew lintDebug
 ```
 
-`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps all 32 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
+`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps all JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
 Gradle also stages `LICENSE` (AGPL-3.0-only), `docs/legal/LICENSE-MIT` (the `velvet-proto` wire protocol and `wit/` plugin ABI), and `docs/legal/THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside every debug and release APK (covering the bundled SIL OFL fonts and Clay in `libvelvet_engine.so`) without duplicating those files under `client-tv/android/`.
 
-The standalone boot test runs the real activity under Robolectric at API 28 against a fake brain, and writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
+The standalone boot test runs the real activity under Robolectric at APIs 25, 28 and 35 against a fake brain. With `velvet.dumpRenders=true` in the test JVM, it writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
 
 ## Device profiles
 
-The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to optical SPDIF. Chromecast with Google TV (`sabrina`) is HDMI-only and probes the attached display's supported modes (falling back to 4K at 65 Mbps if none are reported). At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+Velvet reports the highest valid physical mode the display supports. A box with a 1080p interface can still report 4K to the Brain. The standard ranking budget is 65 Mbps at 2160p and above, 40 Mbps from 1080p through 2159p and 25 Mbps below 1080p. If Android reports no usable mode, generic devices fall back to 1080p. Chromecast with Google TV (`sabrina`) and Shield TV fall back to 4K. The Insignia Fire TV (`AFTDCT31`) has a fixed 4K preset at 65 Mbps.
 
-The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
+All NVIDIA Shield TV presets report HEVC. Velvet checks the connected display for HDR10 each time it builds the profile. Dolby Vision requires support from both the decoder and the display on eligible models. No Shield preset advertises AV1 or hardware H.264 Hi10p decoding.
 
-When `audio_output` is `auto` on `sabrina` or other non-`AFTDCT31` devices, Velvet probes `AudioManager` (and Media3 `AudioCapabilities` on API 28) and promotes to `hdmi_earc` only when the HDMI / HDMI eARC output confirms Media3-usable lossless passthrough (Dolby TrueHD or DTS-HD via `getDirectProfilesForAttributes` on API 33+, `AudioTrack.isDirectPlaybackSupported` on API 29–32, or Media3 `AudioCapabilities` on API 28). Plain HDMI, HDMI ARC, DD+/AC-3-only eARC chains, Bluetooth/USB/wired/optical outputs, built-in TV speakers without API 33+ routing confirmation, and non-Auto Android TV Surround Sound overrides (`Never`/`Always`/`Manual`) stay conservatively on `stereo_pcm`. Explicit `audio_output` settings in Settings or provisioning always take precedence.
+| Shield TV | Android codename | Dolby Vision | 4K ranking budget |
+| --- | --- | --- | --- |
+| 2015 / 2017 | `foster` / `darcy` | No | 120 Mbps |
+| 2019 Tube | `sif` | If supported | 65 Mbps |
+| 2019 Pro | `mdarcy` | If supported | 120 Mbps |
+| `SHIELD Android TV` with unknown codename | Other | If supported | 65 Mbps |
+
+The 120 Mbps budget gives high-bitrate UHD remuxes room in the Brain’s ranking. Actual network throughput and playback still need [hardware verification](../../docs/HARDWARE-VERIFICATION.md#nvidia-shield-tv-and-digital-audio).
+
+### Automatic audio output
+
+Explicit settings in Velvet or provisioning always win. In `auto`, the Insignia preset keeps `optical_spdif`. Other devices use the first matching rule below when Android Surround Sound is set to Auto.
+
+1. HDMI or HDMI eARC with confirmed Dolby TrueHD or DTS-HD passthrough selects `hdmi_earc`.
+2. Optical S/PDIF with confirmed AC-3 or DTS passthrough selects `optical_spdif`.
+3. Everything else uses `stereo_pcm`. That includes HDMI ARC and mixed paths such as HDMI plus optical. HDMI and eARC also stay on stereo when the best available format is lossy, even if the receiver supports both DD+ Atmos and AC-3.
+
+On API 33+, Velvet checks the active movie route and its direct playback profiles. An unknown active output keeps Velvet on stereo.
+
+On older versions, Velvet ignores unclassified entries in the connected output list, such as telephony devices. If both HDMI and eARC appear, Velvet stays on stereo because it can't tell which path is active. Bluetooth, USB, wired headphones and other competing outputs keep Velvet on stereo. With a plain HDMI output, Velvet ignores the built-in speaker entry because source boxes such as Shield TV on Android 11 report a permanent `DummySpeaker`. A TV panel with built-in speakers and only ARC, eARC or optical stays on stereo.
+
+Before API 33, the optical output must advertise the same AC-3 or DTS format that Android confirms for playback. API 29–32 uses `AudioTrack.isDirectPlaybackSupported`. On API 25–28, Media3 `AudioCapabilities` relies on the HDMI plug broadcast and external surround settings. A standalone optical box without an HDMI broadcast or external surround signal stays on `stereo_pcm`. If you know the receiver supports it, select Optical SPDIF in Velvet.
+
+A missing route or Android Surround Sound set to Never, Always or Manual also gives stereo.
 
 ## Point it at a brain
 
@@ -245,7 +270,7 @@ All three calls get the brain's response unchanged.
 
 | Call | JSON | When |
 | --- | --- | --- |
-| `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed. Switching brains sends `{"categories":[]}` first |
+| `nativeSetDiscoveryJson` | `DiscoveryCatalog` | On connect, retried on the next live Home if that failed, and up to three times 2.5 s apart while the Brain reports `addon_catalogs_warming`. Switching brains sends `{"categories":[]}` first |
 | `nativeSetFeedJson(json, append)` | `FeedPageResponse` | Answers `load_feed`, echoing its `append` |
 | `nativeSetSeriesJson` | `SeriesDetailResponse` or `SeasonEpisodesResponse` | Answers `load_series` or `load_season` |
 | `nativeSetPlaybackQueueJson` | Active episodic queue JSON (`{"active":false}` when idle/stopped) | Tracks active show/season/episode, Bottom Episode Tray season list, credits Up Next target, and `ended` slate handoff |
@@ -278,7 +303,7 @@ The required set works as specified, with these details:
 
 - `play_media` and `fetch_streams` accept optional `season` and `episode`. Without them, a series resumes its saved episode or starts at S1 E1. Once a series or season has loaded, each of its episodes resumes from its own progress.
 - `play_media` with `"start_from_beginning": true` starts at 0, including auto-fallbacks and a pick from the source picker that opens when nothing can auto-play.
-- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials).
+- `load_feed` takes `feed`, `page` (default 1) and `append` (default false). `load_series` takes `tmdb_id` and an optional `media_id`. `load_season` takes `tmdb_id` and `season` (0 is the specials). For a `series:tt…` card both take `imdb_id` instead of `tmdb_id`, and `load_series` then needs `media_id`; the answer names the TMDb ID to go on with, if there is one.
 - `seek.secs` is an **absolute** position. Send `"relative": true` for a skip. A negative value is always treated as relative.
 - `play_trailer` takes `url` (a stream, or a `/api/v1/trailer/...` endpoint) or `media_id`. An optional `muted` wins; otherwise it's muted unless the Trailer key was pressed in the last 4 s.
 - `play_trailer` also takes `rect`, `[x, y, w, h]` in 1920×1080 coordinates. The video is letterboxed and centred in that box, without subtitles. A missing or invalid `rect` means fullscreen. `stop_trailer`, `play_media`, and the trailer ending or failing all restore fullscreen.
@@ -304,6 +329,7 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 
 - 4K HEVC, AV1 and Dolby Vision decode, plus HDR switching
 - the display-mode probe on non-preset boxes (does a 1080p-UI box report its 4K mode?)
+- Shield TV 2019 Dolby Vision Profile 5 and Profile 8 playback and TrueHD/DTS-HD passthrough to a compatible receiver
 - what actually comes out of optical SPDIF, including AC-3 and DTS passthrough
 - HDMI eARC bitstreaming of TrueHD, DTS-HD MA and DD+ Atmos, which depends on what each box's audio HAL reports (not yet tried on eARC/AVR gear)
 - layering of the video and engine surfaces, and subtitles above them
@@ -314,6 +340,6 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 - House Lights on an OLED panel; a discrete `MEDIA_PAUSE` on an already paused film never reaches the engine, so the plate stays lit until another key (Play/Pause works)
 - remote key codes and long-press feel, cold boot time and memory use
 
-Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS 7 and newer Android TV releases. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.
+Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS and Android TV. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.
 
 There’s no `MediaSession`, so don’t expect Alexa or Assistant transport commands to work.

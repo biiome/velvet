@@ -34,6 +34,7 @@ class ShellV2Test {
     private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
     @Volatile private var discoveryBody = """{"categories":[]}"""
+    @Volatile private var animeBody = "{}"
 
     @Before
     fun startBrain() {
@@ -46,9 +47,13 @@ class ShellV2Test {
                     return identity.challenge(request.body.readUtf8(), requireAuth = false)
                 }
                 requests += "${request.method} $path" to request.body.readUtf8()
+                if (path == "/api/v1/works/by-media/anime:tt0944947") return MockResponse().setResponseCode(404)
                 val body = when (path) {
                     "/api/v1/discovery" -> discoveryBody
+                    "/api/v1/anime/discovery" -> animeBody
                     "/api/v1/series/105248" -> SERIES
+                    "/api/v1/series/tt0944947" -> IMDB_SERIES
+                    "/api/v1/series/tt0000001" -> UNMATCHED_SERIES
                     "/api/v1/feed/genre:movie:53?page=2" -> FEED
                     "/api/v1/streams/resolve" -> """{"candidates":[]}"""
                     else -> "{}"
@@ -118,6 +123,121 @@ class ShellV2Test {
         await("changed catalog applied") {
             count("GET /api/v1/discovery") == discovery + 2 && count("GET /api/v1/anime/discovery") == anime + 1
         }
+    }
+
+    private class Recorder : EngineLink {
+        val discovery = mutableListOf<String>()
+        val series = mutableListOf<String>()
+        override fun sendDpad(action: DpadAction) = Unit
+        override fun setHomeJson(json: String) = Unit
+        override fun setStreamsJson(json: String) = Unit
+        override fun setFeedJson(json: String, append: Boolean) = Unit
+        override fun setDiscoveryJson(json: String) {
+            discovery += json
+        }
+        override fun setSeriesJson(json: String) {
+            series += json
+        }
+        override fun setPairingJson(json: String) = Unit
+        override fun setPlaybackState(state: VelvetEngineView.PlaybackState) = Unit
+        override fun notifyTrailerStopped() = Unit
+        override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean) = emptyList<String>()
+    }
+
+    private fun discoveryReads() = requests.count { it.first == "GET /api/v1/discovery" }
+
+    /** Runs the clock past one retry, without letting the next one come due. */
+    private fun passRetry() {
+        shadowOf(Looper.getMainLooper()).idleFor(2_600, TimeUnit.MILLISECONDS)
+        settle()
+    }
+
+    @Test
+    fun coldAddonShelvesArriveWithoutAReconnect() {
+        discoveryBody = """{"categories":[{"id":"trending_movies"}],"addon_catalogs_warming":true}"""
+        animeBody = """{"categories":[{"id":"lens:season","section":"anime"}]}"""
+        val controller = boot()
+        val engine = Recorder().also { controller.get().engine = it }
+        await("the first merge") { engine.discovery.any { "lens:season" in it } }
+        engine.discovery.clear()
+        val before = discoveryReads()
+
+        // Still warming: read again, but nothing on screen changes.
+        passRetry()
+        assertEquals(before + 1, discoveryReads())
+        assertEquals(emptyList<String>(), engine.discovery)
+
+        // The shelf arrives merged with the Anime tabs, in a single update.
+        discoveryBody = """{"categories":[{"id":"trending_movies"},{"id":"addoncat:lists:movie:top"}]}"""
+        passRetry()
+        await("the shelf") { engine.discovery.isNotEmpty() }
+        assertEquals(1, engine.discovery.size)
+        assertTrue(engine.discovery[0], "addoncat:lists:movie:top" in engine.discovery[0])
+        assertTrue(engine.discovery[0], "lens:season" in engine.discovery[0])
+
+        // Warm now, so that was the last read.
+        val after = discoveryReads()
+        repeat(4) { passRetry() }
+        assertEquals(after, discoveryReads())
+        controller.pause().stop().destroy()
+    }
+
+    @Test
+    fun warmingRetriesAreBoundedAndEndWithTheSession() {
+        discoveryBody = """{"categories":[],"addon_catalogs_warming":true}"""
+        val controller = boot()
+        settle()
+        val before = discoveryReads()
+        repeat(6) { passRetry() }
+        assertEquals("three retries for one load", before + 3, discoveryReads())
+
+        // A viewer switch asks for the new viewer's shelves; the old retry is gone.
+        controller.get().onBrainVerified()
+        settle()
+        controller.get().onViewerLeaving()
+        settle()
+        val switched = discoveryReads()
+        repeat(2) { passRetry() }
+        assertEquals("nothing retries for the previous viewer", switched, discoveryReads())
+
+        controller.get().onBrainVerified()
+        settle()
+        controller.pause().stop()
+        val stopped = discoveryReads()
+        repeat(2) { passRetry() }
+        assertEquals(stopped, discoveryReads())
+        controller.destroy()
+    }
+
+    @Test
+    fun anImdbOnlyShowOpensAndGoesOnUnderItsTmdbId() {
+        val controller = boot()
+        val activity = controller.get()
+        val engine = Recorder().also { activity.engine = it }
+        activity.onEngineCommand("""{"cmd":"load_series","imdb_id":"tt0944947","media_id":"series:tt0944947"}""")
+        await("the show") { engine.series.isNotEmpty() }
+        assertEquals("series:1399", JSONObject(engine.series[0]).getJSONObject("item").getString("id"))
+        activity.onEngineCommand("""{"cmd":"load_season","tmdb_id":1399,"season":2}""")
+        await("season two") { saw("GET /api/v1/series/1399/season/2") }
+
+        // An episode played from it refreshes the show on screen.
+        val context = PlayContext("series:1399", "series", "Thrones", 1, 1, null)
+        activity.onMediaClosing(
+            VelvetPlaybackController.Session("https://cdn.example/a.mkv", "Thrones", "", context),
+            600.0, 1200.0, ended = false,
+        )
+        await("refresh") { saw("GET /api/v1/series/1399") }
+
+        // Without TMDb the show keeps its IMDb id throughout.
+        activity.onEngineCommand("""{"cmd":"load_series","imdb_id":"tt0000001","media_id":"series:tt0000001"}""")
+        activity.onEngineCommand("""{"cmd":"load_season","imdb_id":"tt0000001","season":2}""")
+        await("both") { saw("GET /api/v1/series/tt0000001") && saw("GET /api/v1/series/tt0000001/season/2") }
+
+        // An anime card tries the franchise spine first.
+        requests.clear()
+        activity.onEngineCommand("""{"cmd":"load_work","media_id":"anime:tt0944947","imdb_id":"tt0944947"}""")
+        await("the fallback") { saw("GET /api/v1/works/by-media/anime:tt0944947") && engine.series.size >= 4 }
+        controller.pause().stop().destroy()
     }
 
     @Test
@@ -310,5 +430,9 @@ class ShellV2Test {
           "items":[{"id":"movie:7","ids":{"tmdb":7},"kind":"movie","title":"From The Feed","progress":null}]}"""
         const val SERIES = """{"item":{"id":"series:105248","ids":{"tmdb":105248},"kind":"series","title":"The Show",
           "progress":null},"seasons":[],"active_season":1,"episodes":[],"next_up":null}"""
+        const val IMDB_SERIES = """{"item":{"id":"series:1399","ids":{"tmdb":1399,"imdb":"tt0944947"},"kind":"series",
+          "title":"Thrones","progress":null},"seasons":[],"active_season":1,"episodes":[],"next_up":null}"""
+        const val UNMATCHED_SERIES = """{"item":{"id":"series:tt0000001","ids":{"tmdb":null,"imdb":"tt0000001"},
+          "kind":"series","title":"Rare","progress":null},"seasons":[],"active_season":1,"episodes":[],"next_up":null}"""
     }
 }

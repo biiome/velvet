@@ -1621,6 +1621,8 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
     app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.service_status, app.focusedSettingsRow());
+    app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
 
     app.onDpad(.down); // clear_cache
@@ -5835,6 +5837,86 @@ test "legacy anime:<tmdb> cards open the AniList spine first and fall back to TM
     try expectCmd(&app, "{\"cmd\":\"load_season\",\"tmdb_id\":5114,\"season\":2}");
 }
 
+test "IMDb-only addon shows load by IMDb id and continue under the TMDb id the Brain found" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "series:tt0944947", "tt0944947" }, .{ "anime:tt1", "tt1" }, .{ "series:1399", null },
+        .{ "movie:tt0133093", null },         .{ "al:1", null },       .{ "series:tt", null },
+        .{ "series:tt12x", null },            .{ "tt0944947", null },
+    }) |case| {
+        const got = state.parseImdbId(case[0]);
+        if (case[1]) |want| try std.testing.expectEqualStrings(want, got.?) else try std.testing.expect(got == null);
+    }
+    const home_json =
+        \\{"brain_name":"b","rails":[{"id":"trending","section":"tv","title":"TV","items":[
+        \\  {"id":"series:tt0944947","ids":{"tmdb":null,"imdb":"tt0944947"},"kind":"series","title":"Thrones","overview":""},
+        \\  {"id":"anime:tt0388629","ids":{"tmdb":null,"imdb":"tt0388629"},"kind":"anime","title":"One Piece","overview":""}
+        \\]}]}
+    ;
+    app.section = .tv_shows;
+    app.tab = .trending;
+    try app.setHomeJson(home_json);
+    if (app.focus_zone != .content_grid) app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.ScreenMode.series_detail, app.screen_mode);
+    try expectCmd(&app, "{\"cmd\":\"load_series\",\"imdb_id\":\"tt0944947\",\"media_id\":\"series:tt0944947\"}");
+
+    // Someone else's answer is not this show's.
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:7","ids":{"tmdb":7,"imdb":"tt7"},"kind":"series","title":"Other","overview":""},
+        \\ "active_season":1,"seasons":[],"episodes":[]}
+    );
+    try std.testing.expect(app.series.loading);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:1399","ids":{"tmdb":1399,"imdb":"tt0944947"},"kind":"series","title":"Thrones","overview":"","watched":true},
+        \\ "active_season":1,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":1},
+        \\            {"season_number":2,"name":"Season 2","overview":"","episode_count":1}],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Winter","overview":""}]}
+    );
+    try std.testing.expect(!app.series.loading);
+    try std.testing.expectEqual(@as(usize, 1), app.series.episodes.len);
+    try std.testing.expectEqualStrings("series:1399", app.series.mediaId());
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"tmdb_id\":1399,\"season\":2}");
+    app.onDpad(.back);
+    try std.testing.expect(app.home.?.rails[0].items[0].watched);
+
+    // Without TMDb the show keeps its IMDb id, seasons included.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try app.setSeriesJson(
+        \\{"item":{"id":"series:tt0944947","ids":{"tmdb":null,"imdb":"tt0944947"},"kind":"series","title":"Thrones","overview":""},
+        \\ "active_season":1,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","overview":"","episode_count":1},
+        \\            {"season_number":2,"name":"Season 2","overview":"","episode_count":1}],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Winter","overview":""}]}
+    );
+    drainCmds(&app);
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_season\",\"imdb_id\":\"tt0944947\",\"season\":2}");
+    try app.setSeriesJson(
+        \\{"media_id":"series:tt0944947","tmdb_id":0,"season":2,"name":"Season 2",
+        \\ "episodes":[{"season":2,"episode":1,"title":"North","overview":""}]}
+    );
+    try std.testing.expectEqualStrings("North", app.series.episodes[0].title);
+    app.onDpad(.back);
+
+    // Anime tries the franchise spine first, with the IMDb id to fall back on.
+    app.onDpad(.right);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"load_work\",\"media_id\":\"anime:tt0388629\",\"imdb_id\":\"tt0388629\"}");
+}
+
 /// A Brain with TMDb: Movies Studios + Series Networks alongside their Lists (Popular kept there).
 const STUDIOS_NETWORKS_DISCOVERY =
     \\{"categories":[
@@ -5957,6 +6039,80 @@ test "late discovery swaps an open Popular tab to its Studios shelf and back wit
     try std.testing.expectEqualStrings("Popular", app.tabLabel(app.tab));
     try std.testing.expect(app.focus_zone != .category_strip);
     try expectCmd(&app, "\"feed\":\"popular_movies\"");
+}
+
+test "the longest addon catalog feed id the Brain sends (96 bytes) is requested and matched whole" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    // `MAX_ADDON_CATALOG_FEED_BYTES` in crates/velvet-plugins/src/addon_catalogs.rs.
+    const head = "addoncat:lists:movie:";
+    const longest = head ++ @as([96 - head.len - 1]u8, @splat('x')) ++ "1";
+    const digested = "addoncat:lists:movie:~0123456789abcdef0123456789abcdef";
+    try app.setDiscoveryJson("{\"categories\":[" ++
+        "{\"id\":\"" ++ longest ++ "\",\"label\":\"Long\",\"group\":\"list\",\"section\":\"movies\"}," ++
+        "{\"id\":\"" ++ digested ++ "\",\"label\":\"Digest\",\"group\":\"list\",\"section\":\"movies\"}]}");
+    app.onDpad(.up);
+    for (0..8) |_| {
+        if (app.tab == .lists) break;
+        drainCmds(&app);
+        app.onDpad(.right);
+    }
+    try std.testing.expectEqual(types.FilterTab.lists, app.tab);
+    try expectCmd(&app, "\"feed\":\"" ++ longest ++ "\"");
+    const page = try feedJson(alloc, longest, 1, false, 900, 4, "movie");
+    defer alloc.free(page);
+    try app.setFeedJson(page, false);
+    try std.testing.expect(!app.feedPendingForCurrent());
+    try std.testing.expectEqualStrings(longest, app.feed.?.id);
+
+    app.onDpad(.down);
+    app.onDpad(.right);
+    try expectCmd(&app, "\"feed\":\"" ++ digested ++ "\"");
+}
+
+test "a selected addon list stays selected when an earlier addon's shelves arrive or leave" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(MULTI_SECTION_JSON);
+    const trending = "{\"id\":\"trending_movies\",\"label\":\"Trending\",\"group\":\"list\",\"section\":\"movies\"}";
+    const early = ",{\"id\":\"addoncat:early:movie:top\",\"label\":\"Early\",\"group\":\"list\",\"section\":\"movies\"}";
+    const late = ",{\"id\":\"addoncat:late:movie:top\",\"label\":\"Late\",\"group\":\"list\",\"section\":\"movies\"}";
+    try app.setDiscoveryJson("{\"categories\":[" ++ trending ++ late ++ "]}");
+    app.onDpad(.up);
+    for (0..8) |_| {
+        if (app.tab == .lists) break;
+        app.onDpad(.right);
+    }
+    try std.testing.expectEqual(types.FilterTab.lists, app.tab);
+    app.onDpad(.down);
+    drainCmds(&app);
+    app.onDpad(.right);
+    try expectCmd(&app, "\"feed\":\"addoncat:late:movie:top\"");
+    const page = try feedJson(alloc, "addoncat:late:movie:top", 1, false, 900, 4, "movie");
+    defer alloc.free(page);
+    try app.setFeedJson(page, false);
+    try std.testing.expectEqual(@as(usize, 1), app.list_idx);
+
+    // The earlier addon warms up: same shelf, one place further, nothing to load.
+    drainCmds(&app);
+    try app.setDiscoveryJson("{\"categories\":[" ++ trending ++ early ++ late ++ "]}");
+    try std.testing.expectEqual(@as(usize, 2), app.list_idx);
+    try std.testing.expectEqualStrings("addoncat:late:movie:top", app.activeRail().?.id);
+    try std.testing.expect(app.popCommand() == null);
+
+    // And back again when it goes.
+    try app.setDiscoveryJson("{\"categories\":[" ++ trending ++ late ++ "]}");
+    try std.testing.expectEqual(@as(usize, 1), app.list_idx);
+    try std.testing.expectEqualStrings("addoncat:late:movie:top", app.activeRail().?.id);
+    try std.testing.expect(app.popCommand() == null);
+
+    // Its own addon goes: the last list left is selected and loaded.
+    try app.setDiscoveryJson("{\"categories\":[" ++ trending ++ "]}");
+    try std.testing.expectEqual(@as(usize, 0), app.list_idx);
+    try expectCmd(&app, "\"feed\":\"trending_movies\"");
 }
 
 test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks (HBO)" {
@@ -6965,7 +7121,13 @@ test "Sub-sync: escape row sits beneath the active timed track and toggles origi
     try expectCmd(&app, "{\"cmd\":\"subtitle_timing\",\"original\":false}");
     try std.testing.expect(app.playback_rail.open);
 
-    // Not available (pending / unavailable / embedded track) -> no row.
+    const embedded = try std.mem.replaceOwned(u8, alloc, timed, "\"external\":true", "\"external\":false");
+    defer alloc.free(embedded);
+    try app.setPlaybackTracksJson(embedded);
+    try std.testing.expect(app.railTrackHasSyncRow(1));
+    try std.testing.expect(!app.railTrackHasSyncRow(0));
+
+    // Pending and unavailable tracks have no timing row.
     const untimed = try std.mem.replaceOwned(u8, alloc, timed, "\"available\":true", "\"available\":false");
     defer alloc.free(untimed);
     try app.setPlaybackTracksJson(untimed);

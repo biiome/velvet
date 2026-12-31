@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use velvet_db::{
     EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead,
-    PlayheadKey, ProgressFence,
+    PlayheadKey, ProgressFence, RetiredPlay,
     viewer::{GuestMarker, LegacyPlay},
 };
 use velvet_proto::{Audience, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress};
@@ -166,6 +166,20 @@ fn owner_device(playhead: &Playhead) -> Option<String> {
         .filter(|d| !d.starts_with(SCREEN_PREFIX))
 }
 
+/// The id the displaced play knows its title by. It may have started under the title's
+/// IMDb id and been displaced under its TMDb id, and a TV only yields a title it knows.
+fn displaced_media_id(state: &BrainState, media_id: &str, previous: &Playhead) -> Option<String> {
+    let title = state.db.title_key(media_id);
+    let playing = owner_device(previous)
+        .and_then(|tv| state.hub.device(&tv)?.now_playing)
+        .map(|now| now.media_id);
+    let started = || state.watch.source(&previous.playback_id)?.media_id;
+    playing
+        .filter(|id| state.db.title_key(id) == title)
+        .or_else(started)
+        .filter(|id| state.db.title_key(id) == title)
+}
+
 /// Tell the screens that care that the playhead for `media_id` changed hands. The
 /// household's playhead goes to every screen. A named viewer's is theirs alone: it never
 /// reaches the household's TVs, only the TVs whose lease it was (`previous`) or is now,
@@ -183,7 +197,9 @@ pub(crate) fn broadcast_moved(
         .map(|p| p.playback_id.clone())
         .or_else(|| playhead.prev_playback_id.clone());
     let event = RemoteEvent::PlayheadMoved {
-        media_id: media_id.to_string(),
+        media_id: previous
+            .and_then(|previous| displaced_media_id(state, media_id, previous))
+            .unwrap_or_else(|| media_id.to_string()),
         season,
         episode,
         position_secs: playhead.position_secs.unwrap_or(0.0),
@@ -254,6 +270,133 @@ pub(crate) struct PlayStarted<'a> {
     /// The preflight attempt id, when one was registered (it doubles as the lease id).
     pub attempt_id: Option<String>,
     pub source: Option<ResolvedSource>,
+    /// When set, this is an automatic outage-recovery play for a previously held
+    /// session: refuse with `Superseded` instead of stealing the playhead if
+    /// another screen took over while this TV was offline.
+    pub expected_playback_id: Option<&'a str>,
+    /// With `expected_playback_id`: only that exact lease, still held by this device, may be
+    /// replaced, so a slow source switch or rollback never retires a newer play on the same TV.
+    pub strict_expected: bool,
+    /// With `expected_playback_id`: this play's place among its TV's switches. It is refused
+    /// once a later one has the unit. A strict one may also replace an earlier switch from the
+    /// same play that has not reported.
+    pub switch_seq: Option<u64>,
+}
+
+#[derive(Debug)]
+pub(crate) enum AfterPlayError {
+    Superseded { owner_name: Option<String> },
+    Db(anyhow::Error),
+}
+
+impl From<anyhow::Error> for AfterPlayError {
+    fn from(err: anyhow::Error) -> Self {
+        Self::Db(err)
+    }
+}
+
+/// Who a play takes the lease as: the TV it speaks for (under its room name), else the caller.
+fn play_owner(state: &BrainState, principal: &Principal, tv: Option<&str>) -> LeaseOwner {
+    let mut owner = principal.owner();
+    if let Some(tv) = tv {
+        owner.device = Some(tv.to_owned());
+        if let Some(name) = state
+            .hub
+            .device(tv)
+            .map(|d| d.name)
+            .filter(|n| !n.is_empty())
+        {
+            owner.name = name;
+        }
+    }
+    owner
+}
+
+/// What a source switch or its rollback may take the lease from (`PlayStarted::strict_expected`).
+fn strict_expectation(
+    play: &PlayStarted<'_>,
+    expected: &str,
+    owner: &LeaseOwner,
+) -> velvet_db::LeaseExpectation {
+    velvet_db::LeaseExpectation {
+        playback_id: Some(expected.to_owned()),
+        exact_owner: owner.device.clone(),
+        playing: Some(expected.to_owned()),
+        switch_seq: play.switch_seq,
+        ..Default::default()
+    }
+}
+
+/// What an outage recovery may take the lease from: any lease this TV holds, or the one it names.
+/// `None` when another screen has it.
+fn recovery_expectation(
+    play: &PlayStarted<'_>,
+    expected: &str,
+    tv: Option<&str>,
+    current: Option<&Playhead>,
+) -> Option<velvet_db::LeaseExpectation> {
+    let Some(current) = current else {
+        return Some(velvet_db::LeaseExpectation {
+            playback_id: Some(expected.to_owned()),
+            switch_seq: play.switch_seq,
+            ..Default::default()
+        });
+    };
+    let same_tv = tv.is_some() && current.owner_device.as_deref() == tv;
+    (current.playback_id == expected || same_tv).then(|| velvet_db::LeaseExpectation {
+        playback_id: Some(current.playback_id.clone()),
+        epoch: Some(current.epoch),
+        playing: Some(expected.to_owned()),
+        switch_seq: play.switch_seq,
+        ..Default::default()
+    })
+}
+
+/// Cheap pre-resolve guard for automatic recovery plays so a superseded TV spends
+/// zero debrid or addon quota when another screen already took over the unit.
+pub(crate) async fn check_recovery_playhead(
+    state: &Arc<BrainState>,
+    principal: &Principal,
+    play: &PlayStarted<'_>,
+) -> Result<(), AfterPlayError> {
+    let Some(expected) = play
+        .expected_playback_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+    let Some(media_id) = play.media_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    let tv = speaking_tv(principal, play.claimed_device);
+    let viewer = if crate::profiles::current_device().is_some() {
+        let id = velvet_db::viewer::current();
+        (id != velvet_proto::profiles::GUEST).then_some(id)
+    } else {
+        tv_viewer(state, tv.as_deref())
+    };
+    let Some(viewer) = viewer else {
+        return Ok(());
+    };
+    let key = state
+        .db
+        .playhead_key(&viewer, media_id, play.season, play.episode);
+    let current = state.db.playhead(&key).await?;
+    let expectation = if play.strict_expected {
+        let owner = play_owner(state, principal, tv.as_deref());
+        Some(strict_expectation(play, expected, &owner))
+    } else {
+        recovery_expectation(play, expected, tv.as_deref(), current.as_ref())
+    };
+    let seq = current.as_ref().and_then(|cur| state.db.switch_seq(cur));
+    if expectation.is_some_and(|expect| expect.holds(current.as_ref(), seq)) {
+        Ok(())
+    } else {
+        Err(AfterPlayError::Superseded {
+            owner_name: current.map(|cur| cur.owner_name),
+        })
+    }
 }
 
 fn legacy_unit(peer: IpAddr, media: &str, season: Option<u16>, episode: Option<u16>) -> String {
@@ -292,7 +435,7 @@ pub(crate) async fn guard_guest_switch(
     } else {
         // During Catch the TV's play is retired. Look it up by unit so
         // Undo cannot bypass the switch by restoring its original ID.
-        PlayheadKey::for_media(
+        state.db.playhead_key(
             HOUSEHOLD_VIEWER,
             &playing.media_id,
             playing.season,
@@ -315,7 +458,7 @@ pub(crate) async fn observe_tv_start(
 ) -> anyhow::Result<()> {
     let now = start.playing;
     let tv = &start.device;
-    let unit = PlayheadKey::for_media(
+    let unit = state.db.playhead_key(
         start.viewer.as_deref().unwrap_or(velvet_db::viewer::GUEST),
         &now.media_id,
         now.season,
@@ -407,7 +550,7 @@ pub(crate) async fn after_play(
     state: &Arc<BrainState>,
     principal: &Principal,
     play: PlayStarted<'_>,
-) -> anyhow::Result<String> {
+) -> std::result::Result<String, AfterPlayError> {
     let playback_id = play
         .attempt_id
         .clone()
@@ -419,6 +562,80 @@ pub(crate) async fn after_play(
     } else {
         tv_viewer(state, tv.as_deref())
     };
+    // For automatic recovery plays (`expected_playback_id`), acquire the fenced
+    // playhead BEFORE mutating attempt/watch state so a superseded recovery
+    // leaves zero stale bindings or reservations behind.
+    let expected_recovery = play
+        .expected_playback_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut recovery_acquired = false;
+    if let Some(expected) = expected_recovery
+        && let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty())
+        && let Some(viewer_id) = viewer.as_deref()
+    {
+        let key = state
+            .db
+            .playhead_key(viewer_id, media_id, play.season, play.episode);
+        let owner = play_owner(state, principal, tv.as_deref());
+        let expectation = if play.strict_expected {
+            // The transaction decides: the lease can still move between here and there.
+            strict_expectation(&play, expected, &owner)
+        } else {
+            let current = state.db.playhead(&key).await?;
+            match recovery_expectation(&play, expected, tv.as_deref(), current.as_ref()) {
+                Some(expectation) => expectation,
+                None => {
+                    state.preflight.debrid_routes.release_failed_attempt_for(
+                        &playback_id,
+                        principal.enrolled().then_some(principal.id.as_str()),
+                    );
+                    return Err(AfterPlayError::Superseded {
+                        owner_name: current.map(|cur| cur.owner_name),
+                    });
+                }
+            }
+        };
+        match state
+            .db
+            .acquire_playhead_expecting(&key, &owner, &playback_id, None, Some(&expectation))
+            .await
+        {
+            Ok(Some(acquired)) => {
+                supersede_previous(state, &acquired);
+                if acquired.moved {
+                    broadcast_moved(
+                        state,
+                        media_id,
+                        &acquired.playhead,
+                        acquired.previous.as_ref(),
+                    );
+                }
+                recovery_acquired = true;
+            }
+            Ok(None) => {
+                state.preflight.debrid_routes.release_failed_attempt_for(
+                    &playback_id,
+                    principal.enrolled().then_some(principal.id.as_str()),
+                );
+                let owner_name = state
+                    .db
+                    .playhead(&key)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|p| p.owner_name);
+                return Err(AfterPlayError::Superseded { owner_name });
+            }
+            Err(err) => {
+                state.preflight.debrid_routes.release_failed_attempt_for(
+                    &playback_id,
+                    principal.enrolled().then_some(principal.id.as_str()),
+                );
+                return Err(AfterPlayError::Db(err));
+            }
+        }
+    }
     // A direct stream can outlive the Brain. Also protect TVs that drop
     // both IDs, without persisting anything derived from the title.
     if viewer.is_none() {
@@ -435,7 +652,9 @@ pub(crate) async fn after_play(
             // even if a Catch temporarily displaced it. Mute those IDs
             // alongside this start before returning a playable link.
             let unit =
-                PlayheadKey::for_media(velvet_db::viewer::GUEST, media, play.season, play.episode);
+                state
+                    .db
+                    .playhead_key(velvet_db::viewer::GUEST, media, play.season, play.episode);
             state
                 .db
                 .guard_guest_unit(
@@ -460,7 +679,7 @@ pub(crate) async fn after_play(
                 &playback_id,
                 principal.enrolled().then_some(principal.id.as_str()),
             );
-            return Err(error);
+            return Err(AfterPlayError::Db(error));
         }
     }
     if play.attempt_id.is_some() {
@@ -506,40 +725,95 @@ pub(crate) async fn after_play(
             .unwrap_or_else(|| velvet_proto::profiles::GUEST.into());
         state.watch.remember_source(record);
     }
+    let unit = viewer.as_deref().and_then(|viewer| {
+        let media = play.media_id.map(str::trim).filter(|m| !m.is_empty())?;
+        Some(
+            state
+                .db
+                .playhead_key(viewer, media, play.season, play.episode),
+        )
+    });
+    match &tv {
+        Some(device) => state.watch.speech.begin_on(&playback_id, device, unit),
+        None => state.watch.speech.begin(&playback_id),
+    }
+    if recovery_acquired {
+        return Ok(playback_id);
+    }
     let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
         return Ok(playback_id);
     };
     let Some(viewer) = viewer else {
         return Ok(playback_id);
     };
-    let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
-    let mut owner = principal.owner();
-    if let Some(tv) = &tv {
-        owner.device = Some(tv.clone());
-        if let Some(name) = state
-            .hub
-            .device(tv)
-            .map(|d| d.name)
-            .filter(|n| !n.is_empty())
-        {
-            owner.name = name;
-        }
-    }
+    let key = state
+        .db
+        .playhead_key(&viewer, media_id, play.season, play.episode);
+    let owner = play_owner(state, principal, tv.as_deref());
     match state
         .db
         .acquire_playhead(&key, &owner, &playback_id, None)
         .await
     {
-        Ok(acquired) if acquired.moved => broadcast_moved(
-            state,
-            media_id,
-            &acquired.playhead,
-            acquired.previous.as_ref(),
-        ),
-        Ok(_) => {}
+        Ok(acquired) => {
+            supersede_previous(state, &acquired);
+            if acquired.moved {
+                broadcast_moved(
+                    state,
+                    media_id,
+                    &acquired.playhead,
+                    acquired.previous.as_ref(),
+                );
+            }
+        }
         Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
     }
     Ok(playback_id)
+}
+
+/// The play that held the unit has lost it, and with it the right to be sampled.
+fn supersede_previous(state: &BrainState, acquired: &velvet_db::Acquired) {
+    if let Some(previous) = &acquired.previous {
+        state
+            .watch
+            .speech
+            .supersede(&previous.playback_id, &acquired.playhead.playback_id);
+    }
+}
+
+/// A source switch was dropped before its source started. The TV never stopped playing what it
+/// had, so that play takes the unit back (see `restore_abandoned_switch`).
+pub(crate) async fn abandon_switch(
+    state: &BrainState,
+    principal: &Principal,
+    claimed_device: Option<&str>,
+    abandoned: &str,
+) -> anyhow::Result<()> {
+    let abandoned = abandoned.trim();
+    let room = crate::profiles::current_device();
+    let tv = speaking_tv(principal, claimed_device.or(room.as_deref()));
+    if let Some(device) = play_owner(state, principal, tv.as_deref()).device
+        && !abandoned.is_empty()
+        && abandoned.len() <= 64
+    {
+        let restored = state
+            .db
+            .restore_abandoned_switch(abandoned, &device)
+            .await?
+            .map(|lease| lease.playback_id);
+        let mine = |id: &str| {
+            let source = state.watch.source(id);
+            source.filter(|s| s.owner_device.as_deref() == Some(&device))
+        };
+        // A Guest's switch has no lease to give back, but its screen still says whose it was.
+        if restored.is_some() || mine(abandoned).is_some() {
+            let guest =
+                |id: &str| mine(id).is_some_and(|s| s.viewer == velvet_proto::profiles::GUEST);
+            let speech = &state.watch.speech;
+            speech.abandon(abandoned, restored.as_deref(), guest);
+        }
+    }
+    Ok(())
 }
 
 /// `POST /api/v1/progress` body: the legacy report plus optional fence fields.
@@ -790,11 +1064,22 @@ async fn resolve_report_viewer(
     {
         return Ok(stale());
     }
-    if unleased
-        && let Some(id) = pid
-        && state.db.playback_retired(id).await.map_err(unavailable)?
-    {
-        return Ok(Ignore("superseded"));
+    if unleased && let Some(id) = pid {
+        let writer = play_owner(state, principal, tv.as_deref());
+        match state
+            .db
+            .retired_play(id, &viewer, &writer, chrono::Utc::now())
+            .await
+            .map_err(unavailable)?
+        {
+            // Reclaimable: the switch away from this play never reported, so the write
+            // transaction gives the unit back to it.
+            RetiredPlay::No | RetiredPlay::Reclaimable => {}
+            // The TV is switching away from this play, and the new source has not reported:
+            // the unit is still this screen's, so the report is late and the TV must not yield.
+            RetiredPlay::Switching => return Ok(Ignore("stale")),
+            RetiredPlay::Superseded => return Ok(Ignore("superseded")),
+        }
     }
     Ok(Save(viewer))
 }
@@ -865,7 +1150,7 @@ async fn legacy_fence(
                     .playback_id
                     .as_deref()
                     .is_some_and(|id| !id.is_empty() && id != playback_id)
-                && PlayheadKey::for_media(
+                && state.db.playhead_key(
                     HOUSEHOLD_VIEWER,
                     &playing.media_id,
                     playing.season,
@@ -925,9 +1210,21 @@ pub(crate) async fn progress(
         .as_deref()
         .map(str::trim)
         .filter(|p| !p.is_empty());
-    let unit = playback_id
-        .is_none()
-        .then(|| PlayheadKey::of_progress(HOUSEHOLD_VIEWER, &progress));
+    // A screen's word that its own play ended is final whatever becomes of the progress in it
+    // (a Guest's is never applied).
+    if report.playback_stopped
+        && let Some(id) = playback_id
+        && let Some(tv) = speaking_tv(&principal, report.device_id.as_deref())
+        && let Some(source) = state.watch.source(id)
+        && source.owner_device == Some(tv)
+    {
+        state.watch.speech.stop(id);
+    }
+    let unit = playback_id.is_none().then(|| {
+        state
+            .db
+            .unit_key(&PlayheadKey::of_progress(HOUSEHOLD_VIEWER, &progress))
+    });
     // Capture Guest before any asynchronous route cleanup. Even an
     // ignored stop must release its stream reservation below.
     let direct_guest = if let Some(unit) = &unit {
@@ -1061,6 +1358,11 @@ pub(crate) async fn progress(
         None => (None, false),
     };
     let probe_playback = report.playback_id;
+    // Played from an IMDb-only card. The checks above match a play by the id
+    // it started under; what is stored and announced is the title's own.
+    if let Some(id) = crate::imdb::known_media_id(&state, &progress.media_id).await {
+        progress.media_id = id;
+    }
     let target = crate::series::progress_series_season(&progress);
     // An unscoped report still has to pass the Guest check in the write
     // transaction. Don't persist a show-specific air ledger on rejection.
@@ -1080,6 +1382,7 @@ pub(crate) async fn progress(
         timer_bookmark_secs: report
             .timer_bookmark_secs
             .filter(|t| t.is_finite() && *t >= 0.0),
+        stopped: report.playback_stopped,
         received_at: chrono::Utc::now(),
     };
     let outcome =
@@ -1117,6 +1420,10 @@ pub(crate) async fn progress(
                 }
                 if report.playback_stopped {
                     state.watch.release_direct_playback(id);
+                } else {
+                    let sequenced = report.event_seq.is_some();
+                    let unit = playhead.as_ref().map(|lease| state.db.unit_key(&lease.key));
+                    state.watch.speech.continued(id, sequenced, unit.as_ref());
                 }
                 if report.playback_stopped || progress.position_secs > 0.0 {
                     state
@@ -1205,8 +1512,7 @@ fn tv_still_on(state: &BrainState, tv: &str, meta: &crate::watch::SessionMeta) -
     match (np.playback_id.as_deref(), meta.from_playback_id.as_deref()) {
         (Some(now), Some(caught)) => now == caught,
         _ => {
-            velvet_db::canonical_history_key(&np.media_id)
-                == velvet_db::canonical_history_key(&meta.media_id)
+            state.db.title_key(&np.media_id) == state.db.title_key(&meta.media_id)
                 && (np.season.is_none() || np.season == meta.season)
                 && (np.episode.is_none() || np.episode == meta.episode)
         }
@@ -1249,7 +1555,7 @@ pub(crate) async fn claim_for_session(
             Some(_) => match state.db.playhead_by_playback(&session.playback_id).await {
                 Ok(Some(current)) => Ok(lease_state(&current)),
                 Ok(None) => {
-                    let key = PlayheadKey::for_media(
+                    let key = state.db.playhead_key(
                         viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER),
                         &meta.media_id,
                         meta.season,
@@ -1271,7 +1577,9 @@ pub(crate) async fn claim_for_session(
     }
     let lease = match viewer {
         Some(viewer) => {
-            let key = PlayheadKey::for_media(&viewer, &meta.media_id, meta.season, meta.episode);
+            let key = state
+                .db
+                .playhead_key(&viewer, &meta.media_id, meta.season, meta.episode);
             // Conditional on the lease the catch was planned against: a TV that restarted
             // (or another screen that took the unit) since keeps it — `409 superseded`, no
             // write, no broadcast, no pause.
@@ -1286,6 +1594,9 @@ pub(crate) async fn claim_for_session(
                 )
                 .await
                 .map_err(|err| Box::new(internal(err)))?;
+            if let Some(acquired) = &acquired {
+                supersede_previous(state, acquired);
+            }
             let Some(acquired) = acquired else {
                 let owner = state
                     .db
@@ -1413,7 +1724,7 @@ pub(crate) async fn session_subtitles(
     .await
 }
 
-/// Shared external/local-sidecar subtitle search + Cue-Clock lease for any server-owned `SourceRecord`.
+/// Shared external/local-sidecar subtitle search for any server-owned `SourceRecord`.
 pub(crate) async fn source_subtitles(
     state: &Arc<BrainState>,
     source: &SourceRecord,
@@ -1471,6 +1782,8 @@ pub(crate) async fn source_subtitles(
         .and_then(crate::subtitles::normalize_lang_code)
         .unwrap_or_else(|| "en".into());
     let request = velvet_proto::SubtitleSearchRequest {
+        playback_id: None,
+        audio_index: None,
         kind,
         imdb_id: imdb,
         tmdb_id: tmdb,
@@ -1481,29 +1794,10 @@ pub(crate) async fn source_subtitles(
         info_hash: source.info_hash.clone(),
         file_idx: None,
     };
-    let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
+    let Ok(response) = state.search_subtitles_for_peer(request, peer).await else {
         return None;
     };
-    // Subtitle sync reads the stream by its URL: only a source that has one
-    // or is the brain's own file gets a lease.
-    if peer.is_some()
-        && source.addon_relay().is_none()
-        && let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
-        && source.demuxer() == "matroska"
-    {
-        if let Some(http) = source.http() {
-            state.subsync.remember_stream(
-                &crate::preflight::normalize_hash(hash),
-                key,
-                peer,
-                http.url,
-                http.headers,
-            );
-        }
-        state
-            .lease_subtitle_sync(&request, &mut response.subtitles, peer)
-            .await;
-    }
+    // Issue async timing only after track ids and the selected audio are known.
     Some(response.subtitles)
 }
 
@@ -1602,6 +1896,9 @@ mod tests {
                 claimed_device: Some("fire"),
                 attempt_id: None,
                 source: None,
+                expected_playback_id: None,
+                strict_expected: false,
+                switch_seq: None,
             },
         )
         .await

@@ -1960,22 +1960,44 @@ pub(crate) async fn exact_playback(
         Priority::Interactive
     };
     let acquire_permit = |cost: f64| async move {
-        budget
+        let check_cooldown = || {
+            if let Some(wait) = budget.cooldown(provider) {
+                return Err(crate::http::provider_error(
+                    state,
+                    provider,
+                    &velvet_plugins::DebridFailure::RateLimited {
+                        retry_after: Some(Duration::from_secs(
+                            wait.as_millis().div_ceil(1000) as u64
+                        )),
+                    },
+                    Default::default(),
+                ));
+            }
+            Ok(())
+        };
+        check_cooldown()?;
+        let permit = budget
             .acquire(
                 &[provider],
                 priority,
                 cost,
                 Instant::now() + Duration::from_millis(500),
             )
-            .await
-            .map_err(|_| {
-                coded_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "PIN_PROVIDER_BUSY",
-                    "provider resolution budget unavailable",
-                    None,
-                )
-            })
+            .await;
+        if let Err(err) = check_cooldown() {
+            if let Ok(p) = permit {
+                p.settle(0.);
+            }
+            return Err(err);
+        }
+        permit.map_err(|_| {
+            coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "PIN_PROVIDER_BUSY",
+                "provider resolution budget unavailable",
+                None,
+            )
+        })
     };
     let mut permit =
         acquire_permit(f64::from(plugins.resolve_allowance(provider)) + f64::from(inspect)).await?;
@@ -1983,15 +2005,30 @@ pub(crate) async fn exact_playback(
     if inspect {
         let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
         spent += f64::from(meter.requests);
-        if meter.rate_limited {
+        let typed = match &inventory {
+            Err(velvet_plugins::DebridFailure::RateLimited { retry_after }) => Some(*retry_after),
+            _ => None,
+        };
+        if meter.rate_limited || typed.is_some() {
             budget.penalize(
                 provider,
-                meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                meter
+                    .retry_after
+                    .or(typed.flatten())
+                    .unwrap_or(Duration::from_secs(30)),
             );
         }
         if meter.monthly_limit {
             permit.settle(spent);
             return Err(crate::http::torbox_monthly_limit());
+        }
+        if let Err(err) = &inventory
+            && (meter.rate_limited
+                || typed.is_some()
+                || matches!(err, velvet_plugins::DebridFailure::AuthFailed))
+        {
+            permit.settle(spent);
+            return Err(crate::http::provider_error(state, provider, err, meter));
         }
         let verified = inventory.ok().is_some_and(|inventory| {
             let mut files = inventory
@@ -2056,7 +2093,16 @@ pub(crate) async fn exact_playback(
             *rate_limited = true;
             budget.penalize(
                 provider,
-                outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                outcome
+                    .meter
+                    .retry_after
+                    .or(match &outcome.result {
+                        Err(velvet_plugins::DebridFailure::RateLimited { retry_after }) => {
+                            *retry_after
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Duration::from_secs(30)),
             );
         }
         if outcome.meter.monthly_limit {
@@ -2176,15 +2222,16 @@ pub(crate) async fn exact_playback(
                 "This print has changed. Choose a source again.",
                 None,
             )
-        } else if rate_limited {
-            coded_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PIN_PROVIDER_BUSY",
-                "The provider is busy. Try again shortly.",
-                None,
-            )
         } else {
-            upstream_error("provider could not resolve the selected file")
+            let failure = crate::http::provider_error(state, provider, &err, outcome.meter);
+            tracing::warn!(
+                provider = crate::provider_health::public_id(provider),
+                operation = "resolve_exact",
+                status = failure.status().as_u16(),
+                cause = crate::provider_health::failure_reason(outcome.meter, Some(&err)),
+                "bound source failed"
+            );
+            failure
         }
     })?;
     Ok((file, cleanup))
@@ -3740,6 +3787,40 @@ mod tests {
             "file":{"file_idx":0,"file_path":"Pack/E01.mkv","byte_length":500,"confidence":1.0,"state":"verified"},
             "unit":{"unit_kind":"episode","unit":1}
         })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn exact_playback_reports_cooldown_installed_during_permit_wait() {
+        let (_dir, state) = crate::season::radar::tests::brain().await;
+        tokio::time::pause();
+        let hit = fixture_hit();
+        let budget = &state.preflight.budget;
+        let provider = hit.pin.spec.provider_id.as_str();
+        let held = budget
+            .acquire(
+                &[provider],
+                Priority::Interactive,
+                budget.config().burst,
+                Instant::now(),
+            )
+            .await
+            .unwrap();
+        let mut play = std::pin::pin!(exact_playback(&state, &hit, ExactMode::Resume));
+        assert!(futures::poll!(&mut play).is_pending());
+        budget.penalize(provider, Duration::from_secs(30));
+        held.settle(0.);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        let Err(err) = play.await else {
+            panic!("expected cooldown")
+        };
+        let response = err.into_response();
+        assert_eq!(response.headers()[header::RETRY_AFTER], "30");
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["code"], "PROVIDER_RATE_LIMITED");
+        assert_eq!(json["retry_after"], 30);
     }
 
     struct MockResolver {

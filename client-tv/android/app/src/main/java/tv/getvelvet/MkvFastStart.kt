@@ -2,7 +2,10 @@
 
 package tv.getvelvet
 
+import android.util.Log
+import android.util.SparseArray
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.LoadControl
@@ -11,6 +14,7 @@ import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.TrackGroupArray
 import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.Extractor
 import androidx.media3.extractor.ExtractorInput
 import androidx.media3.extractor.ExtractorOutput
@@ -574,17 +578,236 @@ internal object MkvEbmlParser {
 }
 
 /**
- * Wraps [MatroskaExtractor] with `FLAG_DISABLE_SEEK_FOR_CUES` and substitutes a
+ * [MatroskaExtractor] that never waits indefinitely for an `A_DTS` track's first sample.
+ *
+ * Media3 1.9+ withholds an `A_DTS` track's format, and `endTracks()` for the whole file, until that
+ * track's first sample shows whether it is DTS-HD. An empty or late secondary track would therefore
+ * fail preparation at end of input, or buffer every other track without limit until it turned up.
+ *
+ * Once the analysis window closes, or the input ends, tracks still waiting are declared as core DTS.
+ * Analysis stays armed: a late track that turns out to be DTS-HD upgrades its format on its first
+ * sample. `A_DTS/EXPRESS` tracks need no analysis and are declared as DTS Express up front.
+ */
+internal class BoundedDtsMatroskaExtractor(
+    subtitleParserFactory: SubtitleParser.Factory,
+    flags: Int = 0,
+    allowDolbyVision: () -> Boolean = { true },
+) : Extractor {
+    private val delegate = DtsTrackingMatroskaExtractor(subtitleParserFactory, flags, allowDolbyVision)
+    private var output: ExtractorOutput? = null
+    private var tracksEnded = false
+
+    @Throws(IOException::class)
+    override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
+
+    override fun init(output: ExtractorOutput) {
+        this.output = output
+        delegate.init(object : ExtractorOutput {
+            override fun track(id: Int, type: Int): TrackOutput = output.track(id, type)
+
+            // The delegate calls this again once every track it was waiting for has arrived.
+            override fun endTracks() = endTracksOnce()
+
+            override fun seekMap(seekMap: SeekMap) = output.seekMap(seekMap)
+        })
+    }
+
+    @Throws(IOException::class)
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        val result = delegate.read(input, seekPosition)
+        if (!tracksEnded && delegate.isWaitingForDts()) {
+            // RESULT_SEEK is the Cues detour, where the position says nothing about media read.
+            val windowClosed = result == Extractor.RESULT_END_OF_INPUT ||
+                (result == Extractor.RESULT_CONTINUE && delegate.isPastAnalysisWindow(input.position))
+            if (windowClosed) {
+                delegate.outputWaitingFormats()
+                endTracksOnce()
+            }
+        }
+        return result
+    }
+
+    override fun seek(position: Long, timeUs: Long) = delegate.seek(position, timeUs)
+
+    override fun release() = delegate.release()
+
+    private fun endTracksOnce() {
+        if (tracksEnded) return
+        tracksEnded = true
+        output?.endTracks()
+    }
+
+    private class DtsTrackingMatroskaExtractor(
+        subtitleParserFactory: SubtitleParser.Factory,
+        flags: Int,
+        private val allowDolbyVision: () -> Boolean,
+    ) : MatroskaExtractor(subtitleParserFactory, flags) {
+        // Keyed by track number, so re-parsing the header after a load retry replaces entries.
+        private val dtsTracks = SparseArray<Track>()
+        private var timecodeScaleNs = DEFAULT_TIMECODE_SCALE_NS
+        private var firstClusterPosition = C.INDEX_UNSET.toLong()
+        private var firstClusterTimecode = C.TIME_UNSET
+        private var latestClusterTimecode = C.TIME_UNSET
+
+        // Media3 keeps the current track's BlockAddIDType private, so mirror it.
+        private var blockAddIdType = 0L
+        private var hasTruncatedDoviRecord = false
+
+        fun isWaitingForDts(): Boolean =
+            (0 until dtsTracks.size()).any { dtsTracks.valueAt(it).waitingForDtsAnalysis }
+
+        fun isPastAnalysisWindow(position: Long): Boolean {
+            if (firstClusterPosition == C.INDEX_UNSET.toLong()) return false
+            if (position - firstClusterPosition >= DTS_ANALYSIS_MAX_BYTES) return true
+            if (firstClusterTimecode == C.TIME_UNSET) return false
+            val clusterSpanUs = (latestClusterTimecode - firstClusterTimecode) * timecodeScaleNs / 1_000L
+            return clusterSpanUs >= DTS_ANALYSIS_MAX_CLUSTER_SPAN_US
+        }
+
+        fun outputWaitingFormats() {
+            for (i in 0 until dtsTracks.size()) {
+                val track = dtsTracks.valueAt(i)
+                // Still the provisional AUDIO_DTS format: analysis is what would change it.
+                if (track.waitingForDtsAnalysis) track.output?.format(checkNotNull(track.format))
+            }
+        }
+
+        override fun startMasterElement(id: Int, contentPosition: Long, contentSize: Long) {
+            super.startMasterElement(id, contentPosition, contentSize)
+            if (id == ID_TRACK_ENTRY) {
+                blockAddIdType = 0L
+                hasTruncatedDoviRecord = false
+            }
+            if (id == ID_CLUSTER && firstClusterPosition == C.INDEX_UNSET.toLong()) {
+                firstClusterPosition = contentPosition
+            }
+        }
+
+        override fun integerElement(id: Int, value: Long) {
+            super.integerElement(id, value)
+            when (id) {
+                ID_TIMECODE_SCALE -> timecodeScaleNs = value
+                ID_BLOCK_ADD_ID_TYPE -> blockAddIdType = value
+                ID_CLUSTER_TIMECODE -> {
+                    if (firstClusterTimecode == C.TIME_UNSET) firstClusterTimecode = value
+                    latestClusterTimecode = value
+                }
+            }
+        }
+
+        /**
+         * `DolbyVisionConfig.parse` reads four bytes unconditionally, so storing a shorter
+         * `dvcC`/`dvvC` would abort extraction of the whole file. Skip it instead.
+         */
+        override fun handleBlockAddIDExtraData(track: Track, input: ExtractorInput, contentSize: Int) {
+            val isDoviRecord = blockAddIdType == BLOCK_ADD_ID_TYPE_DVCC || blockAddIdType == BLOCK_ADD_ID_TYPE_DVVC
+            if (isDoviRecord && contentSize < MIN_DOVI_RECORD_BYTES) {
+                hasTruncatedDoviRecord = true
+                input.skipFully(contentSize)
+                return
+            }
+            super.handleBlockAddIDExtraData(track, input, contentSize)
+        }
+
+        override fun endMasterElement(id: Int) {
+            val track = if (id == ID_TRACK_ENTRY) getCurrentTrack(id) else null
+            if (track != null) {
+                val suppressed = DolbyVisionCompat.suppressedMkvDoviConfig(
+                    codecId = track.codecId,
+                    doviBytes = track.dolbyVisionConfigBytes,
+                    allowDolbyVision = allowDolbyVision(),
+                )
+                if (suppressed != null) {
+                    // dolbyVisionConfigBytes is @MonotonicNonNull in Media3; 4 zero bytes parses as
+                    // profile 0, causing DolbyVisionConfig.parse() to return null and keep stock HEVC.
+                    track.dolbyVisionConfigBytes = SUPPRESSED_DOVI_BYTES
+                    runCatching {
+                        Log.i(
+                            "VelvetVideo",
+                            "Using HEVC base layer for MKV DV profile=${suppressed.profile} compat=${suppressed.blCompatId}",
+                        )
+                    }
+                }
+            }
+            super.endMasterElement(id)
+            if (track != null && hasTruncatedDoviRecord && track.dolbyVisionConfigBytes == null) {
+                // The file says Dolby Vision but not which profile, so an HEVC base layer cannot be
+                // assumed: keep the DV MIME type, which is unsupported whenever DV is off.
+                track.format?.takeIf { MimeTypes.isVideo(it.sampleMimeType) }?.let {
+                    track.format = it.buildUpon()
+                        .setSampleMimeType(MimeTypes.VIDEO_DOLBY_VISION)
+                        .setCodecs(null)
+                        .build()
+                }
+            }
+            if (track == null || !track.waitingForDtsAnalysis) return
+            if (track.codecId == CODEC_ID_DTS_EXPRESS) {
+                // Media3 declares this as core DTS too, but its samples have no core to find.
+                track.format = checkNotNull(track.format).buildUpon()
+                    .setSampleMimeType(MimeTypes.AUDIO_DTS_EXPRESS)
+                    .build()
+                track.waitingForDtsAnalysis = false
+            } else {
+                dtsTracks.put(track.number, track)
+            }
+        }
+    }
+
+    internal companion object {
+        /**
+         * Media read past the first cluster before giving up. Muxers interleave tracks far more
+         * tightly than this, and it stays well under the 40 MiB low-RAM buffer cap.
+         */
+        const val DTS_ANALYSIS_MAX_BYTES: Long = 8L * 1024 * 1024
+
+        /** The same limit in media time, so low-bitrate files don't download 8 MiB to start. */
+        const val DTS_ANALYSIS_MAX_CLUSTER_SPAN_US: Long = 3_000_000L
+
+        private const val DEFAULT_TIMECODE_SCALE_NS = 1_000_000L
+        private const val ID_TIMECODE_SCALE = 0x2AD7B1
+        private const val ID_CLUSTER = 0x1F43B675
+        private const val ID_CLUSTER_TIMECODE = 0xE7
+        private const val ID_TRACK_ENTRY = 0xAE
+        private const val ID_BLOCK_ADD_ID_TYPE = 0x41E7
+        private const val BLOCK_ADD_ID_TYPE_DVCC = 0x64766343L
+        private const val BLOCK_ADD_ID_TYPE_DVVC = 0x64767643L
+        private const val MIN_DOVI_RECORD_BYTES = 4
+        private const val CODEC_ID_DTS_EXPRESS = "A_DTS/EXPRESS"
+        private val SUPPRESSED_DOVI_BYTES = ByteArray(4)
+
+        /** Media3's default extractors, with the Matroska one bounded. */
+        fun createDefaultExtractors(
+            subtitleParserFactory: SubtitleParser.Factory,
+            allowDolbyVision: () -> Boolean = { true },
+        ): Array<Extractor> =
+            DefaultExtractorsFactory()
+                .setSubtitleParserFactory(subtitleParserFactory)
+                .createExtractors()
+                .map {
+                    if (it is MatroskaExtractor) {
+                        BoundedDtsMatroskaExtractor(subtitleParserFactory, allowDolbyVision = allowDolbyVision)
+                    } else {
+                        it
+                    }
+                }
+                .toTypedArray()
+    }
+}
+
+/**
+ * Wraps [BoundedDtsMatroskaExtractor] with `FLAG_DISABLE_SEEK_FOR_CUES` and substitutes a
  * [DeferredCuesSeekMap] (either pre-populated from a VKC2 disk capsule's compact [MkvSeekIndex],
  * or deferred for background post-first-frame Cues hydration on cold `0:00` starts).
  */
 internal class FastStartMatroskaExtractor(
     subtitleParserFactory: SubtitleParser.Factory,
+    allowDolbyVision: () -> Boolean = { true },
     private val createDeferredSeekMap: (durationUs: Long, firstClusterOffset: Long) -> DeferredCuesSeekMap,
 ) : Extractor {
-    private val delegate = MatroskaExtractor(
+    private val delegate = BoundedDtsMatroskaExtractor(
         subtitleParserFactory,
         MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+        allowDolbyVision = allowDolbyVision,
     )
     private var lastReadPosition: Long = 0L
 
@@ -638,9 +861,13 @@ internal class IgnitionLoadControl(
     private val delegate: DefaultLoadControl,
     private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
     private val minRecoveryBufferUs: Long = MIN_RECOVERY_BUFFER_US,
+    private val maxRecoveryBufferBytes: Int = MAX_RECOVERY_BUFFER_BYTES,
 ) : LoadControl {
     @Volatile
     private var firstFrameRendered: Boolean = false
+
+    /** The last period to finish preparing. Playback thread only. */
+    private var preparedPeriodId: MediaSource.MediaPeriodId? = null
 
     fun resetForNewItem() {
         firstFrameRendered = false
@@ -652,6 +879,7 @@ internal class IgnitionLoadControl(
 
     override fun onPrepared(playerId: PlayerId) {
         firstFrameRendered = false
+        preparedPeriodId = null
         delegate.onPrepared(playerId)
     }
 
@@ -660,6 +888,7 @@ internal class IgnitionLoadControl(
         trackGroups: TrackGroupArray,
         trackSelections: Array<out ExoTrackSelection?>,
     ) {
+        preparedPeriodId = parameters.mediaPeriodId
         delegate.onTracksSelected(parameters, trackGroups, trackSelections)
     }
 
@@ -673,7 +902,7 @@ internal class IgnitionLoadControl(
         delegate.onReleased(playerId)
     }
 
-    override fun getAllocator(): Allocator = delegate.allocator
+    override fun getAllocator(playerId: PlayerId): Allocator = delegate.getAllocator(playerId)
 
     override fun getBackBufferDurationUs(playerId: PlayerId): Long = delegate.getBackBufferDurationUs(playerId)
 
@@ -684,17 +913,25 @@ internal class IgnitionLoadControl(
         // Never allow DefaultLoadControl's byte cap (`prioritizeTimeOverSizeThresholds = false`)
         // to starve playback below the rebuffer recovery floor (which would permanently deadlock
         // `STATE_BUFFERING` when `shouldContinueLoading() == false && shouldStartPlayback() == false`).
-        if (parameters.bufferedDurationUs < minRecoveryBufferUs) {
+        // A period still preparing always reports 0 buffered, so there the byte cap must hold.
+        // A selected track with no samples also reports 0, for the whole file, so the override has a
+        // hard cap of its own. That can't bring the deadlock back: once its byte cap is reached,
+        // DefaultLoadControl.shouldStartPlayback() no longer waits for a buffered duration.
+        if (parameters.bufferedDurationUs < minRecoveryBufferUs &&
+            parameters.mediaPeriodId == preparedPeriodId &&
+            delegate.getAllocator(parameters.playerId).totalBytesAllocated < maxRecoveryBufferBytes
+        ) {
             return true
         }
         return delegate.shouldContinueLoading(parameters)
     }
 
     override fun shouldContinuePreloading(
+        playerId: PlayerId,
         timeline: Timeline,
         mediaPeriodId: MediaSource.MediaPeriodId,
         bufferedDurationUs: Long,
-    ): Boolean = delegate.shouldContinuePreloading(timeline, mediaPeriodId, bufferedDurationUs)
+    ): Boolean = delegate.shouldContinuePreloading(playerId, timeline, mediaPeriodId, bufferedDurationUs)
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
         if (!firstFrameRendered && !parameters.rebuffering && parameters.bufferedDurationUs >= initialPlaybackUs) {
@@ -708,10 +945,17 @@ internal class IgnitionLoadControl(
         const val INITIAL_FIRST_FRAME_BUFFER_US: Long = 42_000L
 
         /**
-         * Minimum buffered duration that must always be allowed to load even if the byte cap
-         * (e.g. 40 MiB on 32-bit Fire TV) is reached: strictly above `BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS`
+         * Minimum buffered duration that may load past the byte cap (e.g. 40 MiB on 32-bit Fire TV),
+         * up to [MAX_RECOVERY_BUFFER_BYTES]: strictly above `BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS`
          * (3,000 ms) so rebuffering can never deadlock against the byte cap.
          */
         const val MIN_RECOVERY_BUFFER_US: Long = 5_000_000L
+
+        /**
+         * Hard byte cap on loading below [MIN_RECOVERY_BUFFER_US]. It fits those 5 s at UHD Blu-ray's
+         * 128 Mbps peak. Without it, a selected track with no samples would load the whole file into
+         * memory, since Media3 reports the buffer of the least-buffered selected track.
+         */
+        const val MAX_RECOVERY_BUFFER_BYTES: Int = 80 * 1024 * 1024
     }
 }

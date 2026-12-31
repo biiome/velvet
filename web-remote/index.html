@@ -16,9 +16,10 @@
   <meta name="apple-mobile-web-app-title" content="Velvet">
   <link rel="icon" type="image/svg+xml" href="icons/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
-  <link rel="preload" href="fonts/plus-jakarta-sans-variable.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="preload" href="fonts/fraunces-variable.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="fonts/jetbrains-mono-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/plus-jakarta-sans-regular.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/plus-jakarta-sans-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/fraunces-soft-semibold.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/jetbrains-mono-medium.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
@@ -218,7 +219,21 @@
       <div class="watch" id="watch" data-rotate="0" data-state="idle" hidden>
         <div class="watch-stage" id="watch-stage">
           <video class="watch-video" id="watch-video" playsinline webkit-playsinline preload="auto"></video>
+          <div class="watch-sub-layer" id="watch-sub-layer" aria-hidden="true">
+            <div class="watch-sub-scrim" id="watch-sub-scrim"></div>
+            <div class="watch-sub-band watch-sub-top" id="watch-sub-top"></div>
+            <div class="watch-sub-band watch-sub-bottom" id="watch-sub-bottom"></div>
+          </div>
+          <p class="watch-seek-toast" id="watch-seek-toast" aria-hidden="true" hidden></p>
+          <button type="button" class="watch-skip-pill" id="watch-skip-pill" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-skip-segment"/></svg>
+            <span id="watch-skip-label">Skip intro</span>
+          </button>
           <p class="watch-hold" id="watch-hold" role="status"></p>
+          <button type="button" class="btn-secondary btn-compact watch-retry-btn" id="watch-retry-btn" hidden>
+            <svg class="icon btn-icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+            <span>Retry playback</span>
+          </button>
           <button type="button" class="watch-disc" id="watch-disc" aria-label="Play">
             <svg class="icon"><use href="#i-play" id="watch-disc-icon"/></svg>
           </button>
@@ -235,6 +250,7 @@
               <div class="watch-fs-titles">
                 <p class="watch-fs-title" id="watch-fs-title"></p>
                 <p class="watch-fs-subtitle" id="watch-fs-subtitle"></p>
+                <p class="watch-fs-truth" id="watch-fs-truth"></p>
               </div>
               <button type="button" class="watch-fs-button watch-fs-exit" id="watch-fs-exit" aria-label="Exit full screen">
                 <svg class="icon"><use href="#i-shrink"/></svg>
@@ -248,9 +264,9 @@
               <button type="button" class="watch-fs-button watch-fs-skip" id="watch-fs-forward" aria-label="Forward 15 seconds">+15</button>
             </div>
             <div class="watch-fs-bottom">
+              <p class="watch-fs-times"><span class="watch-fs-time-left" id="watch-fs-pos">0:00</span><span class="watch-fs-time-right"><span id="watch-fs-dur">0:00</span><span class="watch-fs-rem" id="watch-fs-rem"></span></span></p>
               <input type="range" class="scrub watch-fs-scrub" id="watch-fs-scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
               <div class="watch-fs-row">
-                <p class="watch-fs-times"><span id="watch-fs-pos">0:00</span><span class="watch-fs-sep" aria-hidden="true"> / </span><span id="watch-fs-dur">0:00</span></p>
                 <button type="button" class="watch-fs-chip" id="watch-fs-subs" aria-haspopup="dialog" aria-controls="watch-subs-sheet">
                   <svg class="icon"><use href="#i-subs"/></svg><span>Subtitles</span>
                 </button>
@@ -292,6 +308,30 @@
             </div>
             <div class="sheet-body">
               <div class="watch-option-list" id="watch-subs-list" role="radiogroup" aria-labelledby="watch-subs-heading"></div>
+              <section class="watch-sheet-section watch-subs-appearance" id="watch-subs-appearance" aria-labelledby="watch-subs-appearance-heading">
+                <h3 class="watch-sheet-label" id="watch-subs-appearance-heading">Appearance &amp; timing</h3>
+                <div class="watch-sub-pref-row">
+                  <span class="watch-sub-pref-name">Size</span>
+                  <div class="watch-sub-pills" id="watch-sub-size-pills" role="radiogroup" aria-label="Subtitle size"></div>
+                </div>
+                <div class="watch-sub-pref-row">
+                  <span class="watch-sub-pref-name">Style</span>
+                  <div class="watch-sub-pills" id="watch-sub-style-pills" role="radiogroup" aria-label="Subtitle style"></div>
+                </div>
+                <div class="watch-sub-pref-row">
+                  <span class="watch-sub-pref-name">Position</span>
+                  <div class="watch-sub-pills" id="watch-sub-pos-pills" role="radiogroup" aria-label="Subtitle position"></div>
+                </div>
+                <div class="watch-sub-pref-row">
+                  <span class="watch-sub-pref-name">Timing offset</span>
+                  <div class="watch-sub-offset">
+                    <button type="button" class="watch-sub-pill" id="watch-sub-offset-minus" aria-label="Earlier by 0.5 seconds">−0.5s</button>
+                    <span class="watch-sub-offset-val" id="watch-sub-offset-val">0.0s</span>
+                    <button type="button" class="watch-sub-pill" id="watch-sub-offset-plus" aria-label="Later by 0.5 seconds">+0.5s</button>
+                    <button type="button" class="watch-sub-pill" id="watch-sub-offset-reset" hidden>Reset</button>
+                  </div>
+                </div>
+              </section>
               <div class="watch-subs-online" id="watch-subs-online">
                 <button type="button" class="btn-secondary btn-compact" id="watch-subs-search">Find online subtitles</button>
                 <p class="audience-note" id="watch-subs-search-status" role="status" hidden></p>
@@ -446,6 +486,7 @@
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="anime">Anime</button>
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="wrestling" id="browse-section-wrestling" hidden>Wrestling</button>
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="saved" id="browse-section-saved">Saved</button>
+        <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="library" id="browse-section-library" hidden>Library</button>
       </div>
       <div class="chips shelf-groups" id="shelf-groups" role="radiogroup" aria-label="Shelf"></div>
       <div class="tuning-band-wrap" id="shelf-chips-wrap">
@@ -1527,14 +1568,14 @@
         <div class="diag-toolbar">
           <button type="button" class="btn-primary diag-action" id="diag-probe">
             <svg class="icon btn-icon" aria-hidden="true"><use href="#i-refresh"/></svg>
-            <span id="diag-probe-label">Run live provider checks</span>
+            <span id="diag-probe-label" class="diag-probe-full">Run live provider checks</span>
+            <span id="diag-probe-label-short" class="diag-probe-short">Run checks</span>
           </button>
-          <button type="button" class="btn-secondary diag-copy" id="diag-reload">
+          <button type="button" class="btn-secondary diag-reload" id="diag-reload">
             <span>Reload config</span>
           </button>
-          <button type="button" class="btn-secondary diag-copy" id="diag-copy" disabled>
-            <svg class="icon btn-icon" aria-hidden="true"><use href="#i-copy"/></svg>
-            <span>Copy JSON</span>
+          <button type="button" class="btn-secondary diag-copy-icon" id="diag-copy" aria-label="Copy JSON" title="Copy JSON" disabled>
+            <svg class="icon" aria-hidden="true"><use href="#i-copy" id="diag-copy-icon"/></svg>
           </button>
         </div>
         <div class="inline-alert" id="diag-error" role="alert" hidden></div>

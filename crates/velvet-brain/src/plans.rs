@@ -26,7 +26,6 @@ use axum::{Extension, Json, Router};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use velvet_db::PlayheadKey;
 use velvet_db::plans::{CommitDecision, InsertPlan, StoredPlan};
 use velvet_proto::{
     Audience, CommitRequest, CommitResponse, CommitState, ConnectedDeviceSummary, HandoffReason,
@@ -429,12 +428,12 @@ async fn playing_unit(
             return Some((media_id, source.season, source.episode, pid));
         }
         if let Ok(Some(lease)) = state.db.playhead_by_playback(id).await {
-            let media_id = if velvet_db::canonical_history_key(&np.media_id) == lease.key.title_key
-            {
-                np.media_id.clone()
-            } else {
-                media_id_of_title_key(&lease.key.title_key)
-            };
+            let media_id =
+                if state.db.title_key(&np.media_id) == state.db.title_key(&lease.key.title_key) {
+                    np.media_id.clone()
+                } else {
+                    media_id_of_title_key(&lease.key.title_key)
+                };
             return Some((
                 media_id,
                 u16::try_from(lease.key.season_num).ok(),
@@ -922,7 +921,7 @@ async fn build_plan(
             let lease = match &viewer_id {
                 Some(v) => state
                     .db
-                    .playhead(&PlayheadKey::for_media(v, &media_id, season, episode))
+                    .playhead(&state.db.playhead_key(v, &media_id, season, episode))
                     .await
                     .ok()
                     .flatten(),
@@ -1139,7 +1138,7 @@ async fn build_plan(
             let epoch = match &viewer_id {
                 Some(v) => state
                     .db
-                    .playhead(&PlayheadKey::for_media(v, &media_id, season, episode))
+                    .playhead(&state.db.playhead_key(v, &media_id, season, episode))
                     .await
                     .ok()
                     .flatten()
@@ -1378,7 +1377,7 @@ async fn commit_and_dispatch(
         None => false,
     };
     let key = match (&record.viewer_id, &record.media_id) {
-        (Some(viewer), Some(media)) => Some(PlayheadKey::for_media(
+        (Some(viewer), Some(media)) => Some(state.db.playhead_key(
             viewer,
             media,
             record.season,
@@ -1458,10 +1457,13 @@ async fn commit_and_dispatch(
 /// The screen now shows what a play/throw plan sent: the same title (any spelling of it),
 /// and the planned season and episode when the plan named them, playing — or, for a native
 /// anime part planned by franchise and spine season, that part's wire unit.
-fn shows_planned(record: &PlanRecord, now: &velvet_proto::NowPlayingState) -> bool {
+fn shows_planned(
+    db: &velvet_db::VelvetDb,
+    record: &PlanRecord,
+    now: &velvet_proto::NowPlayingState,
+) -> bool {
     let is = |media_id: &str, season: Option<u16>, episode: Option<u16>| {
-        velvet_db::canonical_history_key(&now.media_id)
-            == velvet_db::canonical_history_key(media_id)
+        db.title_key(&now.media_id) == db.title_key(media_id)
             && season.is_none_or(|s| now.season == Some(s))
             && episode.is_none_or(|e| now.episode == Some(e))
     };
@@ -1581,7 +1583,7 @@ async fn dispatch(
                             }
                             None => d.room_rev != before_rev,
                         };
-                        fresh && shows_planned(&record, now)
+                        fresh && shows_planned(&state.db, &record, now)
                     })
                     .await;
             let commit_state = match (sent, confirmed) {
@@ -1782,6 +1784,7 @@ async fn start_catch(
                     .map(|_| velvet_db::LeaseExpectation {
                         playback_id: record.lease_playback_id.clone(),
                         epoch: record.response.preconditions.playhead_epoch,
+                        ..Default::default()
                     }),
                 duration_secs: record.duration_secs.or_else(|| {
                     probed
@@ -1837,7 +1840,7 @@ async fn plan_status(
                             Some(before) => n.playback_id.as_deref().is_some_and(|id| id != before),
                             None => live.room_rev != before_rev,
                         };
-                        fresh && shows_planned(record, n)
+                        fresh && shows_planned(&state.db, record, n)
                     })
                 },
             ),
@@ -1896,8 +1899,12 @@ mod tests {
 
     /// A native anime part planned by franchise and spine season confirms on its wire unit
     /// only: not on the franchise's own first part at the same episode, not paused.
-    #[test]
-    fn shows_planned_accepts_the_mapped_wire_unit_and_nothing_else() {
+    #[tokio::test]
+    async fn shows_planned_accepts_the_mapped_wire_unit_and_nothing_else() {
+        let db = velvet_db::VelvetDb::open(":memory:").await.unwrap();
+        let shows_planned = |record: &PlanRecord, now: &velvet_proto::NowPlayingState| {
+            super::shows_planned(&db, record, now)
+        };
         let mut record: PlanRecord =
             serde_json::from_str(&stored(&PlanRequest::default(), false, 60).plan_json).unwrap();
         record.media_id = Some("al:111".into());

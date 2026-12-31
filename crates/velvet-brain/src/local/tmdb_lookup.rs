@@ -351,7 +351,7 @@ async fn fetch_search(
         .tmdb_get_text_checked(path, &params)
         .await
         .map_err(|err| match err {
-            TmdbFetchError::RateLimited => {
+            TmdbFetchError::RateLimited(_) => {
                 tracing::warn!(
                     entity,
                     "TMDb rate-limited local library lookup; pausing remaining lookups for this scan"

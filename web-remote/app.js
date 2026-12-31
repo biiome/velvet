@@ -64,14 +64,21 @@
     timerStopped: false,
     rotate: 0,
     subId: -1,
+    lastSubId: -1,
+    subOffset: 0,
     subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
+    subtitleClock: null, // timing of the active subtitle for the current soundtrack
+    subOriginal: new Set(), // `sid|id` of subtitles the viewer wants as published
     subAuto: false, // the preferred-language pick already ran for this session (legacy Brain fallback)
     subTrack: null, // single reusable script-owned TextTrack for flicker-free windowed cues
     subState: {
       gen: 0,
       sid: "",
       subId: -1,
-      url: "",
+      url: "", // the timing on screen; `wanted` is the one being loaded
+      wanted: "",
+      request: "",
+      offset: 0,
       progressive: false,
       cuesByKey: new Map(),
       covered: [],
@@ -83,6 +90,11 @@
     audioBusy: false, // an audio switch is on its way to the brain
     hudTimer: 0, // hides the full-screen controls while the picture plays
     fsScrubbing: false,
+    buffering: false,
+    seekToastTimer: 0,
+    lastPointerHudAt: 0,
+    segments: [],
+    skippedSegs: new Set(),
     sending: false,
     busy: false,
     wakeLock: null,
@@ -620,16 +632,18 @@
       else resumeToastTimer();
     });
     let drag = null;
+    // A toast is swiped back the way it came: up from the top edge, down from the bottom one.
+    const exitDirection = () => (parseFloat(getComputedStyle(node).getPropertyValue("--toast-exit")) < 0 ? -1 : 1);
     node.addEventListener("pointerdown", (e) => {
       if (!e.isPrimary || e.button !== 0 || e.target?.closest?.("button")) return;
       pauseToastTimer();
-      drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dy: 0 };
+      drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dir: exitDirection(), dy: 0 };
       node.setPointerCapture?.(e.pointerId);
     });
     node.addEventListener("pointermove", (e) => {
       if (!drag || e.pointerId !== drag.id) return;
-      const raw = e.clientY - drag.y0;
-      drag.dy = raw <= 0 ? raw : 8 * (1 - Math.exp(-raw / 40));
+      const out = (e.clientY - drag.y0) * drag.dir;
+      drag.dy = drag.dir * (out >= 0 ? out : -8 * (1 - Math.exp(out / 40)));
       node.style.transform = `translateY(${drag.dy}px)`;
     });
     const finish = (e, cancelled) => {
@@ -637,12 +651,13 @@
       const g = drag;
       drag = null;
       if (node.hasPointerCapture?.(e.pointerId)) node.releasePointerCapture(e.pointerId);
-      const speed = -g.dy / Math.max(1, e.timeStamp - g.t0);
-      if (!cancelled && (g.dy < -20 || speed > 0.11)) {
+      const out = g.dy * g.dir;
+      const speed = out / Math.max(1, e.timeStamp - g.t0);
+      if (!cancelled && (out > 20 || speed > 0.11)) {
         const swipeGen = toastGen;
         if (!reducedMotion() && typeof node.animate === "function") {
           const anim = node.animate(
-            [{ transform: `translateY(${g.dy}px)`, opacity: 1 }, { transform: `translateY(${g.dy - 24}px)`, opacity: 0 }],
+            [{ transform: `translateY(${g.dy}px)`, opacity: 1 }, { transform: `translateY(${g.dy + 24 * g.dir}px)`, opacity: 0 }],
             { duration: 160, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
           );
           anim.finished.then(() => {
@@ -1158,7 +1173,7 @@
 
   // Only attach a viewer to personal Brain routes. Setup, artwork, provider URLs
   // and an already-issued Watch Here lease must never inherit a new room.
-  const PERSONAL_PATH = /^\/api\/v1\/(?:home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
+  const PERSONAL_PATH = /^\/api\/v1\/(?:system\/status|diagnostics|home|discovery|(?:anime|wrestling)\/discovery|recall|search|feed|history|watched|saved|works|media|series|pins|season-plans|streams\/resolve|playback\/prefs|radar|throw\/resolve|connections)(?:\/|\?|$)/;
   const PARENTAL_TOKEN_PATH = /^\/api\/v1\/(?:profiles|setup|admin|diagnostics|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/(?:audience|profile))?(?:\?|$)/;
   const SETUP_PIN_RETRY_PATH = /^\/api\/v1\/(?:setup|admin|libraries|adapters|plugins|addons|household|pairing|auth)(?:\/|\?|$)|^\/api\/v1\/devices\/[^/?]+(?:\/profile)?(?:\?|$)/;
 
@@ -2180,13 +2195,19 @@
     if (timeDom.disabled !== disabled) {
       scrub.disabled = disabled;
       timeDom.disabled = disabled;
+      const ruler = $("scrub-ruler");
+      if (ruler?.dataset) {
+        if (disabled) ruler.dataset.length = "unknown";
+        else delete ruler.dataset.length;
+      }
     }
     const max = String(Math.max(1, durationSecond));
     if (timeDom.max !== max) {
       scrub.max = max;
       timeDom.max = max;
     }
-    const value = String(second);
+    // Without a length the range is 0 to 1, so the elapsed second would pin the dot to the far end.
+    const value = disabled ? "0" : String(second);
     if (!scrubbing && timeDom.value !== value) {
       scrub.value = value;
     }
@@ -2197,7 +2218,7 @@
       $("scrub-ruler")?.style?.setProperty?.("--fill", fill);
       timeDom.fill = fill;
     }
-    const aria = `${clock(second)} of ${clock(duration)}`;
+    const aria = disabled ? clock(second) : `${clock(second)} of ${clock(duration)}`;
     if (timeDom.aria !== aria) {
       scrub.setAttribute("aria-valuetext", aria);
       timeDom.aria = aria;
@@ -2559,18 +2580,8 @@
     setText($("now-title"), playing.title || "Untitled");
     setText($("now-subtitle"), playing.subtitle || "");
     renderBadges(playing.stream_badge || "");
-    const audioValue = $("audio-track-value");
-    if (audioValue) {
-      const label = (playing.audio_track || "").trim();
-      setText(audioValue, label);
-      audioValue.hidden = !label;
-    }
-    const subValue = $("subtitle-track-value");
-    if (subValue) {
-      const label = (playing.subtitle_track || "").trim();
-      setText(subValue, label);
-      subValue.hidden = !label;
-    }
+    renderTrackChip($("audio-track-value"), playing.audio_track, "Next audio track");
+    renderTrackChip($("subtitle-track-value"), playing.subtitle_track, "Next subtitle track");
     showArtwork(playing.media_id || null);
     swapIcon(playPauseIcon, playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
@@ -2578,6 +2589,17 @@
     renderTimes();
     syncTimesTimer();
     syncModebar();
+  }
+
+  /** The chip has room for the language only ("Hindi"); screen readers get the full track name. */
+  function renderTrackChip(value, track, action) {
+    if (!value) return;
+    const full = (track || "").trim();
+    const short = full.split(" · ")[0].trim() || full;
+    setText(value, short);
+    value.hidden = !short;
+    const button = value.closest?.("button");
+    if (button) setAttr(button, "aria-label", full ? `${action}. Now ${full}` : action);
   }
 
   function renderWatchReady(device, playing) {
@@ -3056,25 +3078,50 @@
    */
   function watchKey(event) {
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-    if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true" && ["m", "ArrowUp", "ArrowDown"].includes(key)) {
+    if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true" && ["ArrowUp", "ArrowDown"].includes(key)) {
       event.preventDefault();
       showHud();
       $("watch-fs-play")?.focus?.();
       return;
     }
+    if (key >= "0" && key <= "9" && watchDuration() > 0) {
+      event.preventDefault();
+      const pct = Number(key) * 10;
+      seekTitle((watchDuration() * pct) / 100);
+      showWatchSeekToast(`${pct}%`);
+      return;
+    }
+    const step = currentSeekStepSecs();
     const local = {
       " ": () => togglePlay(),
       k: () => togglePlay(),
-      ArrowLeft: () => seekBy(-15),
-      ArrowRight: () => seekBy(15),
+      ArrowLeft: () => { seekBy(-step); showWatchSeekToast(`−${step}s`); },
+      j: () => { seekBy(-step); showWatchSeekToast(`−${step}s`); },
+      ArrowRight: () => { seekBy(step); showWatchSeekToast(`+${step}s`); },
+      l: () => { seekBy(step); showWatchSeekToast(`+${step}s`); },
       f: () => { if (fullscreenSupported()) toggleFullscreen(); },
+      c: () => toggleSubtitlesShortcut(),
+      m: () => {
+        if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true") showHud();
+        watchVideo.muted = !watchVideo.muted;
+        showWatchSeekToast(watchVideo.muted ? "Muted" : "Unmuted");
+      },
+      ArrowUp: () => {
+        watchVideo.muted = false;
+        watchVideo.volume = Math.min(1, Math.round(((watchVideo.volume ?? 1) + 0.1) * 10) / 10);
+        showWatchSeekToast(`Volume ${Math.round(watchVideo.volume * 100)}%`);
+      },
+      ArrowDown: () => {
+        watchVideo.volume = Math.max(0, Math.round(((watchVideo.volume ?? 1) - 0.1) * 10) / 10);
+        showWatchSeekToast(`Volume ${Math.round(watchVideo.volume * 100)}%`);
+      },
     }[key];
     if (local) {
       event.preventDefault();
       local();
       return;
     }
-    if (["ArrowUp", "ArrowDown", "Enter", "Backspace", "h", "t"].includes(key)) event.preventDefault();
+    if (["Enter", "Backspace", "h", "t"].includes(key)) event.preventDefault();
   }
 
   /* ---------- Sheets ---------- */
@@ -3082,6 +3129,8 @@
   // The order sheets were shown in, so one already open beneath another can come forward.
   const sheetOrder = new Map();
   let sheetSeq = 0;
+
+  const sheetOpeners = new WeakMap();
 
   function openSheet(dialog) {
     cancelReturnToRemote();
@@ -3095,11 +3144,28 @@
       }
       return;
     }
+    const active = document.activeElement;
+    if (active && active !== document.body && !dialog.contains(active)) {
+      sheetOpeners.set(dialog, active);
+    }
     dialog.showModal();
     sheetOrder.set(dialog, ++sheetSeq);
+    const toastNode = $("toast");
+    if (toastNode?.showPopover && toastNode.matches?.(":popover-open")) {
+      toastNode.hidePopover?.();
+      toastNode.showPopover();
+      toastLayerSeq = sheetSeq;
+    }
   }
 
   for (const dialog of document.querySelectorAll("dialog")) {
+    dialog.addEventListener("close", () => {
+      const opener = sheetOpeners.get(dialog);
+      sheetOpeners.delete(dialog);
+      if (opener && opener.isConnected && typeof opener.focus === "function" && !document.querySelector("dialog[open]")) {
+        opener.focus({ preventScroll: true });
+      }
+    });
     let backdropDown = false;
     dialog.addEventListener("pointerdown", (event) => {
       if (event.target !== dialog) { backdropDown = false; return; }
@@ -3373,8 +3439,23 @@
   }
 
   function tmdbIdOf(mediaId) {
-    const match = /^(?:series|anime|tv|movie):(\d{1,10})$/.exec(mediaId || "");
+    const match = /^(?:series|anime|tv|show|movie):(\d{1,10})$/.exec(mediaId || "");
     return match ? Number(match[1]) : null;
+  }
+
+  /** The `tt…` of a title an addon lists by its IMDb id only (`series:tt0944947`). */
+  function imdbIdOf(mediaId) {
+    return /^(?:series|anime|tv|show|movie):(tt\d{1,12})$/.exec(mediaId || "")?.[1] || null;
+  }
+
+  /** How the brain is asked for a show: by TMDb id, or by the only id its card has. */
+  function showIdOf(mediaId) {
+    return tmdbIdOf(mediaId) || imdbIdOf(mediaId);
+  }
+
+  /** An IMDb-only title goes on under the id the brain found for it; any other keeps its own. */
+  function resolvedMediaId(mediaId, found) {
+    return imdbIdOf(mediaId) && found && !imdbIdOf(found) ? found : mediaId;
   }
 
   function formatEpisodeTag(season, episode) {
@@ -3731,8 +3812,23 @@
   function writeTvLabel(node) {
     const text = `${node.dataset.tvLead || ""}${playLabel(node.dataset.tvPrefix || "Play")}${node.dataset.tvSuffix || ""}`;
     if (node.dataset.tvAria === "true") node.setAttribute("aria-label", text);
-    else setText(node, text);
+    else {
+      setText(node, text);
+      // Too tight for the TV's name: shorten it, so the episode number is never the part that is cut.
+      if (node.dataset.tvFit === "true" && node.scrollWidth > node.clientWidth) setText(node, shortTvLabel(node));
+    }
   }
+
+  /** "Play on Living Room Fire TV · S01 · E04" becomes "Play on TV · S1 E4". */
+  function shortTvLabel(node) {
+    const suffix = (node.dataset.tvSuffix || "").replace(/S0*(\d+) · E0*(\d+)/, "S$1 E$2");
+    return `${node.dataset.tvPrefix || "Play"}${tvName() ? " on TV" : ""}${suffix}`;
+  }
+
+  window.addEventListener("resize", () => {
+    const label = $("title-play-label");
+    if (label.dataset.tvPrefix !== undefined && !label.closest?.("[data-sent]")) writeTvLabel(label);
+  });
 
   let labelledTvId = null;
   let tvLabelChangedAt = -Infinity;
@@ -4484,6 +4580,7 @@
 
   function setPlayCta(target, { prefix = "Play", suffix = "" } = {}) {
     detail.primaryTarget = target;
+    $("title-play-label").dataset.tvFit = "true";
     tvLabel($("title-play-label"), { prefix, suffix });
     tvLabel($("title-play"), { prefix, suffix: `${suffix}: ${detail.title?.title || ""}`, aria: true });
     updatePrintsTarget();
@@ -4541,6 +4638,7 @@
     if (!fresh) return base;
     return {
       ...base,
+      mediaId: resolvedMediaId(base.mediaId, fresh.mediaId),
       title: fresh.title !== "Untitled" ? fresh.title : base.title,
       year: fresh.year ?? base.year,
       poster: fresh.poster || base.poster,
@@ -4640,6 +4738,8 @@
     renderTitleRadar();
     if (!acknowledgedWithServer) loadRadar();
     openSheet(titleSheet);
+    // A closed sheet has no width to measure, so the label is fitted once it is on screen.
+    writeTvLabel($("title-play-label"));
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
     delete body.dataset.scrolled;
@@ -5428,6 +5528,9 @@
         detail.item = item;
         detail.title = mergeTitle(title, item);
         renderTitleHeader(detail.title);
+        if (detail.title.mediaId !== title.mediaId) {
+          setPlayCta({ mediaId: detail.title.mediaId, season: null, episode: null, kind: "movie" }, { suffix: "" });
+        }
       } catch (error) {
         if (gen !== detail.gen || signal.aborted) return;
         if (isContentBlockedError(error)) {
@@ -5442,7 +5545,7 @@
     // numbers by cour, so S02 · E05 would land on the wrong unit there: keep
     // the TMDb seasons view whenever the link pinned an episode.
     const pinnedTmdb = detail.hint.season !== null && (detail.hint.episode !== null || detail.hint.mediaId)
-      && tmdbIdOf(detail.hint.mediaId || title.mediaId) !== null;
+      && showIdOf(detail.hint.mediaId || title.mediaId) !== null;
     if ((title.kind === "anime" || title.workId || detail.hint.workId) && !pinnedTmdb) {
       try {
         const work = await getJson(workDetailPath(), signal);
@@ -5459,23 +5562,23 @@
           return;
         }
         // No AniList spine for this show: legacy TMDb seasons still work.
-        if (!tmdbIdOf(title.mediaId) || detail.hint.workId) {
+        if (!showIdOf(title.mediaId) || detail.hint.workId) {
           showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
           return;
         }
       }
     }
-    const tmdbId = tmdbIdOf(detail.hint.mediaId || title.mediaId);
-    if (!tmdbId) {
+    const showId = showIdOf(detail.hint.mediaId || title.mediaId);
+    if (!showId) {
       setText($("episodes-status"), "");
       $("title-episodes").hidden = true;
       return;
     }
     detail.mode = "series";
     try {
-      const res = await getJson(`/api/v1/series/${tmdbId}`, signal);
+      const res = await getJson(`/api/v1/series/${showId}`, signal);
       if (gen !== detail.gen) return;
-      applySeriesDetail(res, tmdbId);
+      applySeriesDetail(res);
     } catch (error) {
       if (gen !== detail.gen || signal.aborted) return;
       if (isContentBlockedError(error)) {
@@ -5485,7 +5588,12 @@
         toast(msg);
         return;
       }
-      showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
+      showEpisodesError(
+        error?.code === "NO_EPISODE_LIST"
+          ? "No episode list for this show. Add a TMDb key in Setup, then try again."
+          : "Couldn’t load episodes.",
+        () => loadTitleDetail(gen, signal),
+      );
     }
   }
 
@@ -5511,9 +5619,10 @@
     );
   }
 
-  function applySeriesDetail(res, tmdbId) {
+  function applySeriesDetail(res) {
     detail.item = res?.item || null;
     detail.title = mergeTitle(detail.title, res?.item);
+    detail.hint.mediaId = resolvedMediaId(detail.hint.mediaId, cleanString(res?.item?.id));
     renderTitleHeader(detail.title);
     detail.seasons = seasonPillsFromSeries(res);
     const hintSeason = detail.hint.season;
@@ -5531,7 +5640,7 @@
       return;
     }
     const preloaded = active.season === res?.active_season && Array.isArray(res?.episodes) ? res.episodes : null;
-    selectSeason(active.key, { preloaded, tmdbId });
+    selectSeason(active.key, { preloaded });
   }
 
   function matchesHintedWork(part) {
@@ -5603,8 +5712,17 @@
       const checked = pill.dataset.key === detail.seasonKey;
       pill.setAttribute("aria-checked", String(checked));
       pill.tabIndex = checked ? 0 : -1;
-      if (checked && typeof pill.scrollIntoView === "function") pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+      if (checked) revealInRow($("season-pills"), pill);
     }
+  }
+
+  /** Scroll only the row sideways. scrollIntoView also moves the page, which opened titles part-way down. */
+  function revealInRow(row, item) {
+    if (typeof row?.getBoundingClientRect !== "function" || typeof item?.getBoundingClientRect !== "function") return;
+    const box = row.getBoundingClientRect();
+    const at = item.getBoundingClientRect();
+    if (at.left < box.left) row.scrollLeft -= box.left - at.left;
+    else if (at.right > box.right) row.scrollLeft += at.right - box.right;
   }
 
   async function selectSeason(key, { preloaded = null, preloadedUnits = null } = {}) {
@@ -5644,8 +5762,8 @@
       if (detail.mode === "series") {
         let episodes = preloaded;
         if (!episodes) {
-          const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
-          const res = await getJson(`/api/v1/series/${tmdbId}/season/${season.season}`, signal);
+          const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
+          const res = await getJson(`/api/v1/series/${showId}/season/${season.season}`, signal);
           episodes = Array.isArray(res?.episodes) ? res.episodes : [];
         }
         if (!stillCurrent()) return;
@@ -6653,9 +6771,9 @@
     if (!titleSheet.open || gen !== detail.gen || !detail.title || detail.mode === "movie") return;
     try {
       if (detail.mode === "series") {
-        const tmdbId = tmdbIdOf(detail.hint.mediaId || detail.title.mediaId);
-        if (!tmdbId) return;
-        const res = await getJson(`/api/v1/series/${tmdbId}`);
+        const showId = showIdOf(detail.hint.mediaId || detail.title.mediaId);
+        if (!showId) return;
+        const res = await getJson(`/api/v1/series/${showId}`);
         if (gen !== detail.gen || !titleSheet.open) return;
         showSeriesNextUp(res?.next_up);
       } else if (detail.mode === "work") {
@@ -6844,7 +6962,7 @@
     const kind = target.kind === "movie" ? "movie" : native ? "anime" : title.kind;
     const ids = item?.ids && typeof item.ids === "object" && !native
       ? item.ids
-      : { tmdb: native ? null : tmdbIdOf(target.mediaId), imdb: null, trakt: null };
+      : { tmdb: native ? null : tmdbIdOf(target.mediaId), imdb: native ? null : imdbIdOf(target.mediaId), trakt: null };
     const fields = playFields(target);
     // A native spine film resolves as itself: its own title and year (or none),
     // never the parent series' name, year or external ids.
@@ -7422,6 +7540,8 @@
     // Opt-in: reachable only while the household has Wrestling on (see `applyWrestling`).
     wrestling: { trending: "wrestling_this_week", trendingLabel: "This Week", groups: [["promotion", "Promotions"], ["show", "Shows"], ["event", "Events"]] },
     saved: { saved: true },
+    // Conditional: shown only when the viewer has local libraries or enabled media-server adapters.
+    library: { library: true },
   };
 
   /**
@@ -7442,10 +7562,30 @@
     ];
   }
 
-  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false } = {}) {
+  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false, library = null } = {}) {
     const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
+    if (spec.library) {
+      const sort = browse.librarySort === "az" ? "az" : "recent";
+      const makeGroup = (key, label, scope) => ({
+        key,
+        label,
+        chipsLabel: "Sort",
+        chips: [
+          { id: `library:${scope}`, label: "Recently Added" },
+          { id: `library:${scope}:az`, label: "A–Z" },
+        ],
+        defaultChip: sort === "az" ? `library:${scope}:az` : `library:${scope}`,
+      });
+      const sections = Array.isArray(library?.sections) ? library.sections : [];
+      const any = sections.length > 0;
+      const groups = [makeGroup("all", "All", "all")];
+      if (!any || sections.includes("movies")) groups.push(makeGroup("movies", "Movies", "movies"));
+      if (!any || sections.includes("tv")) groups.push(makeGroup("tv", "Series", "tv"));
+      if (!any || sections.includes("anime")) groups.push(makeGroup("anime", "Anime", "anime"));
+      return groups;
+    }
     if (spec.saved) {
       const groups = [
         { key: "all", label: "All", chips: [], feed: "saved_all" },
@@ -7473,8 +7613,12 @@
     const cats = (Array.isArray(categories) ? categories : [])
       .filter((c) => c && c.section === section && cleanString(c.id) && cleanString(c.label));
     const tonight = section === "movies" && cats.some((c) => c.id === TONIGHT_ENDS_BEFORE);
+    const hideLibraryLists = library?.enabled === true;
     const chipsOf = (group) => cats
-      .filter((c) => c.group === group && c.id !== spec.trending && !(tonight && c.id === TONIGHT_ENDS_BEFORE))
+      .filter((c) => c.group === group
+        && c.id !== spec.trending
+        && !(tonight && c.id === TONIGHT_ENDS_BEFORE)
+        && !(hideLibraryLists && c.id.startsWith("library:")))
       .map((c) => ({ id: c.id, label: c.label.trim() }));
     const groups = [];
     if (tonight) {
@@ -7507,9 +7651,13 @@
   const browse = {
     loaded: false,
     section: "movies",
+    userPickedSection: false,
+    library: { enabled: false, libraryOnly: false, sections: [] },
+    librarySort: "recent",
     groupKey: null,
     chipId: null,
     categories: [],
+    anime: [], // the last anime catalog that was answered
     feed: null,
     page: 0,
     hasMore: false,
@@ -7518,7 +7666,15 @@
     savedRemovals: null,
     selection: new Map(), // section -> { groupKey, chipId }
     scrollY: 0,
+    chipsPlace: "", // section, group and chip the chip row is scrolled for
+    loads: 0,
+    settled: 0, // the last of those loads that has been answered
+    warmTimer: 0,
+    warmTries: 0,
   };
+  const ADDON_SHELF_PREFIX = "addoncat:";
+  const ADDON_WARM_RETRY_MS = 2500;
+  const ADDON_WARM_TRIES = 3;
 
   let herePreview = false;
   let hereTabExpanded = false;
@@ -7626,7 +7782,15 @@
       syncBrowseSectionThumb();
       window.scrollTo?.(0, browse.scrollY || 0);
       if (!browse.loaded) loadBrowse();
-      else loadContinue();
+      else {
+        loadContinue();
+        // Shelves can come and go without this page hearing of it: an addon that took long to
+        // answer, or was set up elsewhere. A load that is still under way will tell anyway.
+        if (browse.settled === browse.loads) {
+          browse.warmTries = 0;
+          loadBrowse({ quiet: true, visit: true });
+        }
+      }
     } else window.scrollTo?.(0, 0);
   }
 
@@ -7673,12 +7837,34 @@
     }
   });
 
-  async function loadBrowse() {
+  /**
+   * The brain's shelves changed (an addon or its catalogs, or a manifest that was still loading).
+   * An open Browse swaps its chips in place; otherwise the next visit loads them.
+   */
+  function invalidateBrowseShelves() {
+    clearTimeout(browse.warmTimer);
+    if (!browse.loaded) return;
+    browse.loaded = false;
+    browse.loads++;
+    if (app.dataset.mode === "browse") loadBrowse({ quiet: Boolean(browse.categories.length) });
+  }
+
+  /**
+   * `quiet` refreshes the shelf list only: the open grid stays unless its shelf is gone. A `visit`
+   * just checks what is still good, so no answer changes nothing.
+   */
+  async function loadBrowse({ quiet = false, visit = false } = {}) {
     // Set now so a tab hop can't start a second load; reset below on failure.
     browse.loaded = true;
+    clearTimeout(browse.warmTimer);
+    const load = ++browse.loads;
     const epoch = profiles.epoch;
-    loadContinue();
-    setText($("browse-status"), "Gathering titles…");
+    const before = quiet ? JSON.stringify([browse.categories, browse.library]) : null;
+    if (!quiet) {
+      browse.warmTries = 0;
+      loadContinue();
+      setText($("browse-status"), "Gathering titles…");
+    }
     try {
       const wrestlingGen = wrestling.gen;
       const [main, anime, ring] = await Promise.all([
@@ -7687,21 +7873,57 @@
         // Never asked for while the household has Wrestling off.
         wrestling.enabled ? getJson(WRESTLING_DISCOVERY_PATH).catch(() => null) : null,
       ]);
-      if (epoch !== profiles.epoch) return;
+      if (epoch !== profiles.epoch || load !== browse.loads) return;
+      browse.settled = load;
+      if (quiet && !main) {
+        // Keep what is on screen; the next visit asks again.
+        browse.loaded = visit;
+        return;
+      }
+      if (main?.addon_catalogs_warming === true && browse.warmTries < ADDON_WARM_TRIES) {
+        browse.warmTries++;
+        browse.warmTimer = setTimeout(invalidateBrowseShelves, ADDON_WARM_RETRY_MS);
+      }
+      const animeAnswered = Array.isArray(anime?.categories);
+      if (animeAnswered) browse.anime = anime.categories;
+      // No answer says nothing about the native shelves, so those stay. Which addon shelves
+      // there are is then up to the main catalog alone.
+      const animeShelves = animeAnswered
+        ? browse.anime
+        : browse.anime.filter((c) => !cleanString(c?.id)?.startsWith(ADDON_SHELF_PREFIX));
+      const legacyAnime = Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section === "anime") : [];
       const categories = [
         ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
-        ...(Array.isArray(anime?.categories) ? anime.categories : []),
+        // Without a native anime catalog the legacy anime shelves stay. With one it replaces them,
+        // except an addon's own shelf that it does not list (yet).
+        ...animeShelves,
+        ...(animeShelves.length
+          ? legacyAnime.filter((c) => cleanString(c.id)?.startsWith(ADDON_SHELF_PREFIX) && !animeShelves.some((a) => a?.id === c.id))
+          : legacyAnime),
         // A flag change mid-load already (re)fetched the Wrestling shelves: keep those.
         ...(!wrestling.enabled ? [] : wrestlingGen === wrestling.gen ? wrestlingCategoriesFrom(ring) : browse.categories.filter((c) => c?.section === "wrestling")),
       ];
-      // Anime discovery unavailable: fall back to the legacy catalog's anime shelves.
-      if (!Array.isArray(anime?.categories) && Array.isArray(main?.categories)) {
-        categories.push(...main.categories.filter((c) => c?.section === "anime"));
-      }
       browse.categories = categories;
+      const libRaw = main?.library;
+      const libEnabled = libRaw?.enabled === true;
+      browse.library = {
+        enabled: libEnabled,
+        libraryOnly: libEnabled && libRaw?.library_only === true,
+        sections: libEnabled && Array.isArray(libRaw?.sections) ? libRaw.sections.filter((s) => typeof s === "string") : [],
+      };
+      const libBtn = $("browse-section-library");
+      if (libBtn) libBtn.hidden = !browse.library.enabled;
+      if (!browse.library.enabled && browse.section === "library") {
+        browse.section = "movies";
+      } else if (browse.library.libraryOnly && !browse.userPickedSection) {
+        browse.section = "library";
+      }
     } catch {
-      if (epoch !== profiles.epoch) return;
+      if (epoch !== profiles.epoch || load !== browse.loads) return;
       browse.categories = [];
+      browse.library = { enabled: false, libraryOnly: false, sections: [] };
+      const libBtn = $("browse-section-library");
+      if (libBtn) libBtn.hidden = true;
     }
     if (!browse.categories.length) {
       browse.loaded = false;
@@ -7714,7 +7936,8 @@
       };
       return;
     }
-    selectSection(browse.section, { force: true });
+    if (quiet && before === JSON.stringify([browse.categories, browse.library])) return;
+    selectSection(browse.section, { force: true, keepFeed: quiet });
   }
 
   let continueGen = 0;
@@ -7803,19 +8026,21 @@
     }
   }
 
-  function selectSection(section, { force = false } = {}) {
+  function selectSection(section, { force = false, user = false, keepFeed = false } = {}) {
     if (!BROWSE_SECTIONS[section]) return;
     if (section === "wrestling" && !wrestling.enabled) return;
+    if (section === "library" && !browse.library.enabled) return;
+    if (user) browse.userPickedSection = true;
     if (!force && section === browse.section && browse.groupKey) return;
     browse.section = section;
     syncBrowseSectionRadios(section);
     syncBrowseSectionThumb({ scroll: true });
-    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true });
+    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true, library: browse.library });
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
     if (section === "saved" && canUseRadar()) loadRadar();
-    if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null);
+    if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null, { keepFeed });
   }
 
   function renderShelfGroups(groups) {
@@ -7838,8 +8063,17 @@
     if (prevScrollLeft) row.scrollLeft = prevScrollLeft;
   }
 
-  function selectGroup(group, chipId = null) {
+  /** Scroll a chip to the middle of its row, without moving the page. */
+  function centerChip(row, chip) {
+    const box = row.getBoundingClientRect?.();
+    const own = chip?.getBoundingClientRect?.();
+    if (!box?.width || !own?.width) return;
+    row.scrollLeft += own.left + own.width / 2 - (box.left + box.width / 2);
+  }
+
+  function selectGroup(group, chipId = null, { keepFeed = false } = {}) {
     const sameGroup = browse.groupKey === group.key;
+    const shown = browse.selection.get(browse.section)?.chipId;
     browse.groupKey = group.key;
     for (const chip of $("shelf-groups").children) {
       const checked = chip.dataset.key === group.key;
@@ -7847,11 +8081,14 @@
       chip.tabIndex = checked ? 0 : -1;
     }
     const row = $("shelf-chips");
-    const prevChipsScrollLeft = sameGroup ? (row.scrollLeft || 0) : 0;
+    const prevChipsScrollLeft = row.scrollLeft || 0;
+    const chipLeft = (id) => [...row.children].find((chip) => chip.dataset.id === id)?.getBoundingClientRect?.().left;
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
-    const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
-    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved" };
+    const active = browse.section === "library"
+      ? (group.chips.find((c) => (browse.librarySort === "az" ? c.id.endsWith(":az") : !c.id.endsWith(":az")))?.id || group.chips[0]?.id || null)
+      : (group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null);
+    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved", library: "library" };
     const labelGrid = (id) => {
       const chipLabel = group.key === "tonight"
         ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
@@ -7859,10 +8096,14 @@
       $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
     };
     labelGrid(active);
+    const prevLeft = chipLeft(active);
     row.replaceChildren(...group.chips.map((c) => {
       const chip = element("button", "chip quiet", c.label);
       chip.type = "button";
       chip.dataset.id = c.id;
+      // A long addon shelf is cut short on screen; its whole name stays within reach.
+      chip.title = c.label;
+      chip.setAttribute("aria-label", c.label);
       if (c.action) {
         // "Custom…" opens a sheet instead of choosing, so it is a button beside the radios and
         // arrow keys skip it (they would otherwise open it while moving through times).
@@ -7887,6 +8128,10 @@
         }
         try { chip.scrollIntoView?.({ inline: "center", block: "nearest", behavior: reducedMotion() ? "auto" : "smooth" }); } catch { /* stub */ }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
+        browse.chipsPlace = `${browse.section} ${group.key} ${c.id}`;
+        if (browse.section === "library") {
+          browse.librarySort = c.id.endsWith(":az") ? "az" : "recent";
+        }
         labelGrid(c.id);
         const mins = lightsOutFromChip(c.id);
         if (mins === undefined) {
@@ -7902,8 +8147,18 @@
       });
       return chip;
     }));
-    if (prevChipsScrollLeft) row.scrollLeft = prevChipsScrollLeft;
+    // The same shelf in a rebuilt row stays where it was on screen, whatever came or went before
+    // it. Any other is brought to the needle.
+    const place = `${browse.section} ${group.key} ${active}`;
+    if (place === browse.chipsPlace) {
+      row.scrollLeft = prevChipsScrollLeft;
+      const moved = chipLeft(active) - prevLeft;
+      if (moved) row.scrollLeft += moved;
+    } else centerChip(row, [...row.children].find((chip) => chip.dataset.id === active));
+    browse.chipsPlace = place;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
+    // Same shelf as before the chips were rebuilt: its titles and scroll position still stand.
+    if (keepFeed && sameGroup && shown === active) return;
     const feed = group.feed || active;
     if (feed) openShelf(feed);
     else {
@@ -8085,8 +8340,9 @@
     }),
     selectSection,
     syncBrowseSectionThumb,
+    invalidateBrowseShelves,
     wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
-    browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))] }),
+    browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))], shelves: browse.categories.map((c) => c.id) }),
   };
 
   async function loadFeed(feed, { append = false, reconnect = false } = {}) {
@@ -8126,7 +8382,11 @@
       if (gen !== browse.gen) return;
       const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
-      const filterWatched = hideWatched && !feed.startsWith("history_") && !feed.startsWith("saved_") && !feed.startsWith("radar_");
+      const filterWatched = hideWatched
+        && !feed.startsWith("history_")
+        && !feed.startsWith("saved_")
+        && !feed.startsWith("radar_")
+        && !feed.startsWith("library:");
       const rawItems = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !removed?.some((matches) => matches(title.mediaId, title.workId))
@@ -8155,6 +8415,7 @@
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
       else if (feed.startsWith("radar_")) setText($("browse-status"), "Nothing waiting on Release Radar yet. Tap Release Radar on any title to watch for it.");
       else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+      else if (feed.startsWith("library:")) setText($("browse-status"), "Your library is empty. Scan a local folder or sync a media server from Velvet setup to see titles here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
@@ -8164,7 +8425,10 @@
         $("browse-retry").hidden = true;
         return;
       }
-      setText($("browse-status"), append ? "Couldn’t load more titles." : "Couldn’t reach your Velvet Brain for this shelf.");
+      // The Brain answered, but the list's source did not: say that, instead of blaming the connection.
+      const sourceDown = error?.status === 502 && error.code === "UPSTREAM_ERROR";
+      setText($("browse-status"), append ? "Couldn’t load more titles."
+        : sourceDown ? "This list isn’t available right now." : "Couldn’t reach your Velvet Brain for this shelf.");
       $("browse-retry").hidden = false;
       $("browse-retry").onclick = () => {
         haptic();
@@ -8213,7 +8477,7 @@
   for (const button of $("browse-sections").children) {
     button.addEventListener("click", () => {
       haptic();
-      selectSection(button.dataset.section);
+      selectSection(button.dataset.section, { user: true });
     });
   }
   $("browse-more").addEventListener("click", () => {
@@ -9163,12 +9427,26 @@
   const addonCardNodes = new Map();
   const addonCardSignatures = new WeakMap();
   const addonForm = { open: false, busy: null, feedback: null, gen: 0 };
+  const aioImport = {
+    open: false,
+    step: "form", // "form" | "preview" | "results"
+    busy: null, // null | "fetching" | "importing"
+    feedback: null,
+    preview: null,
+    selected: new Set(),
+    results: null,
+    gen: 0,
+  };
   let addonDom = null;
   let addonsData = null;
   let addonsUnsupported = false;
   let addonsLocked = null;
   let addonsError = null;
   let addonsReqId = 0;
+  // Counts what this page changed about addons: a list the brain read before that is out of date.
+  let addonsRevision = 0;
+  let addonsOutdated = false;
+  const addonCatalogDom = new WeakMap();
 
   function getSlotUi(slotName) {
     let state = slotUiState.get(slotName);
@@ -10747,6 +11025,22 @@
       : `${latest.code} · ${when}. ${advice}`;
   }
 
+  // Where a catalog's shelf shows up in Browse, by the name of its tab there.
+  const ADDON_CATALOG_SECTIONS = { movies: "Movies", tv: "Series", anime: "Anime" };
+
+  /** Display-safe `[{ key, name, section, enabled }]`; anything malformed is dropped. */
+  function toAddonCatalogs(raw) {
+    const seen = new Set();
+    return (Array.isArray(raw) ? raw : []).map((c) => {
+      const key = cleanText(c?.key);
+      const section = cleanText(c?.section);
+      if (!key || !/^[\w.-]{1,64}:[\w.:-]{1,64}$/.test(key) || seen.has(key)) return null;
+      if (!Object.hasOwn(ADDON_CATALOG_SECTIONS, section)) return null;
+      seen.add(key);
+      return { key, name: cleanText(c.name) || key, section, enabled: c.enabled === true };
+    }).filter(Boolean);
+  }
+
   /** Keep only display-safe AddonInfo fields, so nothing else the brain sends can ever render. */
   function toAddonInfo(raw) {
     if (!raw || typeof raw !== "object") return null;
@@ -10765,6 +11059,7 @@
       latest_link: latestAddonLink(raw.recent_plays),
       status: (cleanText(raw.status) || "unchecked").toLowerCase(),
       problem: cleanText(raw.problem),
+      catalogs: toAddonCatalogs(raw.catalogs),
     };
   }
 
@@ -10803,7 +11098,12 @@
   function getAddonUi(id) {
     let state = addonUiState.get(id);
     if (!state) {
-      state = { busy: null, confirmRemove: false, feedback: null, focusAction: null };
+      state = {
+        busy: null, confirmRemove: false, feedback: null, focusAction: null,
+        // Catalog picks: unfolded, the rows a folded list shows, the save under way, why one failed,
+        // and how often a check has said which catalogs there are.
+        catalogsOpen: false, catalogPeek: null, catalogSave: null, catalogError: null, catalogChecks: 0,
+      };
       addonUiState.set(id, state);
     }
     return state;
@@ -10838,7 +11138,13 @@
       ADDON_LIMIT: addonLimitMessage(),
       VALIDATION_FAILED: err?.status === 502
         ? "Couldn’t reach that addon."
-        : "That link isn’t a Stremio addon with streams.",
+        : "That link isn’t a Stremio addon Velvet can use.",
+      INVALID_AIOMANAGER: "Enter a valid https:// AIOManager URL and API key.",
+      AIOMANAGER_KEY_REJECTED: "AIOManager rejected that API key.",
+      AIOMANAGER_UNREACHABLE: "Couldn’t reach that AIOManager server.",
+      AIOMANAGER_INVALID_RESPONSE: "That server didn’t return an AIOManager addon list.",
+      ADDON_IMPORT_EXPIRED: "That preview expired. Fetch your addons again.",
+      IMPORT_IN_PROGRESS: "An import from this preview is already running.",
       RATE_LIMITED: "Too many addon checks. Wait a minute, then try again.",
       ADDON_EXISTS: "Another addon was just added with that name. Try again.",
     };
@@ -10872,11 +11178,32 @@
     else addonsData.addons.push(info);
   }
 
+  function clearAioImportInputs() {
+    if (!addonDom?.aio) return;
+    addonDom.aio.url.value = "";
+    addonDom.aio.key.value = "";
+    addonDom.aio.url.removeAttribute("aria-invalid");
+    addonDom.aio.key.removeAttribute("aria-invalid");
+  }
+
+  function resetAioImport() {
+    aioImport.gen += 1;
+    aioImport.open = false;
+    aioImport.step = "form";
+    aioImport.busy = null;
+    aioImport.feedback = null;
+    aioImport.preview = null;
+    aioImport.selected = new Set();
+    aioImport.results = null;
+    clearAioImportInputs();
+  }
+
   function clearAddonFormInputs() {
     if (!addonDom) return;
     addonDom.url.value = "";
     addonDom.name.value = "";
     addonDom.url.removeAttribute("aria-invalid");
+    clearAioImportInputs();
   }
 
   function resetAddonForm() {
@@ -10885,13 +11212,24 @@
     addonForm.busy = null;
     addonForm.feedback = null;
     clearAddonFormInputs();
+    resetAioImport();
   }
 
   async function loadAddons() {
     const reqId = ++addonsReqId;
+    const revision = addonsRevision;
     try {
       const data = await apiJson("/api/v1/setup/addons", { timeoutMs: 12000 });
       if (reqId !== addonsReqId) return;
+      if ([...addonUiState.values()].some((ui) => ui.catalogSave)) {
+        // Whether this list has the pick being saved is anyone's guess. Ask again once it is in.
+        addonsOutdated = true;
+        return;
+      }
+      if (revision !== addonsRevision) {
+        loadAddons();
+        return;
+      }
       addonsUnsupported = false;
       addonsLocked = null;
       addonsError = null;
@@ -10942,6 +11280,8 @@
 
   async function verifyAddon(addon) {
     const ui = getAddonUi(addon.id);
+    const revision = addonsRevision;
+    const savingAtStart = Boolean(ui.catalogSave);
     ui.busy = "verifying";
     ui.confirmRemove = false;
     ui.feedback = null;
@@ -10958,9 +11298,34 @@
       const status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
       const problem = cleanText(res?.problem);
       updateAddonLocally(addon.id, { status, problem: valid ? null : problem });
+      // An empty list is an answer too: the addon no longer has any catalogs. Only a brain that says
+      // nothing about them leaves the picks alone.
+      if (valid && Array.isArray(res?.catalogs)) {
+        const current = addonsData?.addons.find((a) => a.id === addon.id)?.catalogs || [];
+        let catalogs = toAddonCatalogs(res.catalogs);
+        ui.catalogChecks++;
+        if (ui.catalogSave) {
+          ui.catalogSave.confirmed = catalogs;
+          for (const key of ui.catalogSave.touched) {
+            if (!catalogs.some((c) => c.key === key)) ui.catalogSave.touched.delete(key);
+          }
+        }
+        if (savingAtStart || ui.catalogSave || revision !== addonsRevision) {
+          // Read around a pick that was being saved: the pick on screen is the newer one.
+          catalogs = catalogs.map((c) => ({ ...c, enabled: current.find((k) => k.key === c.key)?.enabled ?? c.enabled }));
+        }
+        addonsRevision++;
+        if (JSON.stringify(catalogs) !== JSON.stringify(current)) {
+          updateAddonLocally(addon.id, { catalogs });
+          invalidateBrowseShelves();
+        }
+      }
       const warning = cleanText(res?.warning);
       const sample = addonSampleLine(res);
       if (valid) {
+        if (Number.isInteger(res?.sample_links) && res.sample_links > 0 && !addon.managed_on_host) {
+          loadSetupStatus({ silent: true, afterAddonSave: true });
+        }
         ui.feedback = warning
           ? { state: "warn", message: `${addon.name} verified`, hint: sample || warning }
           : { state: "ok", message: `${addon.name} verified`, hint: sample };
@@ -11006,7 +11371,9 @@
         timeoutMs: 15000,
       });
       loadSetupStatus({ silent: true });
+      addonsRevision++;
       if (addonsData) addonsData.addons = addonsData.addons.filter((a) => a.id !== addon.id);
+      invalidateBrowseShelves();
       addonUiState.delete(addon.id);
       haptic(10);
       toast(res?.persisted === false ? `${addon.name} removed until the brain restarts` : `${addon.name} removed`);
@@ -11067,7 +11434,7 @@
         invalidUrl = true;
         addonForm.feedback = {
           state: "error",
-          message: cleanText(res?.problem) || "That link isn’t a Stremio addon with streams.",
+          message: cleanText(res?.problem) || "That link isn’t a Stremio addon Velvet can use.",
           hint: warning,
         };
         haptic(18);
@@ -11118,7 +11485,9 @@
       const res = await apiJson("/api/v1/setup/addons", { method: "POST", body, timeoutMs: 30000 });
       // The brain has the link now; scrub it from the page right away.
       clearAddonFormInputs();
+      addonsRevision++;
       loadSetupStatus({ silent: true, afterAddonSave: true });
+      invalidateBrowseShelves();
       if (gen !== addonForm.gen) return;
       const info = toAddonInfo(res?.addon);
       const id = info?.id || cleanText(res?.id);
@@ -11195,7 +11564,10 @@
     const addRow = element("div", "action-row");
     const addBtn = element("button", "btn-secondary btn-compact", "Add addon");
     addBtn.type = "button";
-    addRow.append(addBtn);
+    const importBtn = element("button", "btn-secondary btn-compact", "Import from AIOManager");
+    importBtn.type = "button";
+    importBtn.dataset.action = "import-aiomanager";
+    addRow.append(addBtn, importBtn);
 
     const limitNote = element("p", "slot-desc");
     limitNote.hidden = true;
@@ -11266,15 +11638,137 @@
     feedback.hidden = true;
 
     form.append(nameGroup, urlGroup, help, actions, feedback);
-    card.append(head, addRow, limitNote, form);
+
+    // AIOManager 1-click import panel (persistent DOM so input & focus survive refreshes)
+    const aioWrap = element("div", "aio-import-panel");
+    aioWrap.hidden = true;
+
+    const aioForm = element("form", "secret-form");
+    aioForm.noValidate = true;
+
+    const aioUrlGroup = element("div", "secret-field-group");
+    const aioUrlLabel = element("label", "field-label", "AIOManager URL");
+    aioUrlLabel.htmlFor = "aiomanager-url";
+    const aioUrl = element("input", "secret-input");
+    aioUrl.id = "aiomanager-url";
+    aioUrl.name = "aiomanager_url";
+    aioUrl.type = "url";
+    aioUrl.autocomplete = "off";
+    aioUrl.setAttribute("autocapitalize", "off");
+    aioUrl.setAttribute("autocorrect", "off");
+    aioUrl.spellcheck = false;
+    aioUrl.inputMode = "url";
+    aioUrl.placeholder = "https://aio.example.com";
+    aioUrl.addEventListener("input", () => aioUrl.removeAttribute("aria-invalid"));
+    aioUrlGroup.append(aioUrlLabel, aioUrl);
+
+    const aioKeyGroup = element("div", "secret-field-group");
+    const aioKeyLabel = element("label", "field-label", "Account API key");
+    aioKeyLabel.htmlFor = "aiomanager-key";
+    const aioKey = element("input", "secret-input");
+    aioKey.id = "aiomanager-key";
+    aioKey.name = "aiomanager_key";
+    aioKey.type = "password";
+    aioKey.autocomplete = "off";
+    aioKey.setAttribute("autocapitalize", "off");
+    aioKey.setAttribute("autocorrect", "off");
+    aioKey.spellcheck = false;
+    for (const attr of ["data-1p-ignore", "data-lpignore", "data-bwignore"]) aioKey.setAttribute(attr, "true");
+    aioKey.setAttribute("data-form-type", "other");
+    aioKey.placeholder = "Paste from AIOManager Settings → API Key";
+    aioKey.addEventListener("input", () => aioKey.removeAttribute("aria-invalid"));
+    aioKeyGroup.append(aioKeyLabel, aioKey);
+
+    const aioHelp = element("div", "addon-help");
+    aioHelp.id = "aiomanager-help";
+    aioHelp.append(
+      element(
+        "p",
+        "slot-desc",
+        "Fetches your stream, subtitle and catalog addons once so you can pick what to import. Your API key is never stored on your Brain.",
+      ),
+      buildHostCommandLine(
+        "For a self-hosted LAN AIOManager, run ",
+        "velvet-brain addon import aiomanager --allow-private-network",
+        " on your Brain computer.",
+      ),
+    );
+
+    const aioFormActions = element("div", "action-row");
+    const aioFetchBtn = element("button", "btn-primary", "Fetch addons");
+    aioFetchBtn.type = "submit";
+    const aioCancelBtn = element("button", "btn-ghost", "Cancel");
+    aioCancelBtn.type = "button";
+    aioFormActions.append(aioFetchBtn, aioCancelBtn);
+    aioForm.append(aioUrlGroup, aioKeyGroup, aioHelp, aioFormActions);
+
+    const aioPreviewBox = element("div", "aio-import-panel");
+    aioPreviewBox.hidden = true;
+    const aioMeta = element("div", "aio-import-meta");
+    const aioOrigin = element("p", "slot-desc addon-origin");
+    const aioQuota = element("span", "aio-import-quota");
+    aioMeta.append(aioOrigin, aioQuota);
+    const aioList = element("ul", "aio-import-list");
+    const aioOverlap = element("div");
+    aioOverlap.hidden = true;
+    const aioSkipped = element("details", "setup-optional aio-import-skipped");
+    aioSkipped.hidden = true;
+    const aioSkippedSummary = element("summary", "setup-optional-summary");
+    const aioSkippedList = element("ul", "aio-import-results");
+    aioSkipped.append(aioSkippedSummary, aioSkippedList);
+    const aioPreviewActions = element("div", "action-row");
+    const aioCommitBtn = element("button", "btn-primary", "Import selected");
+    aioCommitBtn.type = "button";
+    const aioBackBtn = element("button", "btn-secondary", "Back");
+    aioBackBtn.type = "button";
+    const aioPreviewCancelBtn = element("button", "btn-ghost", "Cancel");
+    aioPreviewCancelBtn.type = "button";
+    aioPreviewActions.append(aioCommitBtn, aioBackBtn, aioPreviewCancelBtn);
+    aioPreviewBox.append(aioMeta, aioList, aioOverlap, aioSkipped, aioPreviewActions);
+
+    const aioResultsBox = element("div", "aio-import-panel");
+    aioResultsBox.hidden = true;
+    const aioResultsSummary = element("p", "slot-desc");
+    const aioResultsList = element("ul", "aio-import-results");
+    const aioResultsNote = element("div");
+    aioResultsNote.hidden = true;
+    const aioResultsActions = element("div", "action-row");
+    const aioRetryBtn = element("button", "btn-secondary", "Retry failed");
+    aioRetryBtn.type = "button";
+    const aioDoneBtn = element("button", "btn-primary", "Done");
+    aioDoneBtn.type = "button";
+    aioResultsActions.append(aioRetryBtn, aioDoneBtn);
+    aioResultsBox.append(aioResultsSummary, aioResultsList, aioResultsNote, aioResultsActions);
+
+    const aioFeedback = element("div");
+    aioFeedback.hidden = true;
+
+    aioWrap.append(aioForm, aioPreviewBox, aioResultsBox, aioFeedback);
+    card.append(head, addRow, limitNote, form, aioWrap);
 
     addBtn.addEventListener("click", () => {
       if (addonAtLimit()) return;
       haptic(6);
+      resetAioImport();
       addonForm.open = true;
       addonForm.feedback = null;
       updateAddonForm();
       url.focus();
+    });
+    importBtn.addEventListener("click", () => {
+      if (addonAtLimit()) return;
+      haptic(6);
+      addonForm.open = false;
+      addonForm.feedback = null;
+      clearAddonFormInputs();
+      aioImport.open = true;
+      aioImport.step = "form";
+      aioImport.feedback = null;
+      aioImport.preview = null;
+      aioImport.selected = new Set();
+      aioImport.results = null;
+      updateAddonForm();
+      aioUrl.focus();
     });
     check.addEventListener("click", () => {
       haptic();
@@ -11291,8 +11785,79 @@
       haptic();
       saveAddon();
     });
+    aioForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      haptic();
+      fetchAioManagerPreview();
+    });
+    aioCancelBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
+    aioBackBtn.addEventListener("click", () => {
+      haptic(6);
+      aioImport.step = "form";
+      aioImport.feedback = null;
+      aioImport.preview = null;
+      aioImport.selected = new Set();
+      updateAddonForm();
+      aioUrl.focus();
+    });
+    aioPreviewCancelBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
+    aioCommitBtn.addEventListener("click", () => {
+      haptic();
+      commitAioManagerImport();
+    });
+    aioRetryBtn.addEventListener("click", () => {
+      haptic();
+      retryFailedAioManagerImport();
+    });
+    aioDoneBtn.addEventListener("click", () => {
+      haptic(6);
+      resetAioImport();
+      updateAddonForm();
+      importBtn.focus();
+    });
 
-    return { card, addRow, addBtn, limitNote, form, name, url, save, check, cancel, feedback, feedbackFor: null };
+    const aio = {
+      wrap: aioWrap,
+      form: aioForm,
+      url: aioUrl,
+      key: aioKey,
+      fetchBtn: aioFetchBtn,
+      cancelBtn: aioCancelBtn,
+      previewBox: aioPreviewBox,
+      origin: aioOrigin,
+      quota: aioQuota,
+      list: aioList,
+      overlap: aioOverlap,
+      skipped: aioSkipped,
+      skippedSummary: aioSkippedSummary,
+      skippedList: aioSkippedList,
+      commitBtn: aioCommitBtn,
+      backBtn: aioBackBtn,
+      previewCancelBtn: aioPreviewCancelBtn,
+      resultsBox: aioResultsBox,
+      resultsSummary: aioResultsSummary,
+      resultsList: aioResultsList,
+      resultsNote: aioResultsNote,
+      retryBtn: aioRetryBtn,
+      doneBtn: aioDoneBtn,
+      feedback: aioFeedback,
+      feedbackFor: null,
+      listPreviewRef: null,
+      overlapVisible: false,
+      resultsRef: null,
+    };
+
+    return { card, addRow, addBtn, importBtn, limitNote, form, name, url, save, check, cancel, feedback, feedbackFor: null, aio };
   }
 
   function ensureAddonSection() {
@@ -11319,17 +11884,414 @@
     return section;
   }
 
+  function aioSkipReasonText(item) {
+    switch (item.skip_reason) {
+      case "unsupported_resources":
+        return "Metadata only (Velvet uses stream, subtitle and catalog addons)";
+      case "already_configured":
+        return item.existing_addon_id
+          ? `Already in Velvet as “${item.existing_addon_id}”`
+          : "Already configured in Velvet";
+      case "duplicate_in_source":
+        return "Duplicate link in AIOManager";
+      case "private_network_required":
+        return "LAN or plain http link (import on your Brain host with --allow-private-network)";
+      case "invalid_url":
+        return "Unsupported or invalid addon link";
+      case "disabled":
+        return "Disabled in AIOManager";
+      default:
+        return "Skipped";
+    }
+  }
+
+  async function fetchAioManagerPreview() {
+    const dom = addonDom?.aio;
+    if (!dom) return;
+    const url = dom.url.value.trim();
+    const apiKey = dom.key.value.trim();
+    if (!url) {
+      aioImport.feedback = { state: "error", message: "Enter your AIOManager URL first." };
+      updateAddonForm({ invalidAioUrl: true });
+      dom.url.focus();
+      return;
+    }
+    if (!apiKey) {
+      aioImport.feedback = { state: "error", message: "Paste your AIOManager API key first." };
+      updateAddonForm({ invalidAioKey: true });
+      dom.key.focus();
+      return;
+    }
+
+    const gen = aioImport.gen;
+    aioImport.busy = "fetching";
+    aioImport.feedback = null;
+    updateAddonForm({ invalidAioUrl: false, invalidAioKey: false });
+
+    let invalidUrl = false;
+    let invalidKey = false;
+    try {
+      const res = await apiJson("/api/v1/setup/addons/aiomanager/preview", {
+        method: "POST",
+        body: { url, api_key: apiKey },
+        timeoutMs: 20000,
+      });
+      if (gen !== aioImport.gen) return;
+      // Immediately scrub credentials from the DOM once the Brain has fetched the preview.
+      clearAioImportInputs();
+      const items = Array.isArray(res?.items) ? res.items : [];
+      aioImport.preview = {
+        import_id: cleanText(res?.import_id) || "",
+        source_origin: cleanText(res?.source_origin) || url,
+        total_remote: Number.isInteger(res?.total_remote) ? res.total_remote : items.length,
+        truncated: Boolean(res?.truncated),
+        remaining_slots: Number.isInteger(res?.remaining_slots) ? res.remaining_slots : 0,
+        max_addons: Number.isInteger(res?.max_addons) ? res.max_addons : ADDON_LIMIT_FALLBACK,
+        items,
+      };
+      aioImport.selected = new Set(
+        items.filter((item) => item.importable && item.default_selected).map((item) => item.key),
+      );
+      aioImport.step = "preview";
+      aioImport.results = null;
+      aioImport.feedback = null;
+      haptic(12);
+    } catch (err) {
+      if (gen !== aioImport.gen) return;
+      if (isUnsupportedError(err)) {
+        aioImport.feedback = {
+          state: "error",
+          message: "This Brain doesn’t support AIOManager import yet.",
+          hint: "Update velvet-brain on your Brain computer to import from AIOManager.",
+        };
+      } else if (requestSetupUnlock(err)) {
+        clearAioImportInputs();
+      } else {
+        aioImport.feedback = addonErrorFeedback(err, "Couldn’t fetch addons from AIOManager.");
+        if (err.code === "AIOMANAGER_KEY_REJECTED") {
+          dom.key.value = "";
+          invalidKey = true;
+        } else if (err.code === "INVALID_AIOMANAGER") {
+          invalidUrl = true;
+        }
+      }
+    }
+    aioImport.busy = null;
+    updateAddonForm({ invalidAioUrl: invalidUrl, invalidAioKey: invalidKey });
+    if (invalidKey) dom.key.focus();
+    else if (invalidUrl) dom.url.focus();
+    else if (aioImport.step === "preview") dom.commitBtn.focus();
+  }
+
+  async function commitAioManagerImport(explicitKeys = null) {
+    const dom = addonDom?.aio;
+    const preview = aioImport.preview;
+    if (!dom || !preview) return;
+    const keys = explicitKeys ? [...explicitKeys] : [...aioImport.selected];
+    if (!keys.length) {
+      aioImport.feedback = { state: "error", message: "Select at least one addon to import." };
+      updateAddonForm();
+      return;
+    }
+
+    const gen = aioImport.gen;
+    aioImport.busy = "importing";
+    aioImport.feedback = null;
+    updateAddonForm();
+
+    try {
+      const res = await apiJson("/api/v1/setup/addons/aiomanager/import", {
+        method: "POST",
+        body: { import_id: preview.import_id, keys, validate: true, persist: true },
+        timeoutMs: 40000,
+      });
+      addonsRevision++;
+      invalidateBrowseShelves();
+      if (gen !== aioImport.gen) return;
+      const results = Array.isArray(res?.results) ? res.results : [];
+      if (Array.isArray(res?.addons) && addonsData) {
+        addonsData.addons = res.addons.map(toAddonInfo).filter(Boolean);
+      }
+      for (const r of results) {
+        if (r.outcome === "imported" || r.outcome === "already_added") {
+          aioImport.selected.delete(r.key);
+        }
+      }
+      aioImport.results = {
+        imported_count: Number.isInteger(res?.imported_count) ? res.imported_count : 0,
+        skipped_count: Number.isInteger(res?.skipped_count) ? res.skipped_count : 0,
+        failed_count: Number.isInteger(res?.failed_count) ? res.failed_count : 0,
+        persisted: res?.persisted !== false,
+        results,
+      };
+      aioImport.step = "results";
+      aioImport.busy = null;
+      if (aioImport.results.imported_count > 0) {
+        loadSetupStatus({ silent: true, afterAddonSave: true });
+        haptic(14);
+        toast(
+          aioImport.results.failed_count > 0
+            ? `Imported ${plural(aioImport.results.imported_count, "addon")}; ${aioImport.results.failed_count} failed`
+            : `Imported ${plural(aioImport.results.imported_count, "addon")}`,
+        );
+      } else {
+        haptic(12);
+        loadAddons();
+      }
+      renderAddonSection();
+      dom.doneBtn.focus();
+      return;
+    } catch (err) {
+      if (gen !== aioImport.gen) return;
+      aioImport.busy = null;
+      if (!requestSetupUnlock(err)) {
+        if (err.code === "ADDON_IMPORT_EXPIRED") {
+          aioImport.step = "form";
+          aioImport.preview = null;
+          aioImport.selected = new Set();
+        }
+        aioImport.feedback = addonErrorFeedback(err, "Couldn’t import those addons.");
+        if (err.code === "ADDON_LIMIT") loadAddons();
+      }
+    }
+    updateAddonForm();
+  }
+
+  function retryFailedAioManagerImport() {
+    const failedKeys = (aioImport.results?.results || [])
+      .filter((r) => r.outcome === "validation_failed")
+      .map((r) => r.key);
+    if (!failedKeys.length) return;
+    commitAioManagerImport(failedKeys);
+  }
+
+  function renderAioImportPanel({ invalidAioUrl = null, invalidAioKey = null } = {}) {
+    const dom = addonDom?.aio;
+    if (!dom) return;
+    const open = aioImport.open;
+    const busy = aioImport.busy;
+    dom.wrap.hidden = !open;
+    if (!open) return;
+
+    dom.form.hidden = aioImport.step !== "form";
+    dom.previewBox.hidden = aioImport.step !== "preview";
+    dom.resultsBox.hidden = aioImport.step !== "results";
+
+    dom.fetchBtn.disabled = Boolean(busy);
+    dom.cancelBtn.disabled = Boolean(busy);
+    setBusyLabel(dom.fetchBtn, busy === "fetching", "Fetching…", "Fetch addons");
+    if (invalidAioUrl === true) dom.url.setAttribute("aria-invalid", "true");
+    else if (invalidAioUrl === false) dom.url.removeAttribute("aria-invalid");
+    if (invalidAioKey === true) dom.key.setAttribute("aria-invalid", "true");
+    else if (invalidAioKey === false) dom.key.removeAttribute("aria-invalid");
+
+    if (aioImport.step === "preview" && aioImport.preview) {
+      const p = aioImport.preview;
+      const importable = p.items.filter((i) => i.importable);
+      const skipped = p.items.filter((i) => !i.importable);
+      const selectedCount = aioImport.selected.size;
+      const overLimit = selectedCount > p.remaining_slots;
+      setText(dom.origin, p.source_origin);
+      setText(
+        dom.quota,
+        `${selectedCount} selected · ${p.remaining_slots} of ${p.max_addons} slots free${p.truncated ? ` (showing first ${p.items.length} of ${p.total_remote})` : ""}`,
+      );
+
+      if (dom.listPreviewRef !== p) {
+        dom.listPreviewRef = p;
+        dom.list.replaceChildren();
+        if (!importable.length) {
+          dom.list.append(
+            element("li", "slot-desc", "No new stream, subtitle, or catalog addons found."),
+          );
+        } else {
+          for (const item of importable) {
+            const checked = aioImport.selected.has(item.key);
+            const li = element("li", "aio-import-row");
+            li.dataset.selected = String(checked);
+            li.dataset.key = String(item.key);
+            const label = element("label", "aio-import-row-label");
+            const cb = element("input", "source-checkbox");
+            cb.type = "checkbox";
+            cb.checked = checked;
+            cb.disabled = Boolean(busy);
+            cb.addEventListener("change", () => {
+              if (cb.checked) aioImport.selected.add(item.key);
+              else aioImport.selected.delete(item.key);
+              li.dataset.selected = String(cb.checked);
+              renderAioImportPanel();
+            });
+            const body = element("div", "aio-import-row-body");
+            const head = element("div", "aio-import-row-head");
+            head.append(element("span", "slot-name addon-name", item.name));
+            if (item.has_streams) head.append(element("span", "slot-tag", "Streams"));
+            if (item.has_subtitles) head.append(element("span", "slot-tag", "Subtitles"));
+            if (item.has_catalogs) head.append(element("span", "slot-tag", "Catalogs"));
+            if (!item.enabled) head.append(element("span", "slot-tag", "Disabled"));
+            body.append(head);
+            if (item.origin) body.append(element("span", "slot-desc addon-origin", item.origin));
+            if (item.has_catalogs && !item.has_streams && !item.has_subtitles) {
+              body.append(element("span", "aio-import-note", "Adds shelves to Browse only. Unselected by default."));
+            }
+            if (item.similar_existing_id) {
+              body.append(
+                element(
+                  "span",
+                  "aio-import-note",
+                  `Same host as “${item.similar_existing_id}” (kept separate; unselected by default).`,
+                ),
+              );
+            }
+            if (item.overlaps_plugin) {
+              body.append(
+                element(
+                  "span",
+                  "aio-import-note",
+                  `Also covered by Velvet’s ${item.overlaps_plugin} plugin — keeping both runs both searches.`,
+                ),
+              );
+            }
+            label.append(cb, body);
+            li.append(label);
+            dom.list.append(li);
+          }
+        }
+
+        if (skipped.length) {
+          dom.skipped.hidden = false;
+          setText(dom.skippedSummary, `Skipped (${skipped.length})`);
+          dom.skippedList.replaceChildren();
+          for (const item of skipped) {
+            const row = element("li", "aio-import-result-row");
+            const head = element("div", "aio-import-result-head");
+            head.append(element("span", "slot-name addon-name", item.name));
+            if (item.origin) head.append(element("span", "slot-desc addon-origin", item.origin));
+            row.append(head, element("span", "aio-import-note", aioSkipReasonText(item)));
+            dom.skippedList.append(row);
+          }
+        } else {
+          dom.skipped.hidden = true;
+        }
+      } else {
+        for (const cb of dom.list.querySelectorAll('input[type="checkbox"]')) {
+          cb.disabled = Boolean(busy);
+        }
+      }
+
+      const selectedStream = importable.some((i) => aioImport.selected.has(i.key) && i.has_streams);
+      const showOverlapCallout = Boolean(
+        selectedStream && addonsData?.builtin_scrapers && setupStatus?.scraper_plugin_installed !== false,
+      );
+      if (showOverlapCallout !== dom.overlapVisible) {
+        dom.overlapVisible = showOverlapCallout;
+        if (showOverlapCallout) {
+          const note = buildFeedbackNode(
+            {
+              state: "warn",
+              message: "Velvet’s scraper plugins are also enabled.",
+              hint: "To scrape only your imported addons, run velvet-brain config set scrapers.builtin false on your Brain host and restart.",
+            },
+            "aiooverlap",
+          );
+          dom.overlap.hidden = false;
+          dom.overlap.replaceChildren(note);
+        } else {
+          dom.overlap.hidden = true;
+          dom.overlap.replaceChildren();
+        }
+      }
+
+      dom.commitBtn.disabled = Boolean(busy) || selectedCount === 0 || overLimit;
+      dom.backBtn.disabled = Boolean(busy);
+      dom.previewCancelBtn.disabled = Boolean(busy);
+      setBusyLabel(
+        dom.commitBtn,
+        busy === "importing",
+        "Importing…",
+        selectedCount > 0 ? `Import selected (${selectedCount})` : "Import selected",
+      );
+    }
+
+    if (aioImport.step === "results" && aioImport.results) {
+      const r = aioImport.results;
+      if (dom.resultsRef !== r) {
+        dom.resultsRef = r;
+        const parts = [];
+        if (r.imported_count > 0) parts.push(`${plural(r.imported_count, "addon")} imported`);
+        if (r.skipped_count > 0) parts.push(`${r.skipped_count} already configured`);
+        if (r.failed_count > 0) parts.push(`${r.failed_count} failed`);
+        setText(dom.resultsSummary, parts.join(" · ") || "No changes made.");
+
+        dom.resultsList.replaceChildren();
+        for (const item of r.results) {
+          const li = element("li", "aio-import-result-row");
+          const head = element("div", "aio-import-result-head");
+          head.append(element("span", "slot-name addon-name", item.name));
+          const pill = element(
+            "span",
+            "status-pill",
+            item.outcome === "imported"
+              ? "Imported"
+              : item.outcome === "already_added"
+                ? "Already added"
+                : "Failed",
+          );
+          pill.dataset.tone = item.outcome === "imported" ? "ok" : item.outcome === "already_added" ? "muted" : "error";
+          head.append(pill);
+          li.append(head);
+          if (item.problem) li.append(element("p", "field-error", item.problem));
+          if (item.warning) li.append(element("span", "aio-import-note", item.warning));
+          dom.resultsList.append(li);
+        }
+
+        const importedWithoutPlayback = r.imported_count > 0
+          && !setupStatus?.playback_addon_configured
+          && !setupStatus?.slots?.some((s) => s.role === "debrid" && s.configured)
+          && !r.results.some((item) => item.addon?.playback_links);
+        if (importedWithoutPlayback) {
+          const note = buildFeedbackNode(
+            {
+              state: "info",
+              message: "Using an addon for direct playback without a Velvet debrid provider?",
+              hint: "Click Verify on its card below (runs one test search) so Velvet detects its video links.",
+            },
+            "aioreadiness",
+          );
+          dom.resultsNote.hidden = false;
+          dom.resultsNote.replaceChildren(note);
+        } else {
+          dom.resultsNote.hidden = true;
+          dom.resultsNote.replaceChildren();
+        }
+      }
+
+      const hasRetryable = r.results.some((item) => item.outcome === "validation_failed");
+      dom.retryBtn.hidden = !hasRetryable;
+      dom.retryBtn.disabled = Boolean(busy);
+      dom.doneBtn.disabled = Boolean(busy);
+    }
+
+    if (dom.feedbackFor !== aioImport.feedback) {
+      const next = buildFeedbackNode(aioImport.feedback, "aioimport");
+      dom.feedback.hidden = !next;
+      if (next) dom.feedback.replaceChildren(next);
+      else dom.feedback.replaceChildren();
+      dom.feedbackFor = aioImport.feedback;
+    }
+  }
+
   /** Update the add form in place; it is never rebuilt, so typing and focus survive. */
-  function updateAddonForm({ invalidUrl = null } = {}) {
+  function updateAddonForm({ invalidUrl = null, invalidAioUrl = null, invalidAioKey = null } = {}) {
     const dom = addonDom;
     if (!dom) return;
     const atLimit = addonAtLimit();
     const busy = addonForm.busy;
 
-    dom.addRow.hidden = addonForm.open;
+    dom.addRow.hidden = addonForm.open || aioImport.open;
     dom.addBtn.disabled = atLimit;
+    if (dom.importBtn) dom.importBtn.disabled = atLimit;
     dom.form.hidden = !addonForm.open;
-    dom.limitNote.hidden = !atLimit;
+    dom.limitNote.hidden = !atLimit || aioImport.open;
     if (atLimit) setText(dom.limitNote, addonLimitMessage());
 
     dom.save.disabled = Boolean(busy) || atLimit;
@@ -11351,6 +12313,8 @@
     }
     const describedBy = addonForm.feedback?.state === "error" ? "addon-url-help feedback-addonform" : "addon-url-help";
     setAttr(dom.url, "aria-describedby", describedBy);
+
+    renderAioImportPanel({ invalidAioUrl, invalidAioKey });
   }
 
   function populateBuiltinCard(card) {
@@ -11431,8 +12395,13 @@
   function populateAddonCard(card, addon) {
     const ui = getAddonUi(addon.id);
     // Background refreshes leave an unchanged card alone, so focus and screen-reader position hold.
-    const signature = JSON.stringify([addon, ui.busy, ui.confirmRemove, ui.feedback]);
-    if (addonCardSignatures.get(card) === signature) return;
+    // Ticking a catalog leaves it alone too: only the pick below changes.
+    const listed = addon.catalogs.map((c) => [c.key, c.name, c.section]);
+    const signature = JSON.stringify([{ ...addon, catalogs: listed }, ui.busy, ui.confirmRemove, ui.feedback]);
+    if (addonCardSignatures.get(card) === signature) {
+      syncAddonCatalogs(card, addon);
+      return;
+    }
     addonCardSignatures.set(card, signature);
     const active = document.activeElement;
     if (card.contains(active) && active.dataset.action) ui.focusAction = active.dataset.action;
@@ -11464,6 +12433,13 @@
           ? buildHostCommandLine("Set by ", "VELVET_ADDON_*", " on the brain host, so change or remove it there.")
           : buildHostCommandLine("Managed on the brain host. Change or remove it there with ", "velvet-brain addon", "."),
       );
+    }
+
+    if (addon.catalogs.length) {
+      card.append(buildAddonCatalogs(card, addon));
+      syncAddonCatalogs(card, addon);
+    } else {
+      addonCatalogDom.delete(card);
     }
 
     const actions = element("div", "action-row");
@@ -11519,6 +12495,182 @@
     const fb = buildFeedbackNode(ui.feedback, `addon-${addon.id}`);
     if (fb) card.append(fb);
     restoreAddonFocus(card, ui);
+  }
+
+  // A longer list folds to the catalogs that are on, so one addon never fills the screen.
+  const ADDON_CATALOGS_FOLDED = 6;
+
+  /** What a folded list shows: the first catalogs that are on, or a few to start from. */
+  function foldedCatalogs(catalogs) {
+    const on = catalogs.filter((c) => c.enabled);
+    return new Set((on.length ? on.slice(0, ADDON_CATALOGS_FOLDED) : catalogs.slice(0, 3)).map((c) => c.key));
+  }
+
+  /** The catalog checkboxes of a card, grouped like Browse. syncAddonCatalogs() fills in their state. */
+  function buildAddonCatalogs(card, addon) {
+    const ui = getAddonUi(addon.id);
+    const keys = new Set(addon.catalogs.map((c) => c.key));
+    if (ui.catalogPeek && ![...ui.catalogPeek].every((key) => keys.has(key))) ui.catalogPeek = null;
+
+    const node = element("fieldset", "addon-catalogs");
+    const legend = element("legend", "addon-catalogs-legend");
+    const count = element("span", "addon-catalogs-count");
+    legend.append(element("span", "", "Catalogs on Lists"), count);
+    const error = element("div", "addon-catalogs-error");
+    node.append(legend, error);
+
+    const rows = new Map();
+    const groups = [];
+    for (const [section, label] of Object.entries(ADDON_CATALOG_SECTIONS)) {
+      const catalogs = addon.catalogs.filter((c) => c.section === section);
+      if (!catalogs.length) continue;
+      const group = element("div", "addon-catalogs-group");
+      const heading = element("h5", "addon-catalogs-heading", label);
+      heading.id = `addon-${addon.id}-${section}`;
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-labelledby", heading.id);
+      group.append(heading);
+      for (const catalog of catalogs) {
+        const row = element("label", "profile-library-item");
+        const box = element("input", "source-checkbox");
+        box.type = "checkbox";
+        box.dataset.action = `catalog:${catalog.key}`;
+        box.addEventListener("change", () => {
+          haptic(6);
+          setAddonCatalog(addon.id, catalog.key, box.checked);
+        });
+        const name = element("span", "addon-catalog-name", catalog.name);
+        name.title = catalog.name;
+        const saving = element("span", "spinner addon-catalog-saving");
+        saving.setAttribute("aria-hidden", "true");
+        row.append(box, name, saving);
+        group.append(row);
+        rows.set(catalog.key, { row, box });
+      }
+      groups.push({ group, keys: catalogs.map((c) => c.key) });
+      node.append(group);
+    }
+
+    let toggle = null;
+    if (addon.catalogs.length > ADDON_CATALOGS_FOLDED) {
+      toggle = element("button", "subtle-toggle addon-catalogs-toggle");
+      toggle.type = "button";
+      toggle.dataset.action = "catalogs-toggle";
+      toggle.addEventListener("click", () => {
+        haptic(6);
+        const state = getAddonUi(addon.id);
+        state.catalogsOpen = !state.catalogsOpen;
+        // Folding again shows what is on by now.
+        state.catalogPeek = null;
+        rerenderAddonCard(addon.id);
+        if (!state.catalogsOpen) toggle.scrollIntoView?.({ block: "nearest" });
+      });
+      node.append(toggle);
+    }
+    addonCatalogDom.set(card, { node, count, error, errorFor: null, rows, groups, toggle });
+    return node;
+  }
+
+  /** Bring the checkboxes in line with the pick, in place: no row is rebuilt or loses focus. */
+  function syncAddonCatalogs(card, addon) {
+    const dom = addonCatalogDom.get(card);
+    if (!dom) return;
+    const ui = getAddonUi(addon.id);
+    const save = ui.catalogSave;
+    if (!ui.catalogPeek) ui.catalogPeek = foldedCatalogs(addon.catalogs);
+    const open = !dom.toggle || ui.catalogsOpen;
+    setAttr(dom.node, "aria-busy", String(Boolean(save)));
+    setText(dom.count, `${addon.catalogs.filter((c) => c.enabled).length} of ${addon.catalogs.length}`);
+    for (const catalog of addon.catalogs) {
+      const { row, box } = dom.rows.get(catalog.key);
+      box.checked = catalog.enabled;
+      // Saving never locks a box: the next tick is simply sent after this one.
+      box.disabled = Boolean(addon.managed_on_host || ui.busy);
+      row.className = addon.managed_on_host ? "profile-library-item is-disabled" : "profile-library-item";
+      row.dataset.saving = String(Boolean(save && (save.sent.has(catalog.key) || save.touched.has(catalog.key))));
+      row.hidden = !open && !ui.catalogPeek.has(catalog.key);
+    }
+    for (const { group, keys } of dom.groups) group.hidden = keys.every((key) => dom.rows.get(key).row.hidden);
+    if (dom.toggle) {
+      setText(dom.toggle, open ? "Show fewer" : `Show all ${addon.catalogs.length} catalogs`);
+      setAttr(dom.toggle, "aria-expanded", String(open));
+    }
+    if (dom.errorFor !== ui.catalogError) {
+      const next = buildFeedbackNode(ui.catalogError, `addon-${addon.id}-catalogs`);
+      dom.error.replaceChildren(...(next ? [next] : []));
+      dom.errorFor = ui.catalogError;
+    }
+  }
+
+  /**
+   * A tick shows at once and is saved behind it. While a save is on its way further ticks only
+   * change the pick; the whole latest pick then goes out as one more save.
+   */
+  function setAddonCatalog(id, key, on) {
+    const addon = addonsData?.addons.find((a) => a.id === id);
+    if (!addon) return;
+    const ui = getAddonUi(id);
+    addonsRevision++;
+    ui.catalogError = null;
+    const save = ui.catalogSave ||= { confirmed: addon.catalogs, sent: new Set(), touched: new Set(), running: false };
+    save.touched.add(key);
+    updateAddonLocally(id, { catalogs: addon.catalogs.map((c) => (c.key === key ? { ...c, enabled: on } : c)) });
+    rerenderAddonCard(id);
+    if (!save.running) saveAddonCatalogs(id, ui);
+  }
+
+  async function saveAddonCatalogs(id, ui) {
+    const save = ui.catalogSave;
+    const pick = () => addonsData?.addons.find((a) => a.id === id)?.catalogs;
+    save.running = true;
+    let saved = false;
+    let failure = null;
+    while (save.touched.size && pick()) {
+      const sent = pick();
+      const checks = ui.catalogChecks;
+      save.sent = save.touched;
+      save.touched = new Set();
+      failure = null;
+      try {
+        const res = await apiJson("/api/v1/setup/addons", {
+          method: "POST",
+          body: { id, catalogs: sent.filter((c) => c.enabled).map((c) => c.key), validate: false },
+          timeoutMs: 15000,
+        });
+        if (checks === ui.catalogChecks) {
+          const answer = toAddonCatalogs(res?.addon?.catalogs);
+          save.confirmed = answer.length ? answer : sent;
+        } else {
+          // A check has listed the catalogs since this was sent: only the pick is news.
+          save.confirmed = save.confirmed.map((c) => ({ ...c, enabled: sent.find((k) => k.key === c.key)?.enabled ?? c.enabled }));
+        }
+        saved = true;
+      } catch (err) {
+        failure = err;
+        // A brain that said no says no again; anything else may work with the next pick.
+        if (err?.status >= 400 && err.status < 500) break;
+      }
+    }
+    ui.catalogSave = null;
+    addonsRevision++;
+    if (saved) invalidateBrowseShelves();
+    if (!pick()) return; // removed meanwhile
+    // What the brain last confirmed: after a refusal, that un-ticks the box again.
+    updateAddonLocally(id, { catalogs: save.confirmed });
+    if (failure && !requestSetupUnlock(failure)) {
+      ui.catalogError = addonErrorFeedback(failure, "Couldn’t save your catalog choices.");
+      haptic(18);
+    }
+    rerenderAddonCard(id);
+    if (ui.catalogError) {
+      // The box that was ticked can be far below the message, so say it where the viewer is too.
+      addonCatalogDom.get(addonCardNodes.get(id))?.error.scrollIntoView?.({ block: "nearest" });
+      toast(ui.catalogError.message);
+    }
+    if (addonsOutdated || failure?.code === "ADDON_NOT_FOUND" || failure?.code === "ADDON_MANAGED_ON_HOST") {
+      addonsOutdated = false;
+      loadAddons();
+    }
   }
 
   function rerenderAddonCard(id) {
@@ -14427,7 +15579,9 @@
     const diagAddons = Array.isArray(d.addons) ? d.addons.map(toAddonInfo).filter(Boolean) : null;
     const diagAdapters = Array.isArray(d.adapters) ? d.adapters.map(toServerInfo).filter(Boolean) : [];
     const hasProviderFault = providers.some(
-      (p) => p && (p.status === "invalid" || p.status === "unreachable"),
+      (p) => p && (p.status === "invalid" || p.status === "unreachable" ||
+        (p.runtime_health && !["unknown", "healthy"].includes(p.runtime_health.state)) ||
+        (!p.subscription?.stale && p.subscription?.days_remaining <= 7)),
     ) || (diagAddons || []).some((a) => a.status === "invalid" || a.status === "unreachable")
       || diagAdapters.some((a) => a.enabled && (a.status === "invalid" || a.status === "unreachable"));
     const noScrapers = d.builtin_scrapers === false && !(diagAddons || []).some(addonIsUsable);
@@ -14597,6 +15751,17 @@
         nameWrap.append(element("span", "diag-row-name", p.label || p.slot));
         const roleParts = [p.role, p.account?.username ? `@${p.account.username}` : null].filter(Boolean);
         if (roleParts.length) nameWrap.append(element("span", "diag-row-role", roleParts.join(" · ")));
+        const health = p.runtime_health;
+        const sub = p.subscription;
+        const details = [];
+        if (health?.state && health.state !== "unknown") details.push(health.state.replaceAll("_", " "));
+        if (health?.retry_after_secs > 0) details.push("Retry in " + health.retry_after_secs + "s");
+        if (sub?.plan) details.push(sub.plan);
+        if (sub?.state === "expired") details.push("Subscription expired");
+        else if (Number.isInteger(sub?.days_remaining)) details.push(sub.days_remaining + " days left");
+        if (Number.isFinite(sub?.quota_used_pct)) details.push(Math.round(sub.quota_used_pct) + "% used");
+        if (sub?.stale) details.push("Last known status");
+        if (details.length) nameWrap.append(element("span", "diag-row-role", details.join(" · ")));
         const info = formatStatusPill(p.status, p.configured);
         const pill = element("span", "status-pill", info.label);
         pill.dataset.tone = info.tone;
@@ -14877,19 +16042,23 @@
     container.replaceChildren(...cards);
   }
 
+  /** The probe button and both of its labels: CSS shows the long one, or the short one on phones. */
+  function setDiagnosticsProbing(probing) {
+    diagnosticsProbing = probing;
+    const button = $("diag-probe");
+    button.disabled = probing;
+    if (probing) button.setAttribute("aria-busy", "true");
+    else button.removeAttribute("aria-busy");
+    setText($("diag-probe-label"), probing ? "Checking providers…" : "Run live provider checks");
+    setText($("diag-probe-label-short"), probing ? "Checking…" : "Run checks");
+  }
+
   async function loadDiagnostics({ probe = false } = {}) {
     const reqId = ++diagnosticsReqId;
-    const probeBtn = $("diag-probe");
-    const probeLabel = $("diag-probe-label");
 
-    if (probe) {
-      diagnosticsProbing = true;
-      probeBtn.disabled = true;
-      probeBtn.setAttribute("aria-busy", "true");
-      setText(probeLabel, "Checking providers…");
-    } else if (!diagnosticsData) {
-      $("diag-loading").hidden = false;
-    }
+    // A plain load replaces a probe still in flight, whose own cleanup is then skipped.
+    if (probe || diagnosticsProbing) setDiagnosticsProbing(probe);
+    if (!probe && !diagnosticsData) $("diag-loading").hidden = false;
     renderInlineAlert($("diag-error"), null);
 
     try {
@@ -14947,12 +16116,7 @@
         err.hint || null,
       );
     } finally {
-      if (reqId === diagnosticsReqId && probe) {
-        diagnosticsProbing = false;
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-        setText(probeLabel, "Run live provider checks");
-      }
+      if (reqId === diagnosticsReqId && probe) setDiagnosticsProbing(false);
     }
   }
 
@@ -15031,6 +16195,8 @@
       node.dataset.subStream = prefs.subtitle_stream_styling || "velvet";
       node.dataset.subSfx = String(prefs.subtitle_speaker_sfx !== false);
     }
+    renderSubtitleOverlay();
+    renderSubsAppearanceControls();
   }
 
   function applyPlaybackPrefs(incoming) {
@@ -15553,6 +16719,13 @@
     setSetupToken(null);
     if (setupStatus) setupStatus.setup_unlocked = false;
     setupTokenPromptReason = null;
+    setupStatusReqId += 1;
+    addonsReqId += 1;
+    addonsData = null;
+    addonsLocked = null;
+    addonsError = null;
+    resetAddonForm();
+    renderAddonSection();
     updateTokenGate();
     renderSetupProgress();
     toast("Brain settings locked");
@@ -15588,10 +16761,26 @@
     }
   });
 
+  let diagCopyResetTimer = 0;
   $("diag-copy").addEventListener("click", async () => {
     if (!diagnosticsData) return;
     haptic();
     const ok = await copyString(JSON.stringify(diagnosticsData, null, 2));
+    if (ok) {
+      const btn = $("diag-copy");
+      const icon = $("diag-copy-icon");
+      if (btn?.dataset) btn.dataset.copied = "true";
+      setAttr(btn, "aria-label", "Copied");
+      setAttr(btn, "title", "Copied");
+      if (icon) icon.setAttribute("href", "#i-check");
+      clearTimeout(diagCopyResetTimer);
+      diagCopyResetTimer = setTimeout(() => {
+        if (btn?.dataset) delete btn.dataset.copied;
+        setAttr(btn, "aria-label", "Copy JSON");
+        setAttr(btn, "title", "Copy JSON");
+        if (icon) icon.setAttribute("href", "#i-copy");
+      }, 1800);
+    }
     toast(ok ? "Diagnostics JSON copied" : "Could not copy diagnostics JSON.");
   });
 
@@ -17162,14 +18351,35 @@
   }
 
   function failWatch(media) {
+    media.failedAt = titleTime();
     pauseVideo({ report: false });
     media.failed = true;
     clearTimeout(watch.holdTimer);
     watch.feeder?.destroy();
     watch.feeder = null;
     watch.lane = { kind: "handoff" };
-    setHold("Playback stalled here. You can keep watching in another app.");
+    setHold("Playback stalled here. You can retry or open it in another app.");
+    $("watch-retry-btn").hidden = false;
+    updateSkipPill(media.failedAt);
     renderWatch();
+  }
+
+  /** Retry after failWatch(): start this lane again where it stopped, with a fresh automatic recovery. */
+  function retryWatch() {
+    const session = watch.session;
+    const media = watchMedia;
+    if (!session || !media?.failed) return;
+    const at = media.failedAt;
+    const options = { autoplay: true, recoveryUsed: false };
+    $("watch-retry-btn").hidden = true;
+    if (session.playlist === "event") {
+      // resumeHere() asks the Brain for a new playlist, and ignores a player that is still marked failed.
+      media.failed = false;
+      watch.lane = watchLaneFor(session, screenCaps());
+      resumeHere(at, options);
+    } else {
+      attachSession(session, { at, ...options });
+    }
   }
 
   function pauseVideo({ report = true } = {}) {
@@ -17210,6 +18420,7 @@
     const inlineStream = watch.pendingInlineStream?.sid === session.sid ? watch.pendingInlineStream : null;
     if (inlineStream) watch.pendingInlineStream = null;
     detachMedia();
+    $("watch-retry-btn").hidden = true;
     const lane = watchLaneFor(session, screenCaps());
     watch.lane = lane;
     if (lane.kind === "handoff") {
@@ -17224,7 +18435,7 @@
     const media = watchMedia = {
       metadata: false, started: false, internalSeek: null, seekVersion: 0, frame: null,
       wantPlay: autoplay, autoplayPending: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
-      sustainedSince: 0, resuming: null, recoveryUsed, failed: false,
+      sustainedSince: 0, resuming: null, recoveryUsed, failed: false, failedAt: mediaStart,
     };
     clearTimeout(watch.holdTimer);
     setHold("Getting it ready…");
@@ -17435,6 +18646,8 @@
     watch.subBlobUrl = null;
   }
 
+  const END_OF_TITLE = 1e9;
+
   function mergeCoveredRanges(ranges, from, until) {
     if (!Number.isFinite(from) || !Number.isFinite(until) || until <= from) return ranges;
     const next = [...ranges, [from, until]].sort((a, b) => a[0] - b[0]);
@@ -17461,7 +18674,10 @@
   function ensureScriptTextTrack() {
     if (!watch.subTrack && canUseScriptTextTrack()) {
       watch.subTrack = watchVideo.addTextTrack("subtitles", "Subtitles", "");
-      if (watch.subTrack) watch.subTrack.mode = "disabled";
+      if (watch.subTrack) {
+        watch.subTrack.mode = "disabled";
+        watch.subTrack.addEventListener?.("cuechange", renderSubtitleOverlay);
+      }
     }
     return watch.subTrack;
   }
@@ -17479,9 +18695,11 @@
 
   function resetScriptSubState() {
     watch.subState.gen += 1;
+    watch.subtitleClock = null;
     watch.subState.sid = "";
     watch.subState.subId = -1;
     watch.subState.url = "";
+    watch.subState.wanted = "";
     watch.subState.progressive = false;
     watch.subState.cuesByKey = new Map();
     watch.subState.covered = [];
@@ -17493,8 +18711,9 @@
   }
 
   function makeVttCue(entry, offset) {
-    const start = Math.max(0, entry.start - offset);
-    const end = Math.max(0, entry.end - offset);
+    const shift = Number(watch.subOffset) || 0;
+    const start = Math.max(0, entry.start + shift - offset);
+    const end = Math.max(0, entry.end + shift - offset);
     if (end <= start) return null;
     const cue = new globalThis.VTTCue(start, end, entry.text);
     if (entry.line) {
@@ -17517,6 +18736,7 @@
     const track = watch.subTrack;
     if (!track || watch.subState.subId < 0) return;
     const offset = watchOffset();
+    watch.subState.offset = offset;
     const list = track.cues ? Array.from(track.cues) : [];
     for (const cue of list) {
       try { track.removeCue(cue); } catch { /* ignore */ }
@@ -17531,10 +18751,28 @@
     track.mode = watch.subId >= 0 ? "showing" : "disabled";
   }
 
+  /** The subtitle and timing a URL asks for, without the media revision and session token. */
+  function subtitleKey(raw) {
+    const url = new URL(raw, location.href);
+    url.searchParams.delete("v");
+    url.searchParams.delete("c");
+    return url.pathname + url.search;
+  }
+
+  /** The cues on screen now have the timing last asked for. */
+  function settleClock(sub) {
+    const clock = watch.subtitleClock;
+    if (!clock?.variant || clock.id !== sub.sync_id || clock.original === clock.nextOriginal) return;
+    clock.original = clock.nextOriginal;
+    renderSubsSheet();
+  }
+
   async function fetchSubtitleWindow(session, sub, fromSecs, { swap = false, gen } = {}) {
     const st = watch.subState;
     if (st.gen !== gen || watch.session?.sid !== session.sid || watch.subId !== sub.id) return;
     st.inflight = true;
+    st.request = sub.vtt_url;
+    const key = subtitleKey(sub.vtt_url);
     const sep = sub.vtt_url.includes("?") ? "&" : "?";
     const reqUrl = new URL(`${sub.vtt_url}${sep}from=${Math.max(0, fromSecs).toFixed(3)}`, location.href).href;
     const prevMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
@@ -17547,12 +18785,21 @@
       if (!track) return;
       const parsed = parseWebVtt(raw);
       if (swap) {
+        // The cues on screen are only given up for ones that cover the same moment. One that ends
+        // just before it does not: no margin here.
+        const { from, until, complete } = parsed.note || (parsed.cues.length ? { from: 0, until: END_OF_TITLE } : {});
+        const at = Math.max(0, titleTime());
+        if (!(from <= at && at < (complete ? END_OF_TITLE : until))) throw new Error("no captions here yet");
+      }
+      st.url = key;
+      if (swap) {
         clearScriptCues();
         st.cuesByKey = new Map();
         st.covered = [];
         st.complete = false;
       }
       const offset = watchOffset();
+      st.offset = offset;
       for (const c of parsed.cues) {
         const key = `${c.start.toFixed(3)}|${c.end.toFixed(3)}|${c.text}`;
         if (st.cuesByKey.has(key)) continue;
@@ -17565,8 +18812,10 @@
         }
       }
       if (parsed.note) {
-        st.covered = mergeCoveredRanges(st.covered, parsed.note.from, parsed.note.until);
-        st.complete = Boolean(parsed.note.complete);
+        // `complete` means nothing follows the window. What precedes it may still be missing.
+        const until = parsed.note.complete ? END_OF_TITLE : parsed.note.until;
+        st.covered = mergeCoveredRanges(st.covered, parsed.note.from, until);
+        st.complete = st.covered.length === 1 && st.covered[0][0] <= 0.5 && st.covered[0][1] >= END_OF_TITLE;
         const newMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
         if (!st.complete && newMaxUntil <= prevMaxUntil && !swap) {
           st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
@@ -17579,6 +18828,9 @@
         st.complete = !sub.progressive;
       }
       track.mode = watch.subId === sub.id ? "showing" : "disabled";
+      // A paused picture sends no timeupdate: draw the new cues now.
+      renderSubtitleOverlay();
+      settleClock(sub);
     } catch {
       if (st.gen === gen) {
         st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
@@ -17592,8 +18844,15 @@
   function pokeSubtitles({ sought = false } = {}) {
     const session = watch.session;
     const st = watch.subState;
-    if (!session || st.subId < 0 || !st.progressive || st.complete || st.inflight) return;
+    if (!session || st.subId < 0 || st.inflight) return;
+    const swapping = st.url !== st.wanted;
+    if (!swapping && (!st.progressive || st.complete)) return;
     if (!sought && Date.now() < st.retryAt) return;
+    if (swapping) {
+      // The last try failed. The old cues stay up until this one lands.
+      addSubtitleTracks(session);
+      return;
+    }
     const sub = (session.subtitles || []).find((s) => s.id === st.subId);
     if (!sub) return;
     const pos = Math.max(0, titleTime());
@@ -17605,8 +18864,67 @@
     }
   }
 
+  function applyTiming(session, sub, original) {
+    const clock = watch.subtitleClock;
+    if (!clock?.variant || clock.id !== sub.sync_id) return;
+    const url = new URL(sub.vtt_url, location.href);
+    url.searchParams.delete("original");
+    url.searchParams.delete("timing");
+    if (original) url.searchParams.set("original", "1");
+    else url.searchParams.set("timing", clock.variant);
+    clock.nextOriginal = original;
+    sub.vtt_url = url.pathname + url.search;
+    addSubtitleTracks(session);
+  }
+
+  function pollSubtitleTiming(session, sub) {
+    const id = sub?.sync_id;
+    if (!id) { watch.subtitleClock = null; return; }
+    const original = watch.subOriginal.has(`${session.sid}|${sub.id}`);
+    const prev = watch.subtitleClock;
+    if (prev?.sid === session.sid && prev.id === id && prev.audio === session.audio_index) {
+      if (prev.variant) {
+        const url = new URL(sub.vtt_url, location.href);
+        url.searchParams.set(prev.nextOriginal ? "original" : "timing", prev.nextOriginal ? "1" : prev.variant);
+        sub.vtt_url = url.pathname + url.search;
+      }
+      return;
+    }
+    const clock = watch.subtitleClock = { sid: session.sid, id, audio: session.audio_index };
+    if (original) {
+      const url = new URL(sub.vtt_url, location.href);
+      url.searchParams.set("original", "1");
+      sub.vtt_url = url.pathname + url.search;
+    }
+    const live = () => watch.subtitleClock === clock && watch.session?.sid === session.sid &&
+      watch.session.audio_index === clock.audio && watch.subId === sub.id;
+    async function poll(left) {
+      if (!live()) return;
+      try {
+        const info = await apiJson("/api/v1/subtitles/sync?id=" + encodeURIComponent(id), { includeSetupToken: false });
+        if (!live()) return;
+        if (info.state === "pending" && left > 1) {
+          // A busy Brain keeps the question open, so ask on, but rarely.
+          setTimeout(() => poll(left - 1), left > 18 ? 1000 : 10000);
+          return;
+        }
+        const active = watch.session.subtitles.find((s) => s.id === sub.id);
+        if (!active || active.sync_id !== id) return;
+        if (!watch.subTouched && info.auto_subtitle != null && watch.session.subtitles.some((s) => s.id === Number(info.auto_subtitle))) {
+          watch.session.auto_subtitle = Number(info.auto_subtitle);
+          if (autoPickSubtitle(watch.session)) { addSubtitleTracks(watch.session); renderWatch(); return; }
+        }
+        if (info.state !== "timed" || !info.variant) return;
+        clock.variant = info.variant;
+        applyTiming(watch.session, active, watch.subOriginal.has(`${session.sid}|${sub.id}`));
+      } catch { /* The published track stays playable. */ }
+    }
+    poll(40);
+  }
+
   function addSubtitleTracks(session) {
     const active = (session?.subtitles || []).find((s) => s.id === watch.subId) || null;
+    pollSubtitleTiming(session, active);
     if (canUseScriptTextTrack()) {
       // Remove any legacy <track> elements once script-owned TextTrack is active.
       if (watch.activeTrackEl) {
@@ -17624,12 +18942,23 @@
         return;
       }
       const st = watch.subState;
-      const sameTrack = st.sid === session.sid && st.subId === active.id;
-      if (sameTrack) {
-        // Offset or URL revision changed on the same subtitle track: rebase in-place without refetching.
-        st.url = active.vtt_url;
+      const wanted = subtitleKey(active.vtt_url);
+      const known = st.sid === session.sid && st.subId === active.id;
+      // Whatever is on screen moves with the player's clock at once, loaded anew or not.
+      if (st.sid === session.sid && st.offset !== watchOffset()) rebaseScriptSubtitles();
+      // A load under an old media revision is refused, so only an identical one is waited for.
+      if (known && (st.url === wanted || (st.inflight && st.request === active.vtt_url))) {
+        if (st.url === wanted) {
+          // Going back to the timing on screen: drop a change that has not landed.
+          if (st.wanted !== wanted) {
+            st.gen += 1;
+            st.inflight = false;
+          }
+          st.wanted = wanted;
+          rebaseScriptSubtitles();
+          settleClock(active);
+        }
         st.progressive = Boolean(active.progressive);
-        rebaseScriptSubtitles();
         applySubs();
         return;
       }
@@ -17637,13 +18966,16 @@
       const swap = st.subId >= 0 && st.sid === session.sid;
       st.gen += 1;
       const gen = st.gen;
+      if (!known || st.wanted !== wanted) {
+        st.backoffMs = 0;
+        st.retryAt = 0;
+      }
+      if (!known) st.url = "";
       st.sid = session.sid;
       st.subId = active.id;
-      st.url = active.vtt_url;
+      st.wanted = wanted;
       st.progressive = Boolean(active.progressive);
       st.inflight = false;
-      st.backoffMs = 0;
-      st.retryAt = 0;
       if (!swap) {
         st.cuesByKey = new Map();
         st.covered = [];
@@ -17691,6 +19023,7 @@
         if (track.dataset) track.dataset.sourceUrl = nextUrl;
         track.src = srcUrl;
         watchVideo.append(track);
+        track.track?.addEventListener?.("cuechange", renderSubtitleOverlay);
         watch.activeTrackEl = track;
         applySubs();
       };
@@ -17714,6 +19047,251 @@
     }
   }
 
+  function resolveSubtitleBand(entry, streamStyling = "velvet") {
+    if (streamStyling !== "as_authored") return "bottom";
+    const line = entry?.line;
+    if (!line) return "bottom";
+    if (line.pct) return line.value < 25 ? "top" : "bottom";
+    return line.value >= 0 && line.value <= 2 ? "top" : "bottom";
+  }
+
+  function decodeHtmlEntities(text) {
+    return String(text || "")
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;|&apos;/g, "'")
+      .replace(/&nbsp;/g, " ");
+  }
+
+  /**
+   * Build safe DOM nodes for one normalized subtitle cue (mirrors CaptionNormalizer.kt):
+   * strips gaudy inline VTT/HTML paint (<font>, <c.*>, {\...}) while preserving <i>/<em>/<b>
+   * and Velvet semantic SFX ([...], (...)) and speaker labels (NAME:).
+   */
+  function buildSubtitleCueElement(rawText, { align = null, streamStyling = "velvet", speakerSfx = true, highContrast = false } = {}) {
+    const box = element("div", "watch-sub-cue");
+    if (streamStyling === "as_authored" && (align === "left" || align === "start")) box.dataset.align = "left";
+    else if (streamStyling === "as_authored" && (align === "right" || align === "end")) box.dataset.align = "right";
+    const semantic = streamStyling === "velvet" && speakerSfx && !highContrast;
+    // Strip ASS brace tags and non-semantic VTT/HTML tags, keeping only <i>/<em>/<b> markers.
+    const cleaned = String(rawText || "")
+      .replace(/\{[^}]*\}/g, "")
+      .replace(/<\/?(?!(?:i|em|b)\b)[a-z][^>]*>/gi, "");
+    const lines = cleaned.split("\n").map((l) => l.trim()).filter(Boolean);
+    lines.forEach((line, idx) => {
+      if (idx > 0) box.append(document.createTextNode("\n"));
+      const plainLine = decodeHtmlEntities(line.replace(/<\/?(?:i|em|b)>/gi, "")).trim();
+      if (semantic && (/^\[[^\]]+\]$/.test(plainLine) || /^\([^)]+\)$/.test(plainLine))) {
+        box.append(element("span", "watch-sub-sfx", plainLine));
+        return;
+      }
+      let rest = line;
+      if (semantic) {
+        const spk = /^((?:[A-Z][A-Z0-9 .'-]{1,22}):)\s+(.*)$/.exec(rest);
+        if (spk) {
+          box.append(element("span", "watch-sub-speaker", decodeHtmlEntities(spk[1]) + " "));
+          rest = spk[2];
+        }
+      }
+      const tokenRe = /<(\/?)(i|em|b)>/gi;
+      let italic = false;
+      let bold = false;
+      let cursor = 0;
+      let m;
+      const pushRun = (seg) => {
+        const decoded = decodeHtmlEntities(seg);
+        if (!decoded) return;
+        if (italic && bold) {
+          const bNode = document.createElement("b");
+          const iNode = document.createElement("i");
+          iNode.textContent = decoded;
+          bNode.append(iNode);
+          box.append(bNode);
+        } else if (italic) {
+          const iNode = document.createElement("i");
+          iNode.textContent = decoded;
+          box.append(iNode);
+        } else if (bold) {
+          const bNode = document.createElement("b");
+          bNode.textContent = decoded;
+          box.append(bNode);
+        } else {
+          box.append(document.createTextNode(decoded));
+        }
+      };
+      while ((m = tokenRe.exec(rest)) !== null) {
+        if (m.index > cursor) pushRun(rest.slice(cursor, m.index));
+        const closing = m[1] === "/";
+        const tag = m[2].toLowerCase();
+        if (tag === "b") bold = !closing;
+        else italic = !closing;
+        cursor = tokenRe.lastIndex;
+      }
+      if (cursor < rest.length) pushRun(rest.slice(cursor));
+    });
+    return box;
+  }
+
+  function activeOverlayEntries() {
+    if (!watch.session || watch.subId < 0) return [];
+    const shift = Number(watch.subOffset) || 0;
+    const now = titleTime();
+    if (watch.subState.subId === watch.subId && watch.subState.cuesByKey.size > 0) {
+      const hits = [];
+      for (const entry of watch.subState.cuesByKey.values()) {
+        const s = entry.start + shift;
+        const e = entry.end + shift;
+        if (now >= s && now < e) hits.push(entry);
+      }
+      return hits;
+    }
+    const list = watchVideo.textTracks;
+    if (!list) return [];
+    const hits = [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      if (t?.mode !== "showing" || !t.activeCues) continue;
+      for (let j = 0; j < t.activeCues.length; j++) {
+        const c = t.activeCues[j];
+        if (!c?.text) continue;
+        const line = typeof c.line === "number" && Number.isFinite(c.line)
+          ? { value: c.line, pct: c.snapToLines === false }
+          : null;
+        hits.push({ text: c.text, line, align: c.align || null });
+      }
+    }
+    return hits;
+  }
+
+  function renderSubtitleOverlay() {
+    const layer = $("watch-sub-layer");
+    const topBand = $("watch-sub-top");
+    const bottomBand = $("watch-sub-bottom");
+    if (!layer || !topBand || !bottomBand) return;
+    const entries = activeOverlayEntries();
+    if (!entries.length) {
+      if (topBand.children?.length) topBand.replaceChildren();
+      if (bottomBand.children?.length) bottomBand.replaceChildren();
+      if (layer.dataset) layer.dataset.hasBottom = "false";
+      return;
+    }
+    const prefs = sessionPrefs();
+    const opts = {
+      streamStyling: prefs.subtitle_stream_styling || "velvet",
+      speakerSfx: prefs.subtitle_speaker_sfx !== false,
+      highContrast: (prefs.subtitle_style || "minimal") === "high_contrast",
+    };
+    const topNodes = [];
+    const bottomNodes = [];
+    for (const entry of entries) {
+      const node = buildSubtitleCueElement(entry.text, { ...opts, align: entry.align });
+      if (!node.textContent?.trim()) continue;
+      if (resolveSubtitleBand(entry, opts.streamStyling) === "top") topNodes.push(node);
+      else bottomNodes.push(node);
+    }
+    topBand.replaceChildren(...topNodes);
+    bottomBand.replaceChildren(...bottomNodes);
+    if (layer.dataset) layer.dataset.hasBottom = String(bottomNodes.length > 0);
+  }
+
+  function showWatchSeekToast(text) {
+    const el = $("watch-seek-toast");
+    if (!el) return;
+    setText(el, text);
+    el.hidden = false;
+    clearTimeout(watch.seekToastTimer);
+    watch.seekToastTimer = setTimeout(() => { el.hidden = true; }, 1100);
+  }
+
+  function setSubtitleOffset(nextOffset) {
+    const clamped = Math.max(-10, Math.min(10, Math.round(nextOffset * 10) / 10));
+    watch.subOffset = Math.abs(clamped) < 0.01 ? 0 : clamped;
+    rebaseScriptSubtitles();
+    renderSubtitleOverlay();
+    renderSubsAppearanceControls();
+  }
+
+  function toggleSubtitlesShortcut() {
+    const subs = watch.session?.subtitles || [];
+    if (!subs.length) {
+      showWatchSeekToast("No subtitles");
+      return;
+    }
+    if (watch.subId >= 0) {
+      watch.lastSubId = watch.subId;
+      chooseSubtitle(-1);
+      showWatchSeekToast("Subtitles off");
+    } else {
+      const target = subs.find((s) => s.id === watch.lastSubId) || subs[0];
+      chooseSubtitle(target.id);
+      showWatchSeekToast(`Subtitles: ${target.label || languageName(target.lang) || "On"}`);
+    }
+  }
+
+  /** Intro and recap marks for the episode, from the Brain (`EpisodeSegmentsResponse`, in milliseconds). */
+  async function fetchWatchSegments(session) {
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    updateSkipPill(0);
+    if (!session || sessionPrefs().skip_segments === "off") return;
+    const tmdbId = tmdbIdOf(session.media_id);
+    const season = positiveInt(session.season);
+    const episode = positiveInt(session.episode);
+    if (!tmdbId || !season || !episode) return;
+    const sid = session.sid;
+    // The Brain needs the length to look up anime openings and to drop marks made for another cut.
+    const durationMs = Math.round(Number(session.duration_secs) * 1000);
+    const query = durationMs > 0 ? `?actual_duration_ms=${durationMs}` : "";
+    try {
+      const res = await getJson(`/api/v1/series/${tmdbId}/season/${season}/episode/${episode}/segments${query}`);
+      if (watch.session?.sid !== sid) return;
+      watch.segments = (Array.isArray(res?.segments) ? res.segments : [])
+        .filter((s) => (s?.kind === "intro" || s?.kind === "recap")
+          && Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms)
+          && s.start_ms >= 0 && s.end_ms - s.start_ms >= 3000)
+        .map((s) => ({ kind: s.kind, start: s.start_ms / 1000, end: s.end_ms / 1000 }));
+      updateSkipPill(titleTime());
+    } catch { /* playback never waits for these */ }
+  }
+
+  /** The TV's rule: "auto_intros" leaves recaps to the viewer, "auto_all" skips both. */
+  function skipsAutomatically(kind) {
+    const mode = sessionPrefs().skip_segments;
+    return mode === "auto_all" || (mode === "auto_intros" && kind === "intro");
+  }
+
+  function activeSkipSegment(pos) {
+    if (!watch.session || watch.lane?.kind === "handoff" || sessionPrefs().skip_segments === "off") return null;
+    for (const seg of watch.segments) {
+      if (pos >= seg.start && pos < seg.end - 2) return seg;
+    }
+    return null;
+  }
+
+  function updateSkipPill(pos) {
+    const pill = $("watch-skip-pill");
+    if (!pill) return;
+    const seg = activeSkipSegment(pos);
+    if (!seg) {
+      pill.hidden = true;
+      return;
+    }
+    const key = `${seg.kind}:${seg.start}`;
+    if (skipsAutomatically(seg.kind) && watchVideo.paused === false && watch.pendingSeek === null && !watch.skippedSegs.has(key)) {
+      watch.skippedSegs.add(key);
+      seekTitle(seg.end);
+      showWatchSeekToast(seg.kind === "recap" ? "Skipped recap" : "Skipped intro");
+      pill.hidden = true;
+      return;
+    }
+    const isAnime = kindFor(watch.session.media_id) === "anime";
+    const label = seg.kind === "recap" ? "Skip recap" : isAnime ? "Skip opening" : "Skip intro";
+    setText($("watch-skip-label"), label);
+    pill.hidden = false;
+  }
+
   function applySubs() {
     const scriptTrack = watch.subTrack || null;
     const wantTrack = scriptTrack && watch.subState.subId >= 0
@@ -17729,6 +19307,7 @@
       }
     }
     if (wantTrack) wantTrack.mode = watch.subId >= 0 ? "showing" : "disabled";
+    renderSubtitleOverlay();
   }
 
   async function refreshSessionInfo(session) {
@@ -18164,8 +19743,16 @@
     watch.timerStopped = false;
     watch.resumeAt = null;
     watch.subId = -1;
+    watch.lastSubId = -1;
+    watch.subOffset = 0;
+    watch.buffering = false;
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
+    if ($("watch-skip-pill")) $("watch-skip-pill").hidden = true;
     watch.activeTrackEl = null;
     watch.subTouched = false;
+    watch.subOriginal.clear();
     watch.subAuto = false;
     resetScriptSubState();
     watch.audioBusy = false;
@@ -18181,6 +19768,7 @@
     attachSession(watch.session);
     render();
     refreshSessionInfo(watch.session);
+    fetchWatchSegments(watch.session);
   }
 
   function claimHere() {
@@ -18398,6 +19986,13 @@
     watch.sending = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     watch.fsScrubbing = false;
+    watch.subOffset = 0;
+    watch.buffering = false;
+    watch.segments = [];
+    watch.skippedSegs = new Set();
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
+    if ($("watch-skip-pill")) $("watch-skip-pill").hidden = true;
+    renderSubtitleOverlay();
     for (const id of ["watch-audio-sheet", "watch-subs-sheet"]) if ($(id).open) $(id).close();
     setHud(false);
     setHold("");
@@ -18615,6 +20210,7 @@
               break;
             }
             watch.session = mergeSession(watch.session, next);
+            if (watch.subState.offset !== watchOffset()) rebaseScriptSubtitles();
             watch.mutResumeTarget = item.at;
             watch.pendingSeek = Math.max(0, item.at - watchOffset());
             lastAttach = { at: item.at, recoveryUsed: item.recoveryUsed };
@@ -18767,7 +20363,68 @@
         onPick: () => chooseSubtitle(sub.id),
       })),
     ];
+    const clock = watch.subtitleClock;
+    const idx = subs.findIndex((sub) => sub.id === watch.subId && sub.sync_id === clock?.id);
+    if (idx >= 0 && typeof clock?.original === "boolean") {
+      rows.splice(idx + 2, 0, watchOption({
+        label: clock.original ? "Time to this file" : "Original timing",
+        checked: false,
+        detail: clock.original ? "Original timing" : "Timed to this file",
+        onPick: () => {
+          const key = `${watch.session.sid}|${subs[idx].id}`;
+          if (clock.original) watch.subOriginal.delete(key);
+          else watch.subOriginal.add(key);
+          applyTiming(watch.session, subs[idx], !clock.original);
+        },
+      }));
+    }
     $("watch-subs-list").replaceChildren(...rows);
+    renderSubsAppearanceControls();
+  }
+
+  function applyQuickSubPref(key, value) {
+    watch.prefs = { ...sessionPrefs(), [key]: value };
+    applySubtitleAppearanceToStage();
+    if (profiles.id !== "guest" && viewerIdFor(watch.audience) === profiles.id) {
+      patchPlaybackPrefs({ [key]: value });
+    }
+  }
+
+  function renderSubsAppearanceControls() {
+    const prefs = sessionPrefs();
+    const mountPills = (id, key, options) => {
+      const box = $(id);
+      if (!box) return;
+      if (box.children.length !== options.length) {
+        box.replaceChildren(...options.map(([val, label]) => {
+          const btn = element("button", "watch-sub-pill", label);
+          btn.type = "button";
+          btn.setAttribute("role", "radio");
+          btn.addEventListener("click", (e) => {
+            e?.stopPropagation?.();
+            haptic();
+            applyQuickSubPref(key, val);
+          });
+          return btn;
+        }));
+      }
+      // Updated in place: rebuilding the row would drop keyboard focus from the pill just chosen.
+      const current = Math.max(0, options.findIndex(([val]) => val === prefs[key]));
+      [...box.children].forEach((btn, index) => {
+        setAttr(btn, "aria-checked", String(index === current));
+        btn.tabIndex = index === current ? 0 : -1;
+      });
+    };
+    mountPills("watch-sub-size-pills", "subtitle_size", [["small", "Small"], ["default", "Default"], ["large", "Large"]]);
+    mountPills("watch-sub-style-pills", "subtitle_style", [["minimal", "Minimal"], ["glass", "Glass"], ["cinema", "Cinema"], ["high_contrast", "High"]]);
+    mountPills("watch-sub-pos-pills", "subtitle_position", [["low", "Low"], ["default", "Default"], ["raised", "Raised"]]);
+    const valEl = $("watch-sub-offset-val");
+    if (valEl) {
+      const o = Number(watch.subOffset) || 0;
+      setText(valEl, `${o > 0 ? "+" : ""}${o.toFixed(1)}s`);
+    }
+    const resetEl = $("watch-sub-offset-reset");
+    if (resetEl) resetEl.hidden = Math.abs(Number(watch.subOffset) || 0) < 0.01;
   }
 
   async function openSubsSheet() {
@@ -19116,6 +20773,9 @@
 
   /** Every way a screen can leave full screen keeps the button honest and frees the rotation lock. */
   function onFullscreenChange() {
+    const fsStage = $("watch-stage");
+    if (fsStage?.dataset) fsStage.dataset.nativeFs = String(Boolean(watchVideo?.webkitDisplayingFullscreen));
+    renderSubtitleOverlay();
     if (!isFullscreen()) {
       unlockOrientation();
       if (watch.fsScrubbing) {
@@ -19167,6 +20827,11 @@
     setAttr(fsScrub, "aria-valuetext", `${clock(fsShown)} of ${clock(duration)}`);
     setText($("watch-fs-pos"), clock(fsShown));
     setText($("watch-fs-dur"), duration > 0 ? clock(duration) : "");
+    const remEl = $("watch-fs-rem");
+    if (remEl) {
+      const remMins = duration > 0 ? Math.max(0, Math.ceil((duration - fsShown) / 60)) : 0;
+      setText(remEl, duration > 0 && remMins > 0 ? `· ${remMins >= 60 ? `${Math.floor(remMins / 60)}h ${remMins % 60}m` : `${remMins}m`} left` : "");
+    }
     const playing = watchVideo.paused === false;
     setText($("watch-ends"), playing && duration > position ? `Ends at ${timeFmt.format(new Date(Date.now() + (duration - position) * 1000))}` : "");
     const sleepLabel = sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session));
@@ -19251,6 +20916,8 @@
     setAttr($("watch-fs-subs"), "aria-label", `Subtitles: ${subsValue}`);
     setText($("watch-fs-title"), session?.title || watch.opening?.title || "");
     setText($("watch-fs-subtitle"), session?.subtitle || watch.opening?.subtitle || "");
+    setText($("watch-fs-truth"), session?.truth || "");
+    if ($("watch")?.dataset) $("watch").dataset.buffering = String(Boolean(watch.buffering));
     setAttr($("watch-fs-play-icon"), "href", paused ? "#i-play" : "#i-pause");
     setAttr($("watch-fs-play"), "aria-label", playLabel);
     for (const id of ["watch-fs-play", "watch-fs-back", "watch-fs-forward", "watch-fs-scrub"]) $(id).disabled = !session || handoff;
@@ -19322,9 +20989,12 @@
     mediaCache.clear();
     continueAbort?.abort();
     continueGen++;
+    // "ready-rail" left the page when Newly Ready moved into Saved (#78);
+    // skip any rail the page no longer has instead of throwing mid-reset.
     for (const type of ["continue", "ready"]) {
-      $(`${type}-rail`).hidden = true;
-      $(`${type}-track`).replaceChildren();
+      const rail = $(`${type}-rail`);
+      if (rail) rail.hidden = true;
+      $(`${type}-track`)?.replaceChildren();
     }
     radar.items = [];
     radar.home = [];
@@ -19335,6 +21005,7 @@
     browse.savedRemovals = null;
     browse.loaded = false;
     browse.categories = [];
+    browse.anime = [];
     browse.feed = null;
     browse.groupKey = null;
     browse.selection.clear();
@@ -19347,7 +21018,22 @@
     seasonData = null;
   }
 
+  function clearDiagnostics() {
+    diagnosticsReqId += 1;
+    diagnosticsData = null;
+    lanTelemetryData = null;
+    seasonData = null;
+    diagnosticsProbed = false;
+    $("diag-loading").hidden = true;
+    if (diagnosticsProbing) setDiagnosticsProbing(false);
+    $("diag-content")?.replaceChildren();
+    $("diag-copy").disabled = true;
+    $("tab-diag-badge").hidden = true;
+    renderInlineAlert($("diag-error"), null);
+  }
+
   function clearPersonalViews(keepShare) {
+    clearDiagnostics();
     cancelReturnToRemote();
     hideToast();
     hideThrow();
@@ -19373,7 +21059,6 @@
     radar.writing = null;
     radar.dirty = false;
     if (setupSheet.open && activeSetupTab === "diagnostics") {
-      renderDiagnostics();
       loadDiagnostics();
     }
     playbackPrefs = profiles.id === "household" ? readCachedPlaybackPrefs() : { ...DEFAULT_PLAYBACK_PREFS };
@@ -19393,6 +21078,8 @@
   // state and reload visible lists while keeping profile editor, pending writes,
   // Watch Here, and playbackPrefs intact.
   function invalidatePolicyViews() {
+    clearDiagnostics();
+    if (setupSheet.open && activeSetupTab === "diagnostics") loadDiagnostics();
     resetPersonalCatalogViews(true);
     if (app.dataset.mode === "browse") loadBrowse();
     else if (profiles.id !== "guest") loadContinue({ refreshRadar: true });
@@ -19411,6 +21098,8 @@
     if (profiles.device !== room) profiles.list = null;
     profiles.device = room;
     profiles.id = id;
+    browse.userPickedSection = false;
+    browse.librarySort = "recent";
     const keepShare = sharedInput && $("search-sheet").open
       && (initialRoom === "devices" || (initialRoom === "profiles" && Boolean(roster)));
     clearPersonalViews(keepShare);
@@ -19689,19 +21378,7 @@
     resetSourceForms();
     setupStatusReqId += 1;
     setupStatus = null;
-    diagnosticsReqId += 1;
-    diagnosticsData = null;
-    diagnosticsProbed = false;
-    if (diagnosticsProbing) {
-      diagnosticsProbing = false;
-      const probeBtn = $("diag-probe");
-      if (probeBtn) {
-        probeBtn.disabled = false;
-        probeBtn.removeAttribute("aria-busy");
-      }
-      setText($("diag-probe-label"), "Run live provider checks");
-    }
-    $("diag-content")?.replaceChildren();
+    clearDiagnostics();
     if (setupSheet?.open) {
       renderInlineAlert($("setup-error"), null);
       renderInlineAlert($("diag-error"), null);
@@ -20719,6 +22396,31 @@
   $("watch-fs-forward").addEventListener("click", pokeHud(() => { haptic(); seekBy(currentSeekStepSecs()); }));
   $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
   $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
+  $("watch-stage")?.addEventListener("pointermove", (event) => {
+    if (event?.pointerType === "touch" || !stageFullscreen()) return;
+    const now = Date.now();
+    if (now - watch.lastPointerHudAt < 250) return;
+    watch.lastPointerHudAt = now;
+    showHud();
+  });
+  $("watch-skip-pill")?.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+    const seg = activeSkipSegment(titleTime());
+    if (!seg) return;
+    haptic();
+    watch.skippedSegs.add(`${seg.kind}:${seg.start}`);
+    seekTitle(seg.end);
+    showWatchSeekToast(seg.kind === "recap" ? "Skipped recap" : "Skipped intro");
+    updateSkipPill(seg.end);
+  });
+  $("watch-retry-btn")?.addEventListener("click", (event) => {
+    event?.stopPropagation?.();
+    haptic();
+    retryWatch();
+  });
+  $("watch-sub-offset-minus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) - 0.5); });
+  $("watch-sub-offset-plus")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset((watch.subOffset || 0) + 0.5); });
+  $("watch-sub-offset-reset")?.addEventListener("click", (e) => { e?.stopPropagation?.(); haptic(); setSubtitleOffset(0); });
   $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
   $("watch-night-inline").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
   (() => {
@@ -20734,6 +22436,7 @@
   // Arrows move focus through audio and subtitle track lists; Enter/Space commits (WCAG 2.1.1).
   radioKeys($("watch-subs-list"), { select: false });
   radioKeys($("watch-audio-tracks"), { select: false });
+  for (const id of ["watch-sub-size-pills", "watch-sub-style-pills", "watch-sub-pos-pills"]) radioKeys($(id));
   // Keep fullscreen HUD pinned while keyboard focus stays inside the overlay.
   const fsOverlay = $("watch-fs-overlay");
   fsOverlay?.addEventListener("focusin", () => {
@@ -20767,8 +22470,8 @@
   for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
   // iPhone Safari's native video player announces itself on the <video>, not the document.
   for (const type of ["webkitbeginfullscreen", "webkitendfullscreen"]) watchVideo.addEventListener(type, onFullscreenChange);
-  $("watch-back").addEventListener("click", () => { haptic(); seekBy(-currentSeekStepSecs()); });
-  $("watch-forward").addEventListener("click", () => { haptic(); seekBy(currentSeekStepSecs()); });
+  $("watch-back").addEventListener("click", () => { haptic(); const s = currentSeekStepSecs(); seekBy(-s); showWatchSeekToast(`−${s}s`); });
+  $("watch-forward").addEventListener("click", () => { haptic(); const s = currentSeekStepSecs(); seekBy(s); showWatchSeekToast(`+${s}s`); });
   $("watch-subs-search")?.addEventListener("click", () => { haptic(); searchOnlineSubtitles(); });
   $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
   $("watch-sleep").addEventListener("click", cycleSleep);
@@ -20821,6 +22524,8 @@
     applyPendingSeek();
     sampleWatchTime(watchMedia);
     pokeSubtitles({ sought: true });
+    renderSubtitleOverlay();
+    updateSkipPill(titleTime());
     awaitWatchFrame();
   });
   watchVideo.addEventListener("progress", () => applyPendingSeek());
@@ -20832,6 +22537,8 @@
     watch.feeder?.poke();
     applyPendingSeek();
     pokeSubtitles();
+    renderSubtitleOverlay();
+    updateSkipPill(titleTime());
     watchProgress();
     awaitWatchFrame();
     renderWatchTimes();
@@ -20843,8 +22550,12 @@
     if (watchMedia) watchMedia.sample = null;
     clearTimeout(watch.holdTimer);
     watch.holdTimer = setTimeout(() => {
-      if (watch.session && !watch.hold) setHold("Loading…");
-    }, 700);
+      if (watch.session && !watch.hold) {
+        watch.buffering = true;
+        if ($("watch")?.dataset) $("watch").dataset.buffering = "true";
+        setHold("Loading…");
+      }
+    }, 450);
   });
   watchVideo.addEventListener("playing", () => {
     if (!watchMedia || watchMedia.resuming || watchMedia.failed) return;
@@ -20855,6 +22566,8 @@
     applyPendingSeek();
     sampleWatchTime(watchMedia);
     clearTimeout(watch.holdTimer);
+    watch.buffering = false;
+    if ($("watch-retry-btn")) $("watch-retry-btn").hidden = true;
     if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
     if (watch.session) setMediaSession(watch.session);
     setMediaSessionPlaybackState("playing");
@@ -21095,6 +22808,7 @@
       computeEssentials,
       openSetupSheet,
       setActiveSetupTab,
+      loadAddons,
       loadSetupStatus,
       loadPairing,
       openPairing,

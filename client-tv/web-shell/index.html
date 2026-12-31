@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920, initial-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' http: https: data:; media-src http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self';">
+  <title>Velvet</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-input="dpad">
+  <!-- Full-screen hardware video layer (Tizen puts its AVPlay plane beside it) -->
+  <video id="starfish-video" class="starfish-video" playsinline hidden></video>
+
+  <!-- 1920x1080 fixed living-room stage -->
+  <div id="stage" class="stage">
+    <!-- Backdrop crossfade: two alternating layers (compositor-only opacity, zero filter / backdrop-filter) -->
+    <div id="backdrop-layer" class="backdrop-layer">
+      <img id="backdrop-a" class="backdrop-img" alt="">
+      <img id="backdrop-b" class="backdrop-img" alt="">
+      <div class="backdrop-scrim"></div>
+      <div id="ambient-floor" class="ambient-floor"></div>
+    </div>
+
+    <!-- Main UI root (hidden via display:none while video plays so the video plane shows through) -->
+    <div id="app" class="app">
+      <!-- Top Bar (88px margin, y=40): Notched Swatch + velvet | ≡ Section + live 12-hour clock -->
+      <header id="top-bar" class="top-bar">
+        <div class="top-brand">
+          <span class="wordmark" role="img" aria-label="Velvet">
+            <svg class="brand-lockup-svg" viewBox="0 0 414 128" width="123" height="38" aria-hidden="true">
+              <g transform="translate(14,14)">
+                <path class="swatch-against" d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 93.75 18.75 V81.25 A12.5 12.5 0 0 1 81.25 93.75 H60.5 L50 77.5 L39.5 93.75 H18.75 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z"/>
+                <path class="swatch-sheen" d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 90.09 9.91 L9.91 90.09 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z"/>
+                <path class="swatch-rim" d="M6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 H81.25" fill="none" stroke="#E9DABB" stroke-opacity="0.48" stroke-width="3" stroke-linecap="round"/>
+              </g>
+              <g transform="translate(128,96)">
+                <path class="wordmark-ink" d="M30.32 0.79 L25.65 0.79 Q23.64 0.79 22.29 -0.40 Q20.93 -1.59 19.93 -3.98 L6.25 -37.63 Q5.62 -39.27 5.04 -40.28 Q4.45 -41.29 3.55 -41.71 L2.12 -42.24 Q1.01 -42.93 0.50 -43.62 Q0.00 -44.31 0.00 -45.42 Q0.00 -46.91 0.93 -47.73 Q1.85 -48.55 3.45 -48.55 L24.59 -48.55 Q27.82 -48.55 27.82 -45.42 Q27.82 -44.25 27.11 -43.54 Q26.39 -42.82 25.17 -42.19 L23.64 -41.66 Q21.94 -41.02 21.65 -39.59 Q21.36 -38.16 22.31 -35.62 L33.71 -5.62 L30.26 -5.30 L41.87 -35.72 Q42.77 -38.05 42.35 -39.54 Q41.92 -41.02 40.28 -41.66 L38.58 -42.19 Q37.36 -42.82 36.76 -43.51 Q36.15 -44.20 36.15 -45.42 Q36.15 -46.91 37.07 -47.73 Q38.00 -48.55 39.64 -48.55 L53.00 -48.55 Q54.64 -48.55 55.57 -47.73 Q56.50 -46.91 56.50 -45.42 Q56.50 -44.36 56.02 -43.65 Q55.54 -42.93 54.38 -42.24 L52.95 -41.71 Q52.10 -41.29 51.33 -40.12 Q50.56 -38.95 49.29 -35.88 L36.09 -3.50 Q35.03 -1.06 33.58 -0.13 Q32.12 0.79 30.32 0.79 Z M102.08 -31.11 Q102.08 -27.61 100.09 -25.73 Q98.10 -23.85 94.45 -23.85 L64.55 -23.85 L64.55 -29.04 L84.48 -29.04 Q87.72 -29.04 87.72 -32.12 Q87.72 -36.99 85.28 -39.72 Q82.84 -42.45 79.08 -42.45 Q76.00 -42.45 73.62 -40.76 Q71.23 -39.06 69.83 -35.83 Q68.42 -32.59 68.42 -27.93 Q68.42 -18.66 72.85 -13.86 Q77.27 -9.06 84.43 -9.06 Q88.83 -9.06 92.19 -11.00 Q95.56 -12.93 97.41 -15.69 Q98.31 -16.64 98.95 -17.04 Q99.59 -17.44 100.22 -17.38 Q101.02 -17.38 101.57 -16.77 Q102.13 -16.16 102.08 -14.84 Q101.92 -10.71 99.22 -7.05 Q96.51 -3.39 91.74 -1.09 Q86.97 1.22 80.51 1.22 Q72.93 1.22 67.31 -1.93 Q61.69 -5.09 58.64 -10.71 Q55.60 -16.32 55.60 -23.69 Q55.60 -31.11 58.59 -36.99 Q61.59 -42.88 67.31 -46.27 Q73.03 -49.66 81.04 -49.66 Q87.40 -49.66 92.11 -47.22 Q96.83 -44.78 99.45 -40.57 Q102.08 -36.36 102.08 -31.11 Z M125.08 -75.15 L125.08 -11.18 Q125.08 -9.06 125.58 -8.19 Q126.09 -7.31 127.04 -6.89 L128.53 -6.41 Q129.59 -5.78 130.17 -5.04 Q130.75 -4.29 130.75 -3.13 Q130.75 -1.64 129.82 -0.82 Q128.90 0.00 127.25 0.00 L108.76 0.00 Q107.17 0.00 106.24 -0.82 Q105.31 -1.64 105.31 -3.13 Q105.31 -4.29 105.87 -5.04 Q106.42 -5.78 107.48 -6.41 L108.97 -6.89 Q109.98 -7.31 110.45 -8.19 Q110.93 -9.06 110.93 -11.18 L110.93 -63.97 Q110.93 -65.77 110.45 -66.54 Q109.98 -67.31 108.97 -67.63 L106.69 -67.84 Q105.63 -68.32 105.07 -68.98 Q104.52 -69.64 104.52 -70.70 Q104.52 -71.87 105.26 -72.69 Q106.00 -73.51 107.64 -74.15 L116.12 -77.27 Q118.08 -78.02 119.38 -78.39 Q120.68 -78.76 121.85 -78.76 Q123.38 -78.76 124.23 -77.78 Q125.08 -76.80 125.08 -75.15 Z M159.90 0.79 L155.24 0.79 Q153.22 0.79 151.87 -0.40 Q150.52 -1.59 149.51 -3.98 L135.84 -37.63 Q135.20 -39.27 134.62 -40.28 Q134.04 -41.29 133.14 -41.71 L131.71 -42.24 Q130.59 -42.93 130.09 -43.62 Q129.59 -44.31 129.59 -45.42 Q129.59 -46.91 130.51 -47.73 Q131.44 -48.55 133.03 -48.55 L154.18 -48.55 Q157.41 -48.55 157.41 -45.42 Q157.41 -44.25 156.69 -43.54 Q155.98 -42.82 154.76 -42.19 L153.22 -41.66 Q151.53 -41.02 151.24 -39.59 Q150.94 -38.16 151.90 -35.62 L163.29 -5.62 L159.85 -5.30 L171.45 -35.72 Q172.36 -38.05 171.93 -39.54 Q171.51 -41.02 169.87 -41.66 L168.17 -42.19 Q166.95 -42.82 166.34 -43.51 Q165.73 -44.20 165.73 -45.42 Q165.73 -46.91 166.66 -47.73 Q167.59 -48.55 169.23 -48.55 L182.59 -48.55 Q184.23 -48.55 185.16 -47.73 Q186.08 -46.91 186.08 -45.42 Q186.08 -44.36 185.61 -43.65 Q185.13 -42.93 183.96 -42.24 L182.53 -41.71 Q181.68 -41.29 180.92 -40.12 Q180.15 -38.95 178.88 -35.88 L165.68 -3.50 Q164.62 -1.06 163.16 -0.13 Q161.70 0.79 159.90 0.79 Z M231.66 -31.11 Q231.66 -27.61 229.68 -25.73 Q227.69 -23.85 224.03 -23.85 L194.14 -23.85 L194.14 -29.04 L214.07 -29.04 Q217.30 -29.04 217.30 -32.12 Q217.30 -36.99 214.86 -39.72 Q212.42 -42.45 208.66 -42.45 Q205.59 -42.45 203.20 -40.76 Q200.82 -39.06 199.41 -35.83 Q198.01 -32.59 198.01 -27.93 Q198.01 -18.66 202.43 -13.86 Q206.86 -9.06 214.01 -9.06 Q218.41 -9.06 221.78 -11.00 Q225.14 -12.93 227.00 -15.69 Q227.90 -16.64 228.54 -17.04 Q229.17 -17.44 229.81 -17.38 Q230.60 -17.38 231.16 -16.77 Q231.72 -16.16 231.66 -14.84 Q231.50 -10.71 228.80 -7.05 Q226.10 -3.39 221.33 -1.09 Q216.56 1.22 210.09 1.22 Q202.51 1.22 196.89 -1.93 Q191.28 -5.09 188.23 -10.71 Q185.18 -16.32 185.18 -23.69 Q185.18 -31.11 188.18 -36.99 Q191.17 -42.88 196.89 -46.27 Q202.62 -49.66 210.62 -49.66 Q216.98 -49.66 221.70 -47.22 Q226.42 -44.78 229.04 -40.57 Q231.66 -36.36 231.66 -31.11 Z M236.86 -41.60 L234.84 -42.03 Q233.68 -42.56 233.17 -43.38 Q232.67 -44.20 232.67 -45.37 Q232.67 -46.75 233.62 -47.65 Q234.58 -48.55 236.17 -48.55 L238.50 -48.55 Q239.56 -48.55 240.41 -49.18 Q241.26 -49.82 242.21 -51.52 L245.28 -57.61 Q246.29 -59.20 247.59 -60.10 Q248.89 -61.00 250.16 -61.00 Q251.64 -61.00 252.57 -60.08 Q253.50 -59.15 253.50 -57.29 L253.50 -15.69 Q253.50 -12.51 254.85 -10.86 Q256.20 -9.22 258.69 -9.22 Q260.18 -9.22 261.24 -9.75 Q262.30 -10.28 263.12 -11.02 Q263.94 -11.77 264.63 -12.30 Q265.32 -12.83 266.01 -12.77 Q266.80 -12.77 267.31 -12.08 Q267.81 -11.39 267.70 -10.02 Q267.65 -7.15 265.74 -4.61 Q263.83 -2.07 260.63 -0.50 Q257.42 1.06 253.45 1.06 Q246.71 1.06 243.06 -2.38 Q239.40 -5.83 239.40 -12.98 L239.40 -37.58 Q239.40 -39.38 238.82 -40.25 Q238.23 -41.13 236.86 -41.60 Z M247.83 -41.23 L247.83 -48.55 L264.47 -48.55 Q266.11 -48.55 267.01 -47.83 Q267.91 -47.12 267.91 -45.74 Q267.91 -43.83 266.22 -42.53 Q264.52 -41.23 260.76 -41.23 Z"/>
+              </g>
+            </svg>
+          </span>
+          <span class="brand-sep" aria-hidden="true"></span>
+          <button id="drawer-trigger" class="section-crumb" type="button" tabindex="-1">
+            <span id="crumb-glyph" class="crumb-bars" aria-hidden="true">&#8801;</span>
+            <span id="section-label">Movies</span>
+          </button>
+        </div>
+        <div id="clock-label" class="top-clock"></div>
+      </header>
+
+      <!-- Collapsed Drawer Edge Pull (4x64 at x=36, Browse only) -->
+      <div id="drawer-edge-pull" class="drawer-edge-pull" aria-hidden="true"></div>
+
+      <!-- Browse View: Hero + 6-Tab Bar + Optional Strip + Wall -->
+      <main id="view-browse" class="view view-browse">
+        <section id="hero" class="hero">
+          <div id="hero-logo-wrap" class="hero-logo-wrap" hidden>
+            <img id="hero-clearlogo" class="hero-clearlogo" alt="">
+          </div>
+          <h1 id="hero-title" class="hero-title"></h1>
+          <div id="hero-meta" class="hero-meta"></div>
+          <p id="hero-overview" class="hero-overview"></p>
+        </section>
+
+        <nav id="tab-bar" class="tab-bar" aria-label="Browse tabs"></nav>
+        <div id="category-strip-wrap" class="category-strip-wrap" hidden>
+          <div id="category-strip" class="category-strip"></div>
+        </div>
+
+        <div id="wall-viewport" class="wall-viewport">
+          <div id="wall-track" class="wall-track">
+            <div id="wall-focus-lamp" class="focus-lamp" hidden></div>
+            <div id="wall-grid" class="wall-grid"></div>
+          </div>
+          <div id="wall-empty" class="empty-state" hidden>
+            <h2 id="empty-title" class="empty-title"></h2>
+            <p id="empty-body" class="empty-body"></p>
+          </div>
+          <div class="wall-peek-fade" aria-hidden="true"></div>
+        </div>
+      </main>
+
+      <!-- Detail View (560px left column + 1080px right column with 16:9 stage & Connections strip underneath) -->
+      <section id="view-detail" class="view view-detail" hidden>
+        <div class="detail-left">
+          <div id="detail-logo-wrap" class="detail-logo-wrap" hidden>
+            <img id="detail-clearlogo" class="detail-clearlogo" alt="">
+          </div>
+          <h1 id="detail-title" class="detail-title"></h1>
+          <div id="detail-meta" class="detail-meta"></div>
+          <div id="detail-progress" class="detail-progress" hidden>
+            <div class="detail-progress-track"><div id="detail-progress-fill" class="detail-progress-fill"></div></div>
+            <div id="detail-progress-label" class="detail-progress-label"></div>
+          </div>
+          <p id="detail-overview" class="detail-overview"></p>
+          <div id="detail-actions" class="detail-actions"></div>
+          <div id="detail-radar-summary" class="radar-summary" hidden></div>
+          <div id="detail-history-note" class="detail-history-note" hidden></div>
+          <div id="detail-genres" class="detail-genres" hidden></div>
+        </div>
+        <div class="detail-right">
+          <div class="detail-stage">
+            <img id="detail-stage-img" class="detail-stage-img" alt="">
+            <video id="detail-trailer-video" class="detail-trailer-video" playsinline hidden></video>
+            <div id="detail-trailer-caption" class="detail-trailer-caption" hidden></div>
+          </div>
+          <div id="detail-connections" class="detail-connections" hidden></div>
+        </div>
+      </section>
+
+      <!-- Series View (left season stack + right expanding episode rows & mark-watched chips) -->
+      <section id="view-series" class="view view-series" hidden>
+        <div class="series-left">
+          <div id="series-logo-wrap" class="series-logo-wrap" hidden>
+            <img id="series-clearlogo" class="series-clearlogo" alt="">
+          </div>
+          <h1 id="series-title" class="series-title"></h1>
+          <div id="series-meta" class="series-meta"></div>
+          <p id="series-overview" class="series-overview" hidden></p>
+          <div id="series-radar-summary" class="radar-summary" hidden></div>
+          <div class="series-seasons-eyebrow">SEASONS</div>
+          <div id="series-seasons" class="series-seasons"></div>
+        </div>
+        <div class="series-right">
+          <div class="series-ep-header">
+            <div id="series-ep-heading" class="series-ep-heading"></div>
+            <div class="series-ep-header-chips">
+              <div id="series-radar-chip" class="series-header-chip" hidden></div>
+              <div id="series-save-chip" class="series-header-chip" hidden>Save</div>
+              <div id="series-mark-season-chip" class="series-header-chip" hidden>Mark season watched</div>
+            </div>
+          </div>
+          <div id="series-ep-status" class="series-ep-status" hidden></div>
+          <div class="series-episodes-viewport">
+            <div id="series-episodes" class="series-episodes"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Search View (input -> 6x6 keyboard -> filters -> entity hops | scrollable 5-col results) -->
+      <section id="view-search" class="view view-search" hidden>
+        <div class="search-left">
+          <div class="search-query-box">
+            <input id="search-input" class="search-input" type="text" placeholder="Search films, shows, anime…" autocomplete="off">
+          </div>
+          <div id="search-keyboard" class="search-keyboard"></div>
+          <div id="search-filters" class="search-filters"></div>
+          <div id="search-hops-wrap" class="search-hops-wrap" hidden>
+            <div class="search-hops-eyebrow">PEOPLE &amp; COLLECTIONS</div>
+            <div id="search-hops" class="search-hops"></div>
+          </div>
+        </div>
+        <div class="search-right">
+          <div id="search-results-header" class="search-results-header"></div>
+          <div class="search-grid-viewport">
+            <div id="search-grid" class="search-grid"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Settings View (Canonical 3-Column Projection Room Monolith Ledger: Vertical Rail | Scrollable Rows | Contextual Inspector) -->
+      <section id="view-settings" class="view view-settings" hidden>
+        <div class="settings-monolith">
+          <nav id="settings-tabs" class="settings-rail" aria-label="Settings categories"></nav>
+          <div class="settings-divider" aria-hidden="true"></div>
+          <div class="settings-rows-viewport">
+            <div id="settings-rows" class="settings-rows"></div>
+          </div>
+          <div class="settings-divider" aria-hidden="true"></div>
+          <aside id="settings-inspector" class="settings-inspector">
+            <div id="inspector-eyebrow" class="inspector-eyebrow">SETTINGS</div>
+            <h2 id="inspector-title" class="inspector-title">Audio output</h2>
+            <p id="inspector-desc" class="inspector-desc"></p>
+
+            <!-- Live 16:9 Projection Glass Subtitle Preview (Subtitles tab) -->
+            <div id="inspector-sub-preview" class="inspector-sub-preview" hidden>
+              <div id="sub-preview-stage" class="sub-preview-stage" data-style="cinema" data-opacity="default" data-color="white" data-size="default" data-position="default">
+                <div class="sub-preview-cues">
+                  <div class="caption-line-row"><span id="sub-preview-sfx" class="caption-line caption-sfx">[distant rain]</span></div>
+                  <div class="caption-line-row"><span class="caption-line">MARA: Leave the lamp burning tonight.</span></div>
+                </div>
+              </div>
+              <div id="sub-preview-meta" class="sub-preview-meta"></div>
+            </div>
+
+            <!-- Column 3 Interactive Option Ladder (`FZ.settings_options`) -->
+            <div id="inspector-options-wrap" class="inspector-options-wrap" hidden>
+              <div id="inspector-options" class="inspector-options"></div>
+            </div>
+
+            <!-- Read-only Spec Rows (Device & Codecs, About, Reconnect, Adaptive Color) -->
+            <div id="inspector-specs" class="inspector-specs" hidden></div>
+
+            <!-- Inline QR Pedestal (Phone Remote & pairing row) -->
+            <div id="inspector-qr-wrap" class="inspector-qr-wrap" hidden>
+              <div class="qr-pedestal"><canvas id="inspector-qr-canvas" width="216" height="216"></canvas></div>
+              <div id="inspector-qr-meta" class="inspector-qr-meta"></div>
+            </div>
+
+            <!-- Manual Brain Address & TV Enrollment Form (Brain address row) -->
+            <div class="inspector-form" id="brain-connect-panel" hidden>
+              <label class="field-label" for="brain-url-input">BRAIN ADDRESS</label>
+              <input id="brain-url-input" class="text-field" type="text" placeholder="http://velvet.local:7420">
+              <div class="field-actions">
+                <button id="btn-brain-connect" class="btn-subtle" type="button">Connect</button>
+                <button id="btn-brain-discover" class="btn-subtle" type="button">Find on Network</button>
+              </div>
+              <label class="field-label" for="tv-pair-input">TV ENROLLMENT CODE</label>
+              <input id="tv-pair-input" class="text-field" type="text" placeholder="8-digit TV code">
+              <div class="field-actions">
+                <button id="btn-tv-pair" class="btn-subtle" type="button">Pair TV</button>
+              </div>
+              <div id="inspector-status" class="inspector-status"></div>
+            </div>
+
+            <div id="inspector-update" class="inspector-update" hidden>
+              <div class="inspector-update-head">
+                <span class="inspector-update-kicker">UPDATE AVAILABLE</span>
+                <span id="inspector-update-version" class="inspector-update-version"></span>
+              </div>
+              <p class="inspector-update-hint">On the Brain host, run <code>velvet-brain update</code></p>
+            </div>
+
+            <div id="inspector-footer" class="inspector-footer"></div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Connection Wall View -->
+      <section id="view-wall" class="view view-wall" hidden>
+        <div id="wall-origin-eyebrow" class="wall-origin-eyebrow" hidden></div>
+        <h1 id="wall-title" class="wall-view-title"></h1>
+        <div id="wall-siblings" class="wall-siblings" hidden></div>
+        <div id="wall-view-empty" class="series-ep-status" hidden></div>
+        <div class="wall-items-viewport">
+          <div id="wall-items" class="wall-items"></div>
+        </div>
+      </section>
+
+      <!-- Drawer backdrop scrim + 450px Slide Drawer -->
+      <div id="drawer-scrim" class="drawer-scrim" hidden></div>
+      <aside id="drawer" class="drawer" hidden>
+        <div class="drawer-brand" role="img" aria-label="Velvet">
+          <svg class="brand-lockup-svg" viewBox="0 0 414 128" width="123" height="38" aria-hidden="true">
+            <g transform="translate(14,14)">
+              <path class="swatch-against" d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 93.75 18.75 V81.25 A12.5 12.5 0 0 1 81.25 93.75 H60.5 L50 77.5 L39.5 93.75 H18.75 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z"/>
+              <path class="swatch-sheen" d="M18.75 6.25 H81.25 A12.5 12.5 0 0 1 90.09 9.91 L9.91 90.09 A12.5 12.5 0 0 1 6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 Z"/>
+              <path class="swatch-rim" d="M6.25 81.25 V18.75 A12.5 12.5 0 0 1 18.75 6.25 H81.25" fill="none" stroke="#E9DABB" stroke-opacity="0.48" stroke-width="3" stroke-linecap="round"/>
+            </g>
+            <g transform="translate(128,96)">
+              <path class="wordmark-ink" d="M30.32 0.79 L25.65 0.79 Q23.64 0.79 22.29 -0.40 Q20.93 -1.59 19.93 -3.98 L6.25 -37.63 Q5.62 -39.27 5.04 -40.28 Q4.45 -41.29 3.55 -41.71 L2.12 -42.24 Q1.01 -42.93 0.50 -43.62 Q0.00 -44.31 0.00 -45.42 Q0.00 -46.91 0.93 -47.73 Q1.85 -48.55 3.45 -48.55 L24.59 -48.55 Q27.82 -48.55 27.82 -45.42 Q27.82 -44.25 27.11 -43.54 Q26.39 -42.82 25.17 -42.19 L23.64 -41.66 Q21.94 -41.02 21.65 -39.59 Q21.36 -38.16 22.31 -35.62 L33.71 -5.62 L30.26 -5.30 L41.87 -35.72 Q42.77 -38.05 42.35 -39.54 Q41.92 -41.02 40.28 -41.66 L38.58 -42.19 Q37.36 -42.82 36.76 -43.51 Q36.15 -44.20 36.15 -45.42 Q36.15 -46.91 37.07 -47.73 Q38.00 -48.55 39.64 -48.55 L53.00 -48.55 Q54.64 -48.55 55.57 -47.73 Q56.50 -46.91 56.50 -45.42 Q56.50 -44.36 56.02 -43.65 Q55.54 -42.93 54.38 -42.24 L52.95 -41.71 Q52.10 -41.29 51.33 -40.12 Q50.56 -38.95 49.29 -35.88 L36.09 -3.50 Q35.03 -1.06 33.58 -0.13 Q32.12 0.79 30.32 0.79 Z M102.08 -31.11 Q102.08 -27.61 100.09 -25.73 Q98.10 -23.85 94.45 -23.85 L64.55 -23.85 L64.55 -29.04 L84.48 -29.04 Q87.72 -29.04 87.72 -32.12 Q87.72 -36.99 85.28 -39.72 Q82.84 -42.45 79.08 -42.45 Q76.00 -42.45 73.62 -40.76 Q71.23 -39.06 69.83 -35.83 Q68.42 -32.59 68.42 -27.93 Q68.42 -18.66 72.85 -13.86 Q77.27 -9.06 84.43 -9.06 Q88.83 -9.06 92.19 -11.00 Q95.56 -12.93 97.41 -15.69 Q98.31 -16.64 98.95 -17.04 Q99.59 -17.44 100.22 -17.38 Q101.02 -17.38 101.57 -16.77 Q102.13 -16.16 102.08 -14.84 Q101.92 -10.71 99.22 -7.05 Q96.51 -3.39 91.74 -1.09 Q86.97 1.22 80.51 1.22 Q72.93 1.22 67.31 -1.93 Q61.69 -5.09 58.64 -10.71 Q55.60 -16.32 55.60 -23.69 Q55.60 -31.11 58.59 -36.99 Q61.59 -42.88 67.31 -46.27 Q73.03 -49.66 81.04 -49.66 Q87.40 -49.66 92.11 -47.22 Q96.83 -44.78 99.45 -40.57 Q102.08 -36.36 102.08 -31.11 Z M125.08 -75.15 L125.08 -11.18 Q125.08 -9.06 125.58 -8.19 Q126.09 -7.31 127.04 -6.89 L128.53 -6.41 Q129.59 -5.78 130.17 -5.04 Q130.75 -4.29 130.75 -3.13 Q130.75 -1.64 129.82 -0.82 Q128.90 0.00 127.25 0.00 L108.76 0.00 Q107.17 0.00 106.24 -0.82 Q105.31 -1.64 105.31 -3.13 Q105.31 -4.29 105.87 -5.04 Q106.42 -5.78 107.48 -6.41 L108.97 -6.89 Q109.98 -7.31 110.45 -8.19 Q110.93 -9.06 110.93 -11.18 L110.93 -63.97 Q110.93 -65.77 110.45 -66.54 Q109.98 -67.31 108.97 -67.63 L106.69 -67.84 Q105.63 -68.32 105.07 -68.98 Q104.52 -69.64 104.52 -70.70 Q104.52 -71.87 105.26 -72.69 Q106.00 -73.51 107.64 -74.15 L116.12 -77.27 Q118.08 -78.02 119.38 -78.39 Q120.68 -78.76 121.85 -78.76 Q123.38 -78.76 124.23 -77.78 Q125.08 -76.80 125.08 -75.15 Z M159.90 0.79 L155.24 0.79 Q153.22 0.79 151.87 -0.40 Q150.52 -1.59 149.51 -3.98 L135.84 -37.63 Q135.20 -39.27 134.62 -40.28 Q134.04 -41.29 133.14 -41.71 L131.71 -42.24 Q130.59 -42.93 130.09 -43.62 Q129.59 -44.31 129.59 -45.42 Q129.59 -46.91 130.51 -47.73 Q131.44 -48.55 133.03 -48.55 L154.18 -48.55 Q157.41 -48.55 157.41 -45.42 Q157.41 -44.25 156.69 -43.54 Q155.98 -42.82 154.76 -42.19 L153.22 -41.66 Q151.53 -41.02 151.24 -39.59 Q150.94 -38.16 151.90 -35.62 L163.29 -5.62 L159.85 -5.30 L171.45 -35.72 Q172.36 -38.05 171.93 -39.54 Q171.51 -41.02 169.87 -41.66 L168.17 -42.19 Q166.95 -42.82 166.34 -43.51 Q165.73 -44.20 165.73 -45.42 Q165.73 -46.91 166.66 -47.73 Q167.59 -48.55 169.23 -48.55 L182.59 -48.55 Q184.23 -48.55 185.16 -47.73 Q186.08 -46.91 186.08 -45.42 Q186.08 -44.36 185.61 -43.65 Q185.13 -42.93 183.96 -42.24 L182.53 -41.71 Q181.68 -41.29 180.92 -40.12 Q180.15 -38.95 178.88 -35.88 L165.68 -3.50 Q164.62 -1.06 163.16 -0.13 Q161.70 0.79 159.90 0.79 Z M231.66 -31.11 Q231.66 -27.61 229.68 -25.73 Q227.69 -23.85 224.03 -23.85 L194.14 -23.85 L194.14 -29.04 L214.07 -29.04 Q217.30 -29.04 217.30 -32.12 Q217.30 -36.99 214.86 -39.72 Q212.42 -42.45 208.66 -42.45 Q205.59 -42.45 203.20 -40.76 Q200.82 -39.06 199.41 -35.83 Q198.01 -32.59 198.01 -27.93 Q198.01 -18.66 202.43 -13.86 Q206.86 -9.06 214.01 -9.06 Q218.41 -9.06 221.78 -11.00 Q225.14 -12.93 227.00 -15.69 Q227.90 -16.64 228.54 -17.04 Q229.17 -17.44 229.81 -17.38 Q230.60 -17.38 231.16 -16.77 Q231.72 -16.16 231.66 -14.84 Q231.50 -10.71 228.80 -7.05 Q226.10 -3.39 221.33 -1.09 Q216.56 1.22 210.09 1.22 Q202.51 1.22 196.89 -1.93 Q191.28 -5.09 188.23 -10.71 Q185.18 -16.32 185.18 -23.69 Q185.18 -31.11 188.18 -36.99 Q191.17 -42.88 196.89 -46.27 Q202.62 -49.66 210.62 -49.66 Q216.98 -49.66 221.70 -47.22 Q226.42 -44.78 229.04 -40.57 Q231.66 -36.36 231.66 -31.11 Z M236.86 -41.60 L234.84 -42.03 Q233.68 -42.56 233.17 -43.38 Q232.67 -44.20 232.67 -45.37 Q232.67 -46.75 233.62 -47.65 Q234.58 -48.55 236.17 -48.55 L238.50 -48.55 Q239.56 -48.55 240.41 -49.18 Q241.26 -49.82 242.21 -51.52 L245.28 -57.61 Q246.29 -59.20 247.59 -60.10 Q248.89 -61.00 250.16 -61.00 Q251.64 -61.00 252.57 -60.08 Q253.50 -59.15 253.50 -57.29 L253.50 -15.69 Q253.50 -12.51 254.85 -10.86 Q256.20 -9.22 258.69 -9.22 Q260.18 -9.22 261.24 -9.75 Q262.30 -10.28 263.12 -11.02 Q263.94 -11.77 264.63 -12.30 Q265.32 -12.83 266.01 -12.77 Q266.80 -12.77 267.31 -12.08 Q267.81 -11.39 267.70 -10.02 Q267.65 -7.15 265.74 -4.61 Q263.83 -2.07 260.63 -0.50 Q257.42 1.06 253.45 1.06 Q246.71 1.06 243.06 -2.38 Q239.40 -5.83 239.40 -12.98 L239.40 -37.58 Q239.40 -39.38 238.82 -40.25 Q238.23 -41.13 236.86 -41.60 Z M247.83 -41.23 L247.83 -48.55 L264.47 -48.55 Q266.11 -48.55 267.01 -47.83 Q267.91 -47.12 267.91 -45.74 Q267.91 -43.83 266.22 -42.53 Q264.52 -41.23 260.76 -41.23 Z"/>
+            </g>
+          </svg>
+        </div>
+        <nav id="drawer-nav" class="drawer-nav" aria-label="Sections"></nav>
+        <div id="drawer-footer" class="drawer-footer">
+          <div id="drawer-brain-name" class="drawer-brain-name">Velvet Brain</div>
+          <div class="drawer-footer-hint">OK Select · Right Close</div>
+        </div>
+      </aside>
+
+      <!-- 10-foot Bottom Hints Line (inside #app so full-screen playback stays 100% clean) -->
+      <footer id="hints-bar" class="hints-bar"></footer>
+    </div>
+
+    <!-- Source Picker Modal -->
+    <div id="modal-picker" class="modal-scrim" hidden>
+      <div class="modal-panel picker-panel">
+        <div class="modal-head">
+          <div class="modal-eyebrow">CHOOSE SOURCE</div>
+          <h2 id="picker-title" class="modal-title"></h2>
+          <div id="picker-subtitle" class="modal-subtitle"></div>
+        </div>
+        <div id="picker-inline-cue" class="picker-inline-cue" hidden>
+          <span id="picker-cue-fresh" class="picker-cue-stop">From Beginning</span>
+          <span class="picker-cue-sep">·</span>
+          <span id="picker-cue-resume" class="picker-cue-stop">Resume</span>
+          <span id="picker-cue-ends" class="picker-cue-ends"></span>
+        </div>
+        <div class="picker-list-viewport">
+          <div id="picker-list" class="picker-list"></div>
+        </div>
+        <div id="picker-season" class="picker-season" hidden></div>
+        <div id="picker-print" class="picker-print"></div>
+        <div id="picker-hints" class="picker-hints">Up/Down Choose · Left/Right Starting point · OK Play · Back Close</div>
+      </div>
+    </div>
+
+    <!-- Profile, stop confirmation and Radar share the engine's choice list. -->
+    <div id="modal-choice" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="choice-title" aria-describedby="choice-subtitle" hidden>
+      <div class="modal-panel choice-panel">
+        <h2 id="choice-title" class="modal-title"></h2>
+        <div id="choice-subtitle" class="modal-subtitle" hidden></div>
+        <div id="choice-rows"></div>
+        <div id="choice-hints" class="picker-hints" role="status"></div>
+      </div>
+    </div>
+
+    <!-- PIN keypad: masked dots, 3×4 grid, full-width Cancel. Digits never reach the DOM. -->
+    <div id="modal-pin" class="modal-scrim" role="dialog" aria-modal="true" aria-labelledby="pin-title" aria-describedby="pin-status" hidden>
+      <div class="modal-panel choice-panel pin-panel">
+        <div class="pin-head">
+          <span id="pin-swatch" class="profile-swatch" aria-hidden="true"></span>
+          <h2 id="pin-title" class="modal-title"></h2>
+        </div>
+        <!-- Visible status (a lockout ticks every second) stays silent; #pin-announce speaks transitions only. -->
+        <div id="pin-status" class="pin-status" aria-live="off"></div>
+        <div id="pin-announce" class="sr-only" role="status"></div>
+        <div id="pin-dots" class="pin-dots" role="img"></div>
+        <div id="pin-keys" class="pin-keys"></div>
+        <div id="pin-hints" class="picker-hints"></div>
+      </div>
+    </div>
+
+    <!-- Resume Cue Modal ("The Cue" — Left: From Beginning, Right: Resume) -->
+    <div id="modal-resume" class="modal-scrim" hidden>
+      <div class="modal-panel resume-panel">
+        <div class="modal-eyebrow">THE CUE</div>
+        <h2 id="resume-title" class="modal-title"></h2>
+        <div id="resume-subtitle" class="modal-subtitle"></div>
+        <div class="resume-timeline-wrap">
+          <div class="resume-timeline-track"><div id="resume-timeline-fill" class="resume-timeline-fill"></div></div>
+          <div id="resume-ends-at" class="resume-ends-at"></div>
+        </div>
+        <div id="resume-actions" class="resume-actions"></div>
+      </div>
+    </div>
+
+    <!-- Phone Pairing Modal (Scannable QR Pedestal + Spaced Code) -->
+    <div id="modal-pairing" class="modal-scrim" hidden>
+      <div class="modal-panel pairing-panel">
+        <div class="modal-eyebrow">COMPANION REMOTE</div>
+        <h2 class="modal-title">Pair Phone Remote</h2>
+        <div class="pairing-body">
+          <div id="pairing-qr-wrap" class="qr-pedestal" hidden>
+            <canvas id="pairing-qr-canvas" width="280" height="280"></canvas>
+          </div>
+          <div class="pairing-info-col">
+            <div id="pairing-code" class="pairing-code"></div>
+            <div id="pairing-url" class="pairing-url"></div>
+            <div id="pairing-alt-url" class="pairing-alt-url" hidden></div>
+            <div id="pairing-error" class="pairing-error" hidden></div>
+          </div>
+        </div>
+        <div class="resume-actions" id="pairing-actions"></div>
+      </div>
+    </div>
+
+    <!-- Playback Overlay Layer (transparent over the video plane) -->
+    <div id="playback-layer" class="playback-layer" hidden>
+      <div id="credit-dark-scrim" class="credit-dark-scrim" hidden></div>
+
+      <!-- House Lights (25s pause editorial plate with gentle OLED drift) -->
+      <div id="house-lights" class="house-lights" hidden>
+        <div id="house-lights-card" class="house-lights-card">
+          <div class="modal-eyebrow">PAUSED</div>
+          <h2 id="house-lights-title" class="house-lights-title"></h2>
+          <div id="house-lights-meta" class="house-lights-meta"></div>
+          <div class="house-lights-hint">Press OK to resume</div>
+        </div>
+      </div>
+
+      <div id="captions-layer" class="captions-layer" data-style="cinema" data-opacity="default" data-size="default" data-color="white" data-position="default">
+        <div id="caption-top" class="caption-slot caption-top" hidden></div>
+        <div id="caption-bottom" class="caption-slot caption-bottom" hidden></div>
+      </div>
+
+      <div id="buffering-pill" class="buffering-pill" hidden>Buffering…</div>
+
+      <div id="skip-chip" class="skip-chip" hidden>Skip Intro</div>
+      <div id="skip-undo-chip" class="skip-undo-chip" hidden>OK · Watch Intro</div>
+
+      <div id="up-next-card" class="up-next-card" hidden>
+        <div id="up-next-thumb-wrap" class="up-next-thumb-wrap" hidden>
+          <img id="up-next-still" class="up-next-still" alt="" hidden>
+        </div>
+        <div class="up-next-body">
+          <div class="modal-eyebrow">UP NEXT</div>
+          <div id="up-next-ep" class="up-next-ep"></div>
+          <div id="up-next-title" class="up-next-title"></div>
+          <div id="up-next-countdown" class="up-next-countdown"></div>
+          <div class="up-next-bar"><div id="up-next-bar-fill" class="up-next-bar-fill"></div></div>
+        </div>
+      </div>
+
+      <!-- Cinema OSD -->
+      <div id="osd" class="osd">
+        <div class="osd-top">
+          <div>
+            <h2 id="osd-title" class="osd-title"></h2>
+            <div id="osd-badge" class="osd-badge"></div>
+          </div>
+          <div class="osd-clock-col">
+            <div id="osd-clock" class="osd-clock"></div>
+            <div id="osd-ends-at" class="osd-ends-at"></div>
+          </div>
+        </div>
+        <div class="osd-bottom">
+          <div id="osd-tap-delta" class="osd-tap-delta" hidden></div>
+          <div class="osd-times">
+            <span id="osd-pos">0:00</span>
+            <span id="osd-dur">0:00</span>
+          </div>
+          <div class="osd-scrub-track" id="osd-scrub-track">
+            <div id="osd-scrub-fill" class="osd-scrub-fill"></div>
+          </div>
+          <div id="osd-pills" class="osd-pills"></div>
+        </div>
+      </div>
+
+      <!-- 600px Projectionist Rail -->
+      <aside id="rail" class="rail" hidden>
+        <div id="rail-header" class="rail-header" hidden>Chapters</div>
+        <div id="rail-tabs" class="rail-tabs"></div>
+        <div class="rail-list-viewport">
+          <div id="rail-list" class="rail-list"></div>
+        </div>
+      </aside>
+
+      <!-- Episode Tray (372px bottom slide-up during playback) -->
+      <div id="episode-tray" class="episode-tray" hidden>
+        <div id="tray-seasons" class="tray-seasons"></div>
+        <div class="tray-episodes-viewport">
+          <div id="tray-episodes" class="tray-episodes"></div>
+        </div>
+      </div>
+
+      <!-- Post-Episode Slate -->
+      <div id="post-episode-slate" class="post-episode-slate" hidden>
+        <img id="post-ep-backdrop" class="post-ep-backdrop" alt="">
+        <div class="post-ep-scrim"></div>
+        <div class="post-ep-content">
+          <div id="post-ep-eyebrow" class="modal-eyebrow">UP NEXT</div>
+          <h2 id="post-ep-title" class="post-ep-title"></h2>
+          <div id="post-ep-sub" class="post-ep-sub"></div>
+          <p id="post-ep-overview" class="post-ep-overview"></p>
+          <div id="post-ep-actions" class="resume-actions"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- First-run Setup / Reconnect Sheet -->
+    <div id="setup-overlay" class="modal-scrim" hidden>
+      <div class="modal-panel setup-panel">
+        <div id="setup-eyebrow" class="modal-eyebrow">VELVET</div>
+        <h2 class="modal-title">Connect to your Velvet Brain</h2>
+        <p id="setup-message" class="modal-subtitle">Searching your home network for Velvet Brain…</p>
+        <div class="setup-fields">
+          <label class="field-label" for="setup-url">BRAIN ADDRESS</label>
+          <input id="setup-url" class="text-field" type="text" placeholder="http://velvet.local:7420">
+          <div id="setup-pair-row" hidden>
+            <label class="field-label" for="setup-code">TV ENROLLMENT CODE</label>
+            <input id="setup-code" class="text-field" type="text" placeholder="8-digit TV code from Brain">
+          </div>
+          <div class="field-actions">
+            <button id="setup-connect-btn" class="btn-ivory" type="button">Connect</button>
+            <button id="setup-discover-btn" class="btn-subtle" type="button">Scan Network</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Quiet Toast -->
+    <div id="toast" class="toast" hidden></div>
+  </div>
+
+  <!-- Classic scripts only (packaged file:// apps on these TVs block ES modules) -->
+  <script src="js/abi_layout.js"></script>
+  <script src="js/core-host.js"></script>
+  <script src="js/platform.js"></script>
+  <script src="js/brain.js"></script>
+  <script src="js/captions.js"></script>
+  <script src="js/nav-sounds.js"></script>
+  <script src="js/player.js"></script>
+  <script src="js/source-rollback.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

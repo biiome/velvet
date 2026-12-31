@@ -1,4 +1,5 @@
 pub mod adapters;
+pub mod imdb;
 pub mod local;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -9,13 +10,16 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
 use chrono::TimeZone;
 use chrono::{DateTime, Utc};
+use stamp::OpenLease;
 use tokio::sync::Mutex;
-use turso::{Builder, Connection, Value as TursoValue};
 use velvet_proto::{
     AdaptivePalette, CardStyle, DeviceProfile, ExternalIds, HistoryRemoveResponse,
     HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, TrailerResponse,
     UpNextRef, WatchProgress,
 };
+
+pub(crate) mod sqlite;
+use sqlite::{Connection, Value as TursoValue};
 
 pub mod pins;
 pub mod plans;
@@ -24,6 +28,7 @@ pub mod radar;
 pub mod reception;
 mod releases;
 pub mod saved;
+mod stamp;
 pub mod viewer;
 use viewer::ByViewer;
 mod works;
@@ -34,7 +39,7 @@ pub use releases::{
 };
 pub use works::playheads::{
     Acquired, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseExpectation, LeaseOwner,
-    Playhead, PlayheadKey, ProgressFence,
+    Playhead, PlayheadKey, ProgressFence, RetiredPlay,
 };
 pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery, LEGACY_NAMESPACE,
@@ -117,6 +122,9 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// refuse databases written by a newer epoch so downgrades cannot corrupt newer
 /// state. Must stay in `1..=0x7FFF` so `(SCHEMA_EPOCH << 16)` remains a
 /// positive signed 32-bit SQLite `user_version`.
+/// The one exception is an index that every build of the same epoch maintains
+/// correctly: [`migration_rows_present`] can ask for it by name instead, and
+/// going back to an older build stays possible.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
 const SCHEMA_EPOCH: i64 = 0x560B;
@@ -126,8 +134,20 @@ const _: () = assert!(SCHEMA_EPOCH > 0 && SCHEMA_EPOCH <= 0x7FFF);
 /// alongside the live database file.
 const MAX_MIGRATION_BACKUPS: usize = 2;
 
-/// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
-const PRAGMAS: &[&str] = &["PRAGMA cache_size = -8192", "PRAGMA temp_store = MEMORY"];
+/// Connection tuning: a bounded 8 MiB page cache, in-memory temp B-trees,
+/// no mmap (keeps mapped pages out of RSS), and bounded WAL checkpointing.
+const PRAGMAS: &[&str] = &[
+    "PRAGMA cache_size = -8192",
+    "PRAGMA temp_store = MEMORY",
+    "PRAGMA mmap_size = 0",
+    "PRAGMA synchronous = FULL",
+    "PRAGMA wal_autocheckpoint = 1000",
+    "PRAGMA journal_size_limit = 16777216",
+];
+
+/// Foreground and bulk statement cache capacities (default rusqlite LRU is 16).
+const FOREGROUND_STMT_CACHE: usize = 128;
+const BULK_STMT_CACHE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EnrolledRole {
@@ -141,20 +161,23 @@ pub struct CommittedRevision((u32, u64));
 
 #[derive(Clone)]
 pub struct VelvetDb {
-    conn: Arc<Mutex<Connection>>,
-    /// Database handle retained for file-backed DBs so the bulk connection can
-    /// reconnect lazily if a cancelled transaction or failed rollback evicts it.
-    bulk_db: Option<Arc<turso::Database>>,
+    // Fields drop in this order, so that the connection that closes last is a
+    // read-write one and SQLite's final WAL checkpoint runs cleanly:
+    // `cache` (with `SearchCache`'s observer), then `bulk`, then `conn`.
+    cache: Arc<DbCache>,
     /// Second connection reserved for long bulk publish transactions (adapter
     /// syncs, local scans, inventory deletes) so foreground reads on `conn`
     /// keep running against the last committed snapshot while a publish is in
     /// flight. `None` for in-memory databases or while evicted.
-    bulk: Arc<Mutex<Option<Connection>>>,
-    /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
-    /// bulk publishes. Prevents a foreground writer from holding `conn` while
-    /// waiting on `busy_timeout`, keeping foreground reads unblocked.
+    bulk: Arc<BulkWriter>,
+    conn: Arc<Mutex<Connection>>,
+    /// Opens the bulk connection again after a failed rollback evicted it.
+    /// `None` for in-memory databases.
+    lease: Option<Arc<OpenLease>>,
+    /// Writer gate acquired BEFORE `conn` by foreground writers, and AFTER
+    /// `bulk.conn` by bulk publishes. Prevents a foreground writer from holding
+    /// `conn` while waiting on `busy_timeout`, keeping foreground reads unblocked.
     write_gate: Arc<Mutex<()>>,
-    cache: Arc<DbCache>,
 }
 
 /// Read-through memory caches. Every write path updates or invalidates its
@@ -184,6 +207,8 @@ struct DbCache {
     /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
     /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
     tombstones: RwLock<ByViewer<HashMap<String, DateTime<Utc>>>>,
+    /// The order of recent source switches (see [`works::playheads::SwitchOrder`]).
+    switch_order: RwLock<works::playheads::SwitchOrder>,
     /// Per-viewer Saved ("save for later") titles, loaded once at open and maintained on write.
     saved: RwLock<ByViewer<saved::SavedCache>>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
@@ -195,6 +220,8 @@ struct DbCache {
     /// Lazy, versioned view of the committed title and recall corpus.
     search: works::search::SearchCache,
     lenses: lenses::LensViewCache,
+    /// TMDb ids of titles known by IMDb id (see [`imdb::ImdbIndex`]).
+    imdb: imdb::ImdbIndex,
     /// Set while a COMMIT is in flight until its cache publish ran. Still set
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.
@@ -332,26 +359,36 @@ impl DbCache {
     /// `season = -1` row; TV/Anime pick the newest row across the exact id
     /// and its `series:` / `anime:` / `tv:` aliases (ties: exact, series, anime, tv).
     /// Only TMDb-namespaced ids get aliases: `al:206814` never borrows the
-    /// progress of the unrelated TMDb show `series:206814`.
+    /// progress of the unrelated TMDb show `series:206814`. A title known by
+    /// both an IMDb and a TMDb id has the rows of both.
     fn latest_progress(
         &self,
         map: &HashMap<String, Vec<WatchProgress>>,
         id: &str,
         kind: MediaKind,
     ) -> Option<WatchProgress> {
+        let linked = self.linked_spellings(id);
         if kind == MediaKind::Movie {
-            let mut progress = map
-                .get(id)?
-                .iter()
-                .find(|r| r.season.is_none() && r.episode.is_none())?
-                .clone();
+            let mut best: Option<&WatchProgress> = None;
+            for key in std::iter::once(id).chain(linked.iter().map(String::as_str)) {
+                for row in map.get(key).into_iter().flatten() {
+                    if row.season.is_none()
+                        && row.episode.is_none()
+                        && best.is_none_or(|b| row.last_played > b.last_played)
+                    {
+                        best = Some(row);
+                    }
+                }
+            }
+            let mut progress = best?.clone();
             self.normalize_watched(&mut progress, None);
             return Some(progress);
         }
-        let aliases: Vec<String> = match show_alias_raw(id) {
+        let mut aliases: Vec<String> = match show_alias_raw(id) {
             Some(raw) => show_progress_ids(raw),
             None => Vec::new(),
         };
+        aliases.extend(linked);
         let mut best: Option<&WatchProgress> = None;
         for key in std::iter::once(id).chain(aliases.iter().map(String::as_str)) {
             for row in map.get(key).into_iter().flatten() {
@@ -366,6 +403,19 @@ impl DbCache {
         Some(progress)
     }
 
+    /// Most recent history removal of a title, under any of its keys.
+    fn tombstone(&self, media_id: &str) -> Option<DateTime<Utc>> {
+        let tombstones = read(&self.tombstones);
+        if tombstones.is_empty() {
+            return None;
+        }
+        self.title_keys(media_id)
+            .iter()
+            .filter_map(|key| tombstones.get(key))
+            .max()
+            .copied()
+    }
+
     fn invalidate_rails(&self) {
         *write(&self.rails) = None;
         *write(&self.rail_count) = None;
@@ -373,17 +423,37 @@ impl DbCache {
 }
 
 /// Connection guard proven to hold `write_gate` before `conn`.
-/// Taking `&WriteConn<'_>` in commit/tx helpers makes bypassing
+/// Taking `&WriteConn` in commit/tx helpers makes bypassing
 /// [`VelvetDb::lock_write_conn`] a compile error.
-pub(crate) struct WriteConn<'a> {
+///
+/// Dropped inside a transaction (a cancelled caller, or an early return
+/// between `BEGIN` and `COMMIT`), it rolls back before it lets go of the
+/// connection and the gate. The next [`VelvetDb::lock_conn`] would do the
+/// same, but a bulk publish has its own connection and would wait for the
+/// abandoned write lock until some foreground call came along.
+#[must_use = "dropping the write connection rolls back its open transaction"]
+pub(crate) struct WriteConn {
+    conn: tokio::sync::OwnedMutexGuard<Connection>,
     _gate: tokio::sync::OwnedMutexGuard<()>,
-    conn: tokio::sync::MutexGuard<'a, Connection>,
 }
 
-impl std::ops::Deref for WriteConn<'_> {
+impl std::ops::Deref for WriteConn {
     type Target = Connection;
     fn deref(&self) -> &Connection {
         &self.conn
+    }
+}
+
+impl Drop for WriteConn {
+    fn drop(&mut self) {
+        if self.conn.is_autocommit() {
+            return;
+        }
+        tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
+        // If this fails, the transaction stays open and `lock_conn` undoes it.
+        if let Err(err) = self.conn.rollback_sync() {
+            tracing::warn!(error = %err, "failed to roll back an abandoned transaction");
+        }
     }
 }
 
@@ -433,79 +503,141 @@ impl HousekeepingReport {
 impl VelvetDb {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
+        if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+            let conn = Connection::open_in_memory(FOREGROUND_STMT_CACHE)
+                .context("failed to open in-memory SQLite database")?;
+            configure_conn(&conn, false).await?;
+            let this = Self::new(conn, None);
+            this.migrate().await?;
+            this.load_caches().await?;
+            this.reconcile_works().await?;
+            this.know_stored_titles().await?;
+            return Ok(this);
+        }
+        // SQLite takes UTF-8 names on Windows, and snapshots are named in it.
+        anyhow::ensure!(
+            path.to_str().is_some(),
+            "database path {} is not valid UTF-8",
+            path.display()
+        );
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).with_context(|| {
                 format!("failed to create database directory {}", parent.display())
             })?;
         }
-        let filename = path.to_string_lossy();
-        let existed_nonempty = std::fs::metadata(path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false);
-        let file_before = works::search::file_id(&filename);
-        let mut db = Builder::new_local(&filename)
-            .build()
-            .await
-            .with_context(|| format!("failed to open Turso database {}", path.display()))?;
-        let mut conn = db
-            .connect()
-            .context("failed to connect to Turso database")?;
-        configure_conn(&conn).await?;
+        let supplied = path;
+        let path = &stamp::resolve(supplied)?;
+        stamp::refuse_stray_sidecars(supplied, path)?;
+        let mut open_databases = stamp::open_databases().await;
+        let shared = open_databases.get(path).await?;
+        // Also when the lease is shared: the link can be newer than that.
+        stamp::refuse_hard_links(path)?;
+        let is_shared = shared.is_some();
+        let mut from_turso = false;
+        let lease = match shared {
+            Some(lease) => lease,
+            None => {
+                // A database from a newer Velvet is refused before SQLite, or
+                // even the lock file, can touch its directory. The check after
+                // connecting stays, for a database that this cannot make sense
+                // of and for one that this process already has open.
+                if let Some(header) = open_databases.header(path)? {
+                    check_schema_epoch(header.user_version, Some(path))?;
+                }
+                let lease = OpenLease::acquire(path)?;
+                // Look again under the lock: until then, another process may
+                // have created or migrated the database.
+                if let Some(header) = open_databases.header(path)? {
+                    let stored_epoch = check_schema_epoch(header.user_version, Some(path))?;
+                    from_turso = header.writer == stamp::TURSO_VERSION;
+                    if stored_epoch < SCHEMA_EPOCH || from_turso {
+                        snapshot_before_migration(path, stored_epoch)?;
+                    }
+                }
+                lease
+            }
+        };
+        let conn = Connection::create(&lease, FOREGROUND_STMT_CACHE)
+            .with_context(|| format!("failed to open SQLite database {}", path.display()))?;
+        if !is_shared {
+            open_databases.insert(&lease);
+        }
+        configure_conn(&conn, true).await?;
+        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+        let stored_epoch = check_schema_epoch(stamp, Some(path))?;
+        // Only a failed migration can leave an old database open here, and
+        // copying one that is open would unlock it (see `stamp`).
+        anyhow::ensure!(
+            !is_shared || stored_epoch == SCHEMA_EPOCH,
+            "database {} needs a migration but is still open in this process",
+            path.display()
+        );
         // Foreground writes that collide with a bulk publish wait for its
         // commit (previously they queued on the shared mutex indefinitely).
         conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
 
-        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
-        let stored_epoch = check_schema_epoch(stamp, Some(path))?;
-        let is_file_backed = works::search::file_id(&filename).is_some();
-        if is_file_backed && existed_nonempty && stored_epoch < SCHEMA_EPOCH {
-            // Release all Turso handles before copying so the main file and WAL
-            // are quiescent and readable on every OS (including Windows).
-            drop(conn);
-            drop(db);
-            snapshot_before_migration(path, stored_epoch)?;
-            db = Builder::new_local(&filename)
-                .build()
-                .await
-                .with_context(|| format!("failed to reopen Turso database {}", path.display()))?;
-            conn = db
-                .connect()
-                .context("failed to reconnect to Turso database")?;
-            configure_conn(&conn).await?;
-            conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
-        }
-
-        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
-        let bulk_db = is_file_backed.then(|| Arc::new(db));
-        let this = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            bulk_db,
-            bulk: Arc::new(Mutex::new(None)),
-            write_gate: Arc::new(Mutex::new(())),
-            cache: Arc::new(DbCache {
-                search: works::search::SearchCache::new(&filename, file_id),
-                ..DbCache::default()
-            }),
-        };
+        let this = Self::new(conn, Some(Arc::clone(&lease)));
         this.migrate().await?;
+        if from_turso {
+            // Dirty page 1 and checkpoint so header offset 96 updates from
+            // Turso's `3047000` to bundled SQLite's version; subsequent
+            // restarts then leave the pristine pre-upgrade `.pre-560b` copy
+            // untouched instead of overwriting it.
+            let conn = this.lock_conn().await?;
+            let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+            conn.execute(format!("PRAGMA user_version = {stamp}"), ())
+                .await?;
+            match conn.query("PRAGMA wal_checkpoint(TRUNCATE)", ()).await {
+                Ok(mut rows) => {
+                    if let Ok(Some(row)) = rows.next().await
+                        && row.get::<i64>(0).unwrap_or(0) != 0
+                    {
+                        tracing::warn!(
+                            "post-Turso header checkpoint was busy; header update remains in WAL until next checkpoint"
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "post-Turso header checkpoint failed; header update remains in WAL"
+                    );
+                }
+            }
+        }
+        if !is_shared {
+            open_databases.record_wal(&lease);
+        }
+        drop(open_databases);
         this.load_caches().await?;
         this.reconcile_works().await?;
+        this.know_stored_titles().await?;
         // Connect the bulk writer only after migrations so it never caches a
         // pre-migration schema.
-        if let Some(ref db) = this.bulk_db {
-            let bulk = connect_bulk(db).await?;
-            *this.bulk.lock().await = Some(bulk);
-        }
+        *this.bulk.conn.lock().await = Some(connect_bulk(&lease).await?);
         Ok(this)
+    }
+
+    fn new(conn: Connection, lease: Option<Arc<OpenLease>>) -> Self {
+        Self {
+            cache: Arc::new(DbCache {
+                search: works::search::SearchCache::new(lease.as_ref()),
+                ..DbCache::default()
+            }),
+            bulk: Arc::default(),
+            conn: Arc::new(Mutex::new(conn)),
+            lease,
+            write_gate: Arc::new(Mutex::new(())),
+        }
     }
 
     /// Acquire the writer gate before `conn`, so a foreground write waiting on
     /// an active bulk publish never holds `conn` and stalls foreground reads.
-    /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
-    pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn<'_>> {
+    /// Lock ordering: always `bulk.conn` -> `write_gate` -> `conn`.
+    pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn> {
         let _gate = self.write_gate.clone().lock_owned().await;
-        let conn = self.lock_conn().await?;
-        Ok(WriteConn { _gate, conn })
+        let conn = self.lock_conn_owned().await?;
+        Ok(WriteConn { conn, _gate })
     }
 
     /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the foreground
@@ -533,32 +665,36 @@ impl VelvetDb {
         context: &'static str,
         write: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        let gate = self.write_gate.clone().lock_owned().await;
-        let Some(ref db) = self.bulk_db else {
-            let conn = self.lock_conn().await?;
+        let Some(lease) = &self.lease else {
+            let conn = self.lock_write_conn().await?;
             return run_write_tx(&conn, context, write).await;
         };
-        let mut guard = self.bulk.clone().lock_owned().await;
+        // The connection first: the checkpoint after the last publish can still
+        // have it, and foreground writers must not wait for that at the gate.
+        let mut guard = self.bulk.conn.clone().lock_owned().await;
+        let gate = self.write_gate.clone().lock_owned().await;
         // Heal or evict any leftover open transaction before starting.
         if let Some(conn) = guard.as_ref()
-            && !conn.is_autocommit().unwrap_or(true)
-            && conn.execute("ROLLBACK", ()).await.is_err()
+            && !conn.is_autocommit()
+            && conn.rollback_sync().is_err()
         {
             *guard = None;
         }
         if guard.is_none() {
-            *guard = Some(connect_bulk(db).await?);
+            *guard = Some(connect_bulk(lease).await?);
         }
         let mut tx = BulkTxGuard(Some((guard, gate)));
         let result = run_write_tx(tx.conn(), context, write).await;
-        if let Some((mut guard, _gate)) = tx.0.take()
-            && result.is_err()
-            && guard
-                .as_ref()
-                .is_some_and(|c| !c.is_autocommit().unwrap_or(true))
-        {
-            tracing::warn!("evicting bulk connection after failed rollback");
-            *guard = None;
+        if let Some((mut guard, gate)) = tx.0.take() {
+            if result.is_err() && guard.as_ref().is_some_and(|c| !c.is_autocommit()) {
+                tracing::warn!("evicting bulk connection after failed rollback");
+                *guard = None;
+            } else if result.is_ok() {
+                // No `.await` may follow the COMMIT, or a cancelled caller
+                // could skip its in-memory publication.
+                drop(gate);
+                self.bulk.checkpoint_in_background(guard);
+            }
         }
         result
     }
@@ -591,23 +727,34 @@ impl VelvetDb {
     /// publish never ran makes the caches reload from disk.
     pub(crate) async fn lock_conn(&self) -> Result<tokio::sync::MutexGuard<'_, Connection>> {
         let conn = self.conn.lock().await;
-        let dangling = !conn.is_autocommit().unwrap_or(true);
+        self.recover_if_abandoned(&conn).await?;
+        Ok(conn)
+    }
+
+    /// [`Self::lock_conn`] for a scan that moves to the blocking pool, and
+    /// keeps the connection until it is done even if its caller is cancelled.
+    pub(crate) async fn lock_conn_owned(&self) -> Result<tokio::sync::OwnedMutexGuard<Connection>> {
+        let conn = self.conn.clone().lock_owned().await;
+        self.recover_if_abandoned(&conn).await?;
+        Ok(conn)
+    }
+
+    async fn recover_if_abandoned(&self, conn: &Connection) -> Result<()> {
+        let dangling = !conn.is_autocommit();
         if dangling || self.cache.publishing.load(AtomicOrdering::Acquire) {
             // On failure the marker (open transaction / publishing flag) stays,
             // so the next caller retries the repair instead of using a
             // connection that is mid-transaction or caches that are stale.
-            self.recover_cancelled_holder(&conn, dangling).await?;
+            self.recover_cancelled_holder(conn, dangling).await?;
         }
-        Ok(conn)
+        Ok(())
     }
 
     async fn recover_cancelled_holder(&self, conn: &Connection, dangling: bool) -> Result<()> {
         if dangling {
             tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
-            // Turso may already have rolled back its own dropped transaction
-            // guard on this call; only a still-open transaction is a fault.
-            if let Err(err) = conn.execute("ROLLBACK", ()).await
-                && !conn.is_autocommit().unwrap_or(false)
+            if let Err(err) = conn.rollback_sync()
+                && !conn.is_autocommit()
             {
                 return Err(
                     anyhow::Error::new(err).context("failed to roll back an abandoned transaction")
@@ -640,7 +787,7 @@ impl VelvetDb {
     /// is detected by the next [`Self::lock_conn`].
     pub(crate) async fn commit_and_publish(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         context: &'static str,
         publish: impl FnOnce(),
     ) -> Result<()> {
@@ -931,6 +1078,7 @@ impl VelvetDb {
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
+        self.know_title(&progress.media_id).await?;
         let conn = self.lock_write_conn().await?;
         self.upsert_watch_progress_locked(&conn, progress).await
     }
@@ -988,7 +1136,7 @@ impl VelvetDb {
 
     async fn import_adapter_watch_state_locked(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         progress: &WatchProgress,
         dated: bool,
     ) -> Result<bool> {
@@ -1049,12 +1197,11 @@ impl VelvetDb {
     /// (per the authoritative progress cache) skip the transaction.
     pub(crate) async fn upsert_watch_progress_locked(
         &self,
-        conn: &WriteConn<'_>,
+        conn: &WriteConn,
         progress: &WatchProgress,
     ) -> Result<u64> {
         viewer::writable(conn, &viewer::current()).await?;
-        let title_key = canonical_history_key(&progress.media_id);
-        if let Some(&cleared_through) = read(&self.cache.tombstones).get(&title_key)
+        if let Some(cleared_through) = self.cache.tombstone(&progress.media_id)
             && progress.last_played <= cleared_through
         {
             return Ok(0);
@@ -1109,23 +1256,19 @@ impl VelvetDb {
         if items.is_empty() {
             return Ok(0);
         }
+        if let Some(item) = items.iter().find(|p| imdb::is_imdb_only(&p.media_id)) {
+            self.know_title(&item.media_id).await?;
+        }
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &viewer::current()).await?;
-        let eligible: Vec<&WatchProgress> = {
-            let map = read(&self.cache.tombstones);
-            if map.is_empty() {
-                items.iter().collect()
-            } else {
-                items
-                    .iter()
-                    .filter(|progress| {
-                        let key = canonical_history_key(&progress.media_id);
-                        map.get(&key)
-                            .is_none_or(|&cleared_through| progress.last_played > cleared_through)
-                    })
-                    .collect()
-            }
-        };
+        let eligible: Vec<&WatchProgress> = items
+            .iter()
+            .filter(|progress| {
+                self.cache
+                    .tombstone(&progress.media_id)
+                    .is_none_or(|cleared_through| progress.last_played > cleared_through)
+            })
+            .collect();
         if eligible.is_empty() {
             return Ok(0);
         }
@@ -1134,7 +1277,7 @@ impl VelvetDb {
             .context("failed to begin watch progress batch transaction")?;
         let mut bridge = works::LegacyBridge::new();
         let result: Result<(u64, Vec<&WatchProgress>)> = async {
-            let fence = works::playheads::ReceiptFence::scan(&conn).await?;
+            let fence = works::playheads::ReceiptFence::scan(&conn, &self.cache).await?;
             let mut changed = 0u64;
             let mut written = Vec::new();
             // Choose one winner per unit before writing. Compare with committed
@@ -1142,7 +1285,10 @@ impl VelvetDb {
             // cannot demote a tie. Live edits use a separate write path.
             let mut winners = Vec::<&WatchProgress>::new();
             let mut indices = HashMap::new();
-            for row in eligible.into_iter().filter(|p| fence.admits(p)) {
+            for row in eligible
+                .into_iter()
+                .filter(|p| fence.admits(p, &self.cache))
+            {
                 let key = (&row.media_id, row.season, row.episode);
                 let index = *indices.entry(key).or_insert(winners.len());
                 if index == winners.len() {
@@ -1196,15 +1342,16 @@ impl VelvetDb {
 
     /// Most recent history-removal cutoff for `media_id`'s title, if any.
     pub fn history_tombstone(&self, media_id: &str) -> Option<DateTime<Utc>> {
-        let key = canonical_history_key(media_id);
-        read(&self.cache.tombstones).get(&key).copied()
+        self.cache.tombstone(media_id)
     }
 
     /// Every stored progress row of `media_id`'s title across its spellings
-    /// (`series:` / `anime:` / `tv:` aliases), as stored (not normalized).
+    /// (`series:` / `anime:` / `tv:` aliases, and its IMDb id), as stored (not
+    /// normalized).
     pub fn title_watch_progress(&self, media_id: &str) -> Vec<WatchProgress> {
         let map = read(&self.cache.progress);
-        title_spellings(media_id)
+        self.cache
+            .spellings(media_id)
             .iter()
             .filter_map(|s| map.get(s))
             .flatten()
@@ -1304,7 +1451,7 @@ impl VelvetDb {
         type UnitCoord = (Option<u16>, Option<u16>);
         let targets: HashSet<UnitCoord> = units.iter().copied().collect();
         let mut targets_by_spelling: HashMap<String, HashSet<UnitCoord>> = HashMap::new();
-        for spelling in title_spellings(media_id) {
+        for spelling in self.cache.spellings(media_id) {
             targets_by_spelling
                 .entry(spelling)
                 .or_default()
@@ -1348,7 +1495,7 @@ impl VelvetDb {
                         let Ok(tmdb) = alias.external_id.parse::<u64>() else {
                             continue;
                         };
-                        let legacy_spellings = title_spellings(&format!("series:{tmdb}"));
+                        let legacy_spellings = self.cache.spellings(&format!("series:{tmdb}"));
                         let map = read(&self.cache.progress);
                         for spelling in legacy_spellings {
                             for row in map.get(&spelling).into_iter().flatten() {
@@ -1507,19 +1654,20 @@ impl VelvetDb {
     /// (matching `series:<id>`, `anime:<id>`, and legacy `tv:<id>`), ordered by
     /// season then episode.
     pub async fn series_watch_progress(&self, tmdb_id: u64) -> Result<Vec<WatchProgress>> {
-        let map = read(&self.cache.progress);
-        let mut out: Vec<WatchProgress> = [
-            format!("series:{tmdb_id}"),
-            format!("anime:{tmdb_id}"),
-            format!("tv:{tmdb_id}"),
-        ]
-        .iter()
-        .filter_map(|id| map.get(id))
-        .flatten()
-        .filter(|r| r.season.is_some() && r.episode.is_some())
-        .cloned()
-        .collect();
-        drop(map);
+        self.show_watch_progress(&tmdb_id.to_string()).await
+    }
+
+    /// [`Self::series_watch_progress`] by the raw id that follows `series:`:
+    /// a TMDb number, or `tt…` for a show known only by its IMDb id. Rows under
+    /// the show's other id are included.
+    pub async fn show_watch_progress(&self, raw_id: &str) -> Result<Vec<WatchProgress>> {
+        let media_id = format!("series:{raw_id}");
+        self.know_title(&media_id).await?;
+        let mut out: Vec<WatchProgress> = self
+            .title_watch_progress(&media_id)
+            .into_iter()
+            .filter(|r| r.season.is_some() && r.episode.is_some())
+            .collect();
         out.sort_by_key(|p| (p.season, p.episode));
         for p in &mut out {
             self.normalize_watched(p, None);
@@ -1566,6 +1714,9 @@ impl VelvetDb {
 
     /// Attach the latest watch progress to every item using batched queries.
     pub async fn attach_latest_progress(&self, items: &mut [MediaItem]) -> Result<()> {
+        if let Some(item) = items.iter().find(|i| imdb::is_imdb_only(&i.id)) {
+            self.know_title(&item.id).await?;
+        }
         self.attach_latest_progress_now(items);
         Ok(())
     }
@@ -1600,7 +1751,15 @@ impl VelvetDb {
         let conn = self.lock_write_conn().await?;
         let items = std::slice::from_ref(item);
         if !works::catalog_may_promote(&self.cache, items) {
-            upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
+            upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &Utc::now().to_rfc3339(),
+                &observed_at,
+                false,
+            )
+            .await?;
             return Ok(());
         }
         // A tv-domain legacy title: decide anime promotion from the merged
@@ -1609,9 +1768,15 @@ impl VelvetDb {
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged =
-                upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at)
-                    .await?;
+            let merged = upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &Utc::now().to_rfc3339(),
+                &observed_at,
+                false,
+            )
+            .await?;
             works::promote_catalog_domains(&conn, &self.cache, &merged).await
         }
         .await;
@@ -1643,29 +1808,77 @@ impl VelvetDb {
         items: &[MediaItem],
         observed_at: DateTime<Utc>,
     ) -> Result<Vec<MediaItem>> {
+        let merged = self.upsert_catalog_page(items, observed_at, None).await?;
+        Ok(merged.unwrap_or_default())
+    }
+
+    /// [`Self::upsert_catalog_items_observed`] for cards of a custom addon,
+    /// together with the `artwork:src:*` rows their Brain artwork paths need.
+    /// All of it is written, or, when `current` turns false before the commit,
+    /// none of it, and the answer is `None`. Artwork of another host never
+    /// stays in these rows: its URL can carry the addon's keys.
+    pub async fn upsert_addon_catalog_items(
+        &self,
+        items: &[MediaItem],
+        artwork_sources: &[(String, String)],
+        observed_at: DateTime<Utc>,
+        current: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let addon = AddonCatalogWrite {
+            artwork_sources,
+            current,
+        };
+        self.upsert_catalog_page(items, observed_at, Some(addon))
+            .await
+    }
+
+    async fn upsert_catalog_page(
+        &self,
+        items: &[MediaItem],
+        observed_at: DateTime<Utc>,
+        addon: Option<AddonCatalogWrite<'_>>,
+    ) -> Result<Option<Vec<MediaItem>>> {
+        let is_current = || addon.as_ref().is_none_or(|addon| (addon.current)());
         if items.is_empty() {
-            return Ok(Vec::new());
+            return Ok(is_current().then(Vec::new));
         }
         let observed_at = observed_at.to_rfc3339();
         let conn = self.lock_write_conn().await?;
+        if !is_current() {
+            return Ok(None);
+        }
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged =
-                upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at)
-                    .await?;
+            let now = Utc::now().to_rfc3339();
+            if let Some(addon) = &addon {
+                insert_kv_if_absent(&conn, addon.artwork_sources, &now).await?;
+            }
+            let merged = upsert_catalog_items_conn(
+                &conn,
+                &self.cache,
+                items,
+                &now,
+                &observed_at,
+                addon.is_some(),
+            )
+            .await?;
             let pending = works::promote_catalog_domains(&conn, &self.cache, &merged).await?;
             Ok::<_, anyhow::Error>((merged, pending))
         }
         .await;
         match result {
+            Ok(_) if !is_current() => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Ok(None)
+            }
             Ok((merged, pending)) => {
                 self.commit_and_publish(&conn, "failed to commit catalog upsert", || {
                     pending.publish(&self.cache)
                 })
                 .await?;
-                Ok(merged)
+                Ok(Some(merged))
             }
             Err(err) => {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -1705,6 +1918,18 @@ impl VelvetDb {
         &self,
         ids: &[&str],
     ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
+        let (mut items, invalid) = self.get_catalog_items_with_raw_artwork(ids).await?;
+        items.values_mut().for_each(drop_foreign_artwork);
+        Ok((items, invalid))
+    }
+
+    /// [`Self::get_catalog_items_with_invalid`] with artwork URLs as stored.
+    /// Only for a caller that turns them into Brain paths: they can carry the
+    /// keys of a custom addon.
+    pub async fn get_catalog_items_with_raw_artwork(
+        &self,
+        ids: &[&str],
+    ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
         let mut unique = ids.to_vec();
         unique.sort_unstable();
         unique.dedup();
@@ -1727,8 +1952,9 @@ impl VelvetDb {
             while let Some(row) = rows.next().await? {
                 let id: String = row.get(0)?;
                 if let Ok(payload) = row.get::<String>(1)
-                    && let Ok(item) = decode_catalog_item(&payload)
+                    && let Ok(mut item) = serde_json::from_str::<MediaItem>(&payload)
                 {
+                    clear_catalog_progress(&mut item);
                     out.insert(id, item);
                 } else {
                     invalid.insert(id);
@@ -1783,7 +2009,7 @@ impl VelvetDb {
             .context("failed to begin home rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &now).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &now, false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -1856,7 +2082,7 @@ impl VelvetDb {
             .context("failed to begin warm rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &observed_at.to_rfc3339()).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &self.cache, &rail.items, &now, &observed_at.to_rfc3339(), false).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -1952,6 +2178,7 @@ impl VelvetDb {
                 .context("catalog rail contains invalid JSON")?;
             for item in &mut rail.items {
                 clear_catalog_progress(item);
+                drop_foreign_artwork(item);
             }
             rails.push(rail);
         }
@@ -2315,18 +2542,7 @@ impl VelvetDb {
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin brain key/value batch transaction")?;
-        let result = async {
-            for (key, value) in entries {
-                conn.execute(
-                    "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
-                    (key.clone(), value.clone(), now.clone()),
-                )
-                .await
-                .context("failed to write brain key/value batch entry")?;
-            }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
+        let result = insert_kv_if_absent(&conn, entries, &now).await;
         if let Err(err) = result {
             let _ = conn.execute("ROLLBACK", ()).await;
             return Err(err);
@@ -2449,7 +2665,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -2528,7 +2744,7 @@ impl VelvetDb {
         let mut items = Vec::new();
         while let Some(row) = rows.next().await? {
             if let Some(payload) = nullable_text(row.get_value(0)?)
-                && let Ok(item) = serde_json::from_str::<MediaItem>(&payload)
+                && let Ok(item) = decode_catalog_item(&payload)
             {
                 items.push(item);
             }
@@ -3362,7 +3578,7 @@ impl VelvetDb {
             let mut groups = HashMap::<String, Vec<WatchProgress>>::new();
             for row in map.values().flatten() {
                 groups
-                    .entry(canonical_history_key(&row.media_id))
+                    .entry(self.cache.title_key(&row.media_id))
                     .or_default()
                     .push(row.clone());
             }
@@ -3408,7 +3624,7 @@ impl VelvetDb {
         let mut groups: HashMap<String, (Option<WatchProgress>, bool)> = HashMap::new();
         for rows in map.values() {
             for row in rows {
-                let key = canonical_history_key(&row.media_id);
+                let key = self.cache.title_key(&row.media_id);
                 let is_anime_row =
                     row.kind == MediaKind::Anime || row.media_id.starts_with("anime:");
                 let entry = groups.entry(key).or_insert((None, false));
@@ -3760,10 +3976,12 @@ impl VelvetDb {
     /// `series:` / `anime:` aliases), record a 24h undo snapshot when rows existed,
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
+        self.know_title(media_id).await?;
         let conn = self.lock_write_conn().await?;
         viewer::writable(&conn, &viewer::current()).await?;
-        let title_key = canonical_history_key(media_id);
-        let aliases = progress_alias_ids(media_id);
+        let title_keys = self.cache.title_keys(media_id);
+        let title_key = title_keys[0].clone();
+        let aliases = self.cache.history_ids(media_id);
 
         let sql = format!(
             "SELECT {PROGRESS_COLS} FROM watch_progress WHERE media_id {} AND viewer_id = ?{} ORDER BY media_id ASC, season ASC, episode ASC",
@@ -3791,7 +4009,7 @@ impl VelvetDb {
             .map(|r| r.last_played)
             .max()
             .map_or(now, |max_played| max_played.max(now));
-        let existing_tombstone = read(&self.cache.tombstones).get(&title_key).copied();
+        let existing_tombstone = self.cache.tombstone(media_id);
         let effective_cleared_through =
             existing_tombstone.map_or(cleared_through, |prev| prev.max(cleared_through));
         let removal_id = uuid::Uuid::new_v4().to_string();
@@ -3861,7 +4079,9 @@ impl VelvetDb {
             .context("failed to upsert history tombstone")?;
             // The receipt projection of this title goes with its rows; native
             // receipts (other viewers, cuts, merged ranges) are untouched.
-            bridge.note_cleared(&title_key, &aliases, effective_cleared_through);
+            for key in &title_keys {
+                bridge.note_cleared(key, &aliases, effective_cleared_through);
+            }
             bridge.flush(&conn, &self.cache).await?;
             Ok(())
         }
@@ -3951,36 +4171,53 @@ impl VelvetDb {
         }
 
         // Guard against superseded Undo tokens: if a newer removal of the same
-        // title occurred after this snapshot (either recorded on the active
+        // title occurred after this snapshot (either recorded on an active
         // tombstone or as a newer `history_removals` row), refuse to restore or
-        // replay stale progress.
+        // replay stale progress. The two removals may have gone by different
+        // ids of the title, so every key it goes by counts.
+        let title_keys = self.cache.title_keys(&title_key);
+        let keys_clause = in_clause(title_keys.len());
+        let key_params = |rest: Vec<TursoValue>| -> Vec<TursoValue> {
+            let keys = title_keys.iter().cloned().map(TursoValue::Text);
+            keys.chain(rest).collect()
+        };
+        let next_param = title_keys.len() + 1;
+        let viewer_param = || TursoValue::Text(viewer::current());
         let mut tomb_rows = conn
             .query(
-                "SELECT removal_id FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
-                (title_key.clone(), viewer::current()),
+                &format!(
+                    "SELECT removal_id FROM history_tombstones WHERE title_key {keys_clause} AND viewer_id = ?{next_param}"
+                ),
+                key_params(vec![viewer_param()]),
             )
             .await
-            .context("failed to check active history tombstone")?;
-        let active_tombstone_id: Option<Option<String>> = match tomb_rows.next().await? {
-            Some(r) => Some(nullable_text(r.get_value(0)?)),
-            None => None,
-        };
+            .context("failed to check active history tombstones")?;
+        let mut tombstoned = false;
+        let mut tombstone_ids = Vec::new();
+        while let Some(row) = tomb_rows.next().await? {
+            tombstoned = true;
+            tombstone_ids.extend(nullable_text(row.get_value(0)?));
+        }
         drop(tomb_rows);
-        if let Some(Some(ref current_id)) = active_tombstone_id
-            && current_id != removal_id
-        {
+        if !tombstone_ids.is_empty() && !tombstone_ids.iter().any(|id| id == removal_id) {
             return Ok(None);
         }
         let mut newer_rows = conn
             .query(
-                "SELECT 1 FROM history_removals WHERE title_key = ?1 AND removal_id != ?2 AND (removed_at > ?3 OR (removed_at = ?3 AND rowid > ?4)) AND viewer_id = ?5 LIMIT 1",
-                (
-                    title_key.clone(),
-                    removal_id.to_string(),
-                    removed_at_str.clone(),
-                    this_rowid,
-                    viewer::current(),
+                &format!(
+                    "SELECT 1 FROM history_removals WHERE title_key {keys_clause} AND viewer_id = ?{next_param} \
+                     AND removal_id != ?{} AND (removed_at > ?{} OR (removed_at = ?{} AND rowid > ?{})) LIMIT 1",
+                    next_param + 1,
+                    next_param + 2,
+                    next_param + 2,
+                    next_param + 3,
                 ),
+                key_params(vec![
+                    viewer_param(),
+                    TursoValue::Text(removal_id.to_string()),
+                    TursoValue::Text(removed_at_str.clone()),
+                    TursoValue::Integer(this_rowid),
+                ]),
             )
             .await
             .context("failed to check for newer history removals")?;
@@ -4010,7 +4247,7 @@ impl VelvetDb {
                 p
             });
         let latest_for_title = || {
-            let aliases = progress_alias_ids(&media_id);
+            let aliases = self.cache.history_ids(&media_id);
             let map = read(&self.cache.progress);
             aliases
                 .iter()
@@ -4028,7 +4265,7 @@ impl VelvetDb {
         if restored != 0 {
             // If the title was tombstoned again after this restore, do not replay
             // stale snapshot progress.
-            if active_tombstone_id.is_some() {
+            if tombstoned {
                 return Ok(None);
             }
             let latest_progress = latest_for_title();
@@ -4050,12 +4287,16 @@ impl VelvetDb {
         let mut bridge = works::LegacyBridge::new();
         let result: Result<Vec<WatchProgress>> = async {
             conn.execute(
-                "DELETE FROM history_tombstones WHERE title_key = ?1 AND viewer_id = ?2",
-                (title_key.clone(), viewer::current()),
+                &format!(
+                    "DELETE FROM history_tombstones WHERE title_key {keys_clause} AND viewer_id = ?{next_param}"
+                ),
+                key_params(vec![viewer_param()]),
             )
             .await
-            .context("failed to delete history tombstone")?;
-            bridge.note_tombstone_lifted(&title_key);
+            .context("failed to delete history tombstones")?;
+            for key in &title_keys {
+                bridge.note_tombstone_lifted(key);
+            }
             let mut written = Vec::with_capacity(rows.len());
             for progress in &rows {
                 let timed = timers.contains(&TimerStop::from(progress));
@@ -4088,7 +4329,12 @@ impl VelvetDb {
                     &conn,
                     "failed to commit history restore transaction",
                     || {
-                        write(&self.cache.tombstones).remove(&title_key);
+                        {
+                            let mut tombstones = write(&self.cache.tombstones);
+                            for key in &title_keys {
+                                tombstones.remove(key);
+                            }
+                        }
                         let refs: Vec<&WatchProgress> = written.iter().collect();
                         self.cache.store_progress_many(&refs, &bridge);
                         bridge.publish(&self.cache);
@@ -4174,19 +4420,6 @@ pub fn canonical_history_key(media_id: &str) -> String {
     }
 }
 
-/// All `watch_progress.media_id` spellings belonging to the same title.
-pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
-    if let Some(raw) = media_id
-        .strip_prefix("series:")
-        .or_else(|| media_id.strip_prefix("anime:"))
-        .or_else(|| media_id.strip_prefix("tv:"))
-    {
-        show_progress_ids(raw)
-    } else {
-        vec![media_id.to_string()]
-    }
-}
-
 fn show_progress_ids(raw: &str) -> Vec<String> {
     vec![
         format!("series:{raw}"),
@@ -4264,11 +4497,27 @@ async fn kind_hint_for_title(
     None
 }
 
-async fn configure_conn(conn: &Connection) -> Result<()> {
+async fn configure_conn(conn: &Connection, file_backed: bool) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    if file_backed {
+        let mut rows = conn.query("PRAGMA journal_mode = WAL", ()).await?;
+        let mode = rows
+            .next()
+            .await?
+            .and_then(|r| r.get::<String>(0).ok())
+            .unwrap_or_default();
+        if !mode.eq_ignore_ascii_case("wal") {
+            anyhow::bail!(
+                "SQLite WAL mode could not be enabled (got journal_mode={mode:?}); \
+                 ensure the data directory is on a local filesystem that supports WAL shared memory"
+            );
+        }
+    }
     // Foreign keys are required on every open, including when the schema
     // has already been stamped.
     run_pragma(conn, "PRAGMA foreign_keys = ON").await?;
+    let fk = read_integer_pragma(conn, "PRAGMA foreign_keys").await?;
+    anyhow::ensure!(fk == 1, "SQLite failed to enable PRAGMA foreign_keys = ON");
     for pragma in PRAGMAS {
         if let Err(err) = run_pragma(conn, pragma).await {
             tracing::warn!(pragma, error = %err, "database pragma rejected; continuing with the default");
@@ -4288,15 +4537,20 @@ async fn read_integer_pragma(conn: &Connection, sql: &str) -> Result<i64> {
     Ok(value)
 }
 
-/// Data-only compatibility fixes must still run even when no DDL changed.
+/// Data-only compatibility fixes must still run even when no DDL changed, and
+/// so must an index that came without a new [`SCHEMA_EPOCH`].
 async fn migration_rows_present(conn: &Connection) -> Result<bool> {
     let row = conn
         .prepare_cached(
             "SELECT EXISTS (SELECT 1 FROM work_id_sequence WHERE singleton = 1)
             AND EXISTS (SELECT 1 FROM search_revision WHERE id = 1)
             AND EXISTS (SELECT 1 FROM brain_kv WHERE key = 'lens.cursor_key')
+            AND EXISTS (SELECT 1 FROM sqlite_schema
+               WHERE type = 'index' AND name = 'adapter_items_newest')
             AND NOT EXISTS (SELECT 1 FROM brain_kv
-               WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')",
+               WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')
+            AND NOT EXISTS (SELECT 1 FROM brain_kv
+               WHERE key >= 'segments:v2:slots:introdb:' AND key < 'segments:v2:slots:introdb;')",
         )
         .await?
         .query_row(())
@@ -4357,42 +4611,47 @@ fn append_os_suffix(path: &Path, suffix: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(os)
 }
 
-fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = append_os_suffix(dst, &format!(".tmp-{}", std::process::id()));
-    let res = (|| -> Result<()> {
-        std::fs::copy(src, &tmp).with_context(|| {
-            format!(
-                "failed to copy pre-migration snapshot {} -> {}",
-                src.display(),
-                tmp.display()
-            )
-        })?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&tmp)
-            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
-        drop(file);
-        #[cfg(windows)]
-        if dst.exists() {
-            std::fs::remove_file(dst).with_context(|| {
-                format!("failed to replace existing snapshot {}", dst.display())
-            })?;
-        }
-        std::fs::rename(&tmp, dst).with_context(|| {
-            format!(
-                "failed to publish pre-migration snapshot {} -> {}",
-                tmp.display(),
-                dst.display()
-            )
-        })?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+fn stage_synced_copy(src: &Path, tmp: &Path) -> Result<()> {
+    std::fs::copy(src, tmp).with_context(|| {
+        format!(
+            "failed to copy pre-migration snapshot {} -> {}",
+            src.display(),
+            tmp.display()
+        )
+    })?;
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(tmp)
+        .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync pre-migration snapshot {}", tmp.display()))?;
+    Ok(())
+}
+
+fn rename_replace(tmp: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    if dst.exists() {
+        std::fs::remove_file(dst)
+            .with_context(|| format!("failed to replace existing snapshot {}", dst.display()))?;
     }
-    res
+    std::fs::rename(tmp, dst).with_context(|| {
+        format!(
+            "failed to publish pre-migration snapshot {} -> {}",
+            tmp.display(),
+            dst.display()
+        )
+    })
+}
+
+fn remove_if_exists(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(anyhow::Error::new(err).context(format!(
+            "failed to remove stale snapshot {}",
+            path.display()
+        ))),
+    }
 }
 
 fn snapshot_before_migration(path: &Path, stored_epoch: i64) -> Result<()> {
@@ -4405,15 +4664,37 @@ fn snapshot_before_migration(path: &Path, stored_epoch: i64) -> Result<()> {
         .and_then(|n| n.to_str())
         .context("database path has no valid file name")?;
     let backup_path = parent.join(format!("{db_name}.pre-{stored_epoch:04x}"));
-    copy_file_atomic(path, &backup_path)?;
-
     let wal_src = append_os_suffix(path, "-wal");
     let wal_dst = append_os_suffix(&backup_path, "-wal");
-    if wal_src.is_file() {
-        copy_file_atomic(&wal_src, &wal_dst)?;
-    } else if wal_dst.exists() {
-        let _ = std::fs::remove_file(&wal_dst);
+
+    // Stage and fsync both files to temporary paths BEFORE touching any
+    // existing snapshot, then remove any old main snapshot, publish/clear the
+    // WAL, and finally publish the new main snapshot so an interrupted write
+    // can never pair an old main file with a newer WAL or stale WAL.
+    let tmp_suffix = format!(".tmp-{}", std::process::id());
+    let main_tmp = append_os_suffix(&backup_path, &tmp_suffix);
+    let wal_tmp = append_os_suffix(&wal_dst, &tmp_suffix);
+    let has_wal = wal_src.is_file();
+
+    let res = (|| -> Result<()> {
+        stage_synced_copy(path, &main_tmp)?;
+        if has_wal {
+            stage_synced_copy(&wal_src, &wal_tmp)?;
+        }
+        remove_if_exists(&backup_path)?;
+        if has_wal {
+            rename_replace(&wal_tmp, &wal_dst)?;
+        } else {
+            remove_if_exists(&wal_dst)?;
+        }
+        rename_replace(&main_tmp, &backup_path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&main_tmp);
+        let _ = std::fs::remove_file(&wal_tmp);
     }
+    res?;
 
     tracing::info!(
         from_epoch = %format!("{stored_epoch:#x}"),
@@ -4535,7 +4816,7 @@ async fn upsert_watch_progress_conn(
     .context("failed to upsert watch progress")
 }
 
-fn raw_row_to_progress(row: &turso::Row) -> Result<WatchProgress> {
+fn raw_row_to_progress(row: &sqlite::Row) -> Result<WatchProgress> {
     let raw_kind = row.get::<String>(1)?;
     Ok(WatchProgress {
         media_id: row.get(0)?,
@@ -4827,6 +5108,47 @@ fn is_local_artwork_path(path: &str) -> bool {
     path.starts_with("/api/v1/artwork/")
 }
 
+/// Artwork that is fetched from another host instead of from the Brain.
+pub fn is_external_artwork(path: &str) -> bool {
+    !path.starts_with('/') || path.starts_with("//")
+}
+
+/// Image hosts of the built-in catalogs. Their URLs carry no keys, and clients
+/// load them directly while the Brain has no copy (`prewarm_artwork = false`).
+const CATALOG_ARTWORK_ORIGINS: [&str; 7] = [
+    "https://image.tmdb.org/",
+    "https://s1.anilist.co/",
+    "https://s2.anilist.co/",
+    "https://s3.anilist.co/",
+    "https://s4.anilist.co/",
+    "https://media.trakt.tv/",
+    "https://walter.trakt.tv/",
+];
+
+/// External artwork from anywhere but the built-in catalogs. Rows written
+/// before addon artwork was proxied hold such URLs, addon keys included.
+pub fn is_foreign_artwork(path: &str) -> bool {
+    is_external_artwork(path)
+        && !CATALOG_ARTWORK_ORIGINS
+            .iter()
+            .any(|origin| path.starts_with(origin))
+}
+
+fn drop_foreign_artwork(item: &mut MediaItem) {
+    drop_artwork(item, is_foreign_artwork);
+}
+
+fn drop_artwork(item: &mut MediaItem, unwanted: fn(&str) -> bool) {
+    for field in [
+        &mut item.poster_path,
+        &mut item.landscape_path,
+        &mut item.backdrop_path,
+        &mut item.clearlogo_path,
+    ] {
+        field.take_if(|path| unwanted(path));
+    }
+}
+
 fn merge_artwork_path(existing: Option<String>, incoming: Option<String>) -> Option<String> {
     let existing = non_blank_opt(existing);
     let incoming = non_blank_opt(incoming);
@@ -4923,12 +5245,11 @@ const BULK_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 /// first-scan publish on the bulk connection.
 const FOREGROUND_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Prepare only on the first changed row. Even a cached Turso query allocates
-/// a fresh statement and registers its cursors if prepared for every item.
+/// Prepare only on the first changed row, reusing SQLite's statement LRU cache.
 struct InventoryWrite<'a> {
     conn: &'a Connection,
     sql: &'static str,
-    stmt: Option<turso::Statement>,
+    stmt: Option<sqlite::Statement>,
 }
 
 impl<'a> InventoryWrite<'a> {
@@ -4940,15 +5261,12 @@ impl<'a> InventoryWrite<'a> {
         }
     }
 
-    async fn execute(&mut self, params: impl turso::IntoParams) -> turso::Result<u64> {
+    async fn execute(&mut self, params: impl sqlite::IntoParams) -> sqlite::Result<u64> {
         let stmt = match &mut self.stmt {
             Some(stmt) => stmt,
             None => self.stmt.insert(self.conn.prepare_cached(self.sql).await?),
         };
-        let changed = stmt.execute(params).await?;
-        // Release cursors before another statement touches the same table.
-        stmt.reset()?;
-        Ok(changed)
+        stmt.execute(params).await
     }
 }
 
@@ -4964,32 +5282,100 @@ async fn run_write_tx<T>(
             Ok(value)
         }
         Err(err) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
+            let _ = conn.rollback_sync();
             Err(err)
         }
     }
 }
 
-async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
-    let bulk = db
-        .connect()
-        .context("failed to connect bulk Turso connection")?;
-    configure_conn(&bulk).await?;
+async fn connect_bulk(lease: &Arc<OpenLease>) -> Result<Connection> {
+    let bulk = Connection::open(lease, BULK_STMT_CACHE).with_context(|| {
+        format!(
+            "failed to open bulk SQLite connection {}",
+            lease.path().display()
+        )
+    })?;
+    configure_conn(&bulk, true).await?;
+    // Disable inline auto-checkpoint during bulk COMMIT so Tokio workers never
+    // stall on WAL checkpoint I/O; `BulkWriter` runs a PASSIVE checkpoint on
+    // `spawn_blocking` immediately after the publish.
+    let _ = run_pragma(&bulk, "PRAGMA wal_autocheckpoint = 0").await;
     // Bulk publishes are background work: wait out foreground writers.
     bulk.busy_timeout(BULK_BUSY_TIMEOUT)?;
     Ok(bulk)
 }
 
+type BulkGuard = tokio::sync::OwnedMutexGuard<Option<Connection>>;
+
+/// The bulk connection, and the WAL checkpoint that follows each publish.
+///
+/// Dropping it, with the last `VelvetDb`, closes the connection before the
+/// drop returns. Otherwise a checkpoint could keep the files open for a while
+/// longer, and Windows refuses to delete or replace a file SQLite has open.
+#[derive(Default)]
+struct BulkWriter {
+    conn: Arc<Mutex<Option<Connection>>>,
+    /// Holds the connection from a publish until its checkpoint is done.
+    checkpoint: CheckpointSlot,
+}
+
+type CheckpointSlot = Arc<std::sync::Mutex<Option<BulkGuard>>>;
+
+impl BulkWriter {
+    /// Run a `PASSIVE` checkpoint on the blocking pool. The connection stays
+    /// locked meanwhile, so the next publish awaits it instead of blocking.
+    fn checkpoint_in_background(&self, conn: BulkGuard) {
+        *lock_slot(&self.checkpoint) = Some(conn);
+        let job = CheckpointJob(Some(Arc::clone(&self.checkpoint)));
+        drop(tokio::task::spawn_blocking(move || job.run()));
+    }
+}
+
+impl Drop for BulkWriter {
+    fn drop(&mut self) {
+        // Cancels a checkpoint that has not started, and waits for one that
+        // has: it holds the slot. That cannot deadlock, because a running one
+        // only does file I/O and has its thread already. Closing the last
+        // connection checkpoints the whole WAL anyway.
+        lock_slot(&self.checkpoint).take();
+    }
+}
+
+fn lock_slot(slot: &CheckpointSlot) -> std::sync::MutexGuard<'_, Option<BulkGuard>> {
+    slot.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A queued checkpoint. It owns no part of the database, only the slot.
+struct CheckpointJob(Option<CheckpointSlot>);
+
+impl CheckpointJob {
+    fn run(mut self) {
+        let Some(slot) = self.0.take() else {
+            return;
+        };
+        let mut slot = lock_slot(&slot);
+        // Let go of the connection before the slot, see `BulkWriter::drop`.
+        if let Some(guard) = slot.take()
+            && let Some(conn) = guard.as_ref()
+        {
+            let _ = conn.checkpoint_passive_sync();
+        }
+    }
+}
+
+impl Drop for CheckpointJob {
+    fn drop(&mut self) {
+        // The runtime shut down before the checkpoint ran.
+        if let Some(slot) = self.0.take() {
+            lock_slot(&slot).take();
+        }
+    }
+}
+
 /// Holds the bulk connection and writer gate for one transaction; if dropped
-/// mid-transaction (cancelled caller) it rolls back on the Tokio runtime (or
-/// evicts and drops the connection synchronously if no runtime is available),
-/// so the write lock is released promptly and nobody reuses a dirty connection.
-struct BulkTxGuard(
-    Option<(
-        tokio::sync::OwnedMutexGuard<Option<Connection>>,
-        tokio::sync::OwnedMutexGuard<()>,
-    )>,
-);
+/// mid-transaction (cancelled caller) it synchronously rolls back (or evicts
+/// the connection if rollback fails) BEFORE releasing `write_gate`.
+struct BulkTxGuard(Option<(BulkGuard, tokio::sync::OwnedMutexGuard<()>)>);
 
 impl BulkTxGuard {
     fn conn(&self) -> &Connection {
@@ -5002,31 +5388,16 @@ impl BulkTxGuard {
 
 impl Drop for BulkTxGuard {
     fn drop(&mut self) {
-        let Some((mut guard, gate)) = self.0.take() else {
+        let Some((mut guard, _gate)) = self.0.take() else {
             return;
         };
-        let dirty = guard
-            .as_ref()
-            .is_some_and(|c| !c.is_autocommit().unwrap_or(true));
-        if !dirty {
-            return;
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn(async move {
-                let _gate = gate;
-                if let Some(conn) = guard.as_ref() {
-                    tracing::warn!(
-                        "rolling back a bulk transaction abandoned by a cancelled caller"
-                    );
-                    if conn.execute("ROLLBACK", ()).await.is_err() {
-                        *guard = None;
-                    }
-                }
-            });
-        } else {
-            // Runtime shutting down: drop the connection immediately so no
-            // surviving VelvetDb clone can observe an open transaction.
-            *guard = None;
+        if let Some(conn) = guard.as_ref()
+            && !conn.is_autocommit()
+        {
+            tracing::warn!("rolling back a bulk transaction abandoned by a cancelled caller");
+            if conn.rollback_sync().is_err() || !conn.is_autocommit() {
+                *guard = None;
+            }
         }
     }
 }
@@ -5035,7 +5406,7 @@ impl Drop for BulkTxGuard {
 /// connection is never left inside a transaction, then return the error.
 async fn commit_or_rollback(conn: &Connection, context: &'static str) -> Result<()> {
     if let Err(err) = conn.execute("COMMIT", ()).await {
-        let _ = conn.execute("ROLLBACK", ()).await;
+        let _ = conn.rollback_sync();
         return Err(anyhow::Error::new(err).context(context));
     }
     Ok(())
@@ -5054,17 +5425,44 @@ fn clear_catalog_progress(item: &mut MediaItem) {
 fn decode_catalog_item(payload: &str) -> serde_json::Result<MediaItem> {
     let mut item = serde_json::from_str(payload)?;
     clear_catalog_progress(&mut item);
+    drop_foreign_artwork(&mut item);
     Ok(item)
+}
+
+/// What a page of a custom addon adds to a catalog upsert.
+struct AddonCatalogWrite<'a> {
+    artwork_sources: &'a [(String, String)],
+    /// Whether the addon is still configured as when the page was asked for.
+    current: &'a (dyn Fn() -> bool + Send + Sync),
+}
+
+async fn insert_kv_if_absent(
+    conn: &Connection,
+    entries: &[(String, String)],
+    now: &str,
+) -> Result<()> {
+    for (key, value) in entries {
+        conn.execute(
+            "INSERT OR IGNORE INTO brain_kv(key, value, updated_at) VALUES (?1, ?2, ?3)",
+            (key.clone(), value.clone(), now.to_owned()),
+        )
+        .await
+        .context("failed to write brain key/value batch entry")?;
+    }
+    Ok(())
 }
 
 /// Upsert catalog items on an already-locked connection, merging each incoming
 /// item with any stored row (one batched `SELECT ... IN (...)` per chunk) and
-/// returning the merged items in input order.
+/// returning the merged items in input order. With `brain_artwork_only` no
+/// external artwork is kept, whichever side of the merge it is from.
 async fn upsert_catalog_items_conn(
     conn: &Connection,
+    cache: &DbCache,
     items: &[MediaItem],
     now: &str,
     observed_at: &str,
+    brain_artwork_only: bool,
 ) -> Result<Vec<MediaItem>> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -5097,7 +5495,7 @@ async fn upsert_catalog_items_conn(
         while let Some(row) = rows.next().await? {
             let id: String = row.get(0)?;
             if let Some(payload) = nullable_text(row.get_value(1)?) {
-                match serde_json::from_str::<MediaItem>(&payload) {
+                match decode_catalog_item(&payload) {
                     Ok(parsed) => {
                         existing_map.insert(id, parsed);
                     }
@@ -5127,6 +5525,9 @@ async fn upsert_catalog_items_conn(
             None => item.clone(),
         };
         clear_catalog_progress(&mut merged);
+        if brain_artwork_only {
+            drop_artwork(&mut merged, is_external_artwork);
+        }
         if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
             && let Some(tmdb) = item.ids.tmdb
         {
@@ -5175,6 +5576,7 @@ async fn upsert_catalog_items_conn(
         if duplicates.contains(merged.id.as_str()) {
             existing_map.insert(merged.id.clone(), merged.clone());
         }
+        cache.imdb.learn_from(&merged);
         merged_items.push(merged);
     }
     Ok(merged_items)
@@ -5322,6 +5724,58 @@ mod tests {
 
         db.kv_set("hello", "world").await.unwrap();
         assert_eq!(db.kv_get("hello").await.unwrap().as_deref(), Some("world"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The addon is edited while its page is being written.
+    #[tokio::test]
+    async fn an_obsolete_addon_page_leaves_no_rows_and_no_artwork_mappings() {
+        let (db, path) = test_db("addon-page").await;
+        let card = |poster: Option<&str>| -> MediaItem {
+            serde_json::from_value(serde_json::json!({
+                "id": "movie:tt1", "ids": {"tmdb": null, "imdb": "tt1", "trakt": null},
+                "kind": "movie", "title": "One", "overview": "", "genres": [],
+                "poster_path": poster, "palette": AdaptivePalette::default()
+            }))
+            .unwrap()
+        };
+        let mapping = [(
+            "artwork:src:poster:a".to_owned(),
+            "https://a.test/".to_owned(),
+        )];
+        for valid_checks in 0..3 {
+            let asked = AtomicUsize::new(0);
+            let current = || asked.fetch_add(1, Ordering::SeqCst) < valid_checks;
+            let items = [card(Some("/api/v1/artwork/poster/a.webp"))];
+            let stored = db
+                .upsert_addon_catalog_items(&items, &mapping, Utc::now(), &current)
+                .await
+                .unwrap();
+            let kept = valid_checks == 2;
+            assert_eq!(stored.is_some(), kept, "{valid_checks}");
+            let row = db.get_catalog_item("movie:tt1").await.unwrap();
+            assert_eq!(row.is_some(), kept, "{valid_checks}");
+            let source = db.kv_get(&mapping[0].0).await.unwrap();
+            assert_eq!(source.is_some(), kept, "{valid_checks}");
+        }
+
+        // No side of the merge brings in artwork of another host.
+        let mut raw = card(Some("https://a.test/KEY/poster.jpg"));
+        raw.id = "movie:tt2".into();
+        for incoming_poster in [raw.poster_path.clone(), None] {
+            db.upsert_catalog_item(&raw).await.unwrap();
+            let incoming = MediaItem {
+                poster_path: incoming_poster,
+                ..raw.clone()
+            };
+            let stored = db
+                .upsert_addon_catalog_items(&[incoming], &[], Utc::now(), &|| true)
+                .await
+                .unwrap();
+            assert_eq!(stored.unwrap()[0].poster_path, None);
+            let row = db.get_catalog_item("movie:tt2").await.unwrap().unwrap();
+            assert_eq!(row.poster_path, None);
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -6258,13 +6712,8 @@ mod tests {
     async fn older_enrollment_rows_migrate_to_remote_role() {
         let path = temp_path("legacy-enrollment");
         {
-            let legacy = Builder::new_local(&path.to_string_lossy())
-                .build()
-                .await
-                .unwrap();
+            let legacy = Connection::open_raw(&path).unwrap();
             legacy
-                .connect()
-                .unwrap()
                 .execute_batch(
                     "CREATE TABLE enrolled_devices (
                     token_hash TEXT PRIMARY KEY, device_name TEXT NOT NULL, created_at TEXT NOT NULL
@@ -8327,7 +8776,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
         assert_eq!(db.enrolled_role("tok-tv-2").await.unwrap(), None);
 
         // Simulate a cancelled commit_and_publish where the row committed on disk
@@ -8713,21 +9162,268 @@ mod tests {
             .collect();
         assert!(backups.is_empty(), "refused open must not write snapshots");
 
-        let raw = Builder::new_local(path.to_string_lossy().as_ref())
-            .build()
-            .await
-            .unwrap();
-        let conn = raw.connect().unwrap();
+        let conn = Connection::open_raw(&path).unwrap();
         let stamp_after = read_integer_pragma(&conn, "PRAGMA user_version")
             .await
             .unwrap();
         assert_eq!(stamp_after, newer_stamp);
         drop(conn);
-        drop(raw);
 
         // Negative / overflow user_version is also rejected.
         assert!(check_schema_epoch(-1, None).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Name, bytes and modification time of every file in `dir`.
+    fn dir_state(dir: &Path) -> Vec<(std::ffi::OsString, Vec<u8>, std::time::SystemTime)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.file_name(),
+                    std::fs::read(entry.path()).unwrap(),
+                    entry.metadata().unwrap().modified().unwrap(),
+                )
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Open `path` like a process that crashes before its last checkpoint.
+    fn open_keeping_the_wal(path: &Path) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open(path).unwrap();
+        let no_checkpoint = rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE;
+        conn.set_db_config(no_checkpoint, true).unwrap();
+        conn
+    }
+
+    /// The refusal comes before the engine opens the file: not a byte, a
+    /// timestamp or a sidecar changes, wherever the newer stamp is stored.
+    #[tokio::test]
+    async fn refusing_a_newer_database_leaves_every_file_untouched() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-refuse-untouched-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal = append_os_suffix(&path, "-wal");
+        let newer = ((SCHEMA_EPOCH + 1) << 16) | 7;
+        drop(VelvetDb::open(&path).await.unwrap());
+        let set_stamp = |checkpoint: bool| {
+            let conn = if checkpoint {
+                rusqlite::Connection::open(&path).unwrap()
+            } else {
+                open_keeping_the_wal(&path)
+            };
+            conn.pragma_update(None, "user_version", newer).unwrap();
+        };
+        let refused = async || {
+            let before = dir_state(&dir);
+            assert_eq!(
+                stamp::open_databases().await.user_version(&path),
+                Some(newer)
+            );
+            let err = VelvetDb::open(&path).await.err().expect("must refuse");
+            assert!(err.to_string().contains("is newer than"), "{err}");
+            assert!(dir_state(&dir) == before, "a refused open changed a file");
+        };
+
+        // As a crash, or Turso, leaves it: only the WAL knows the newer stamp.
+        set_stamp(false);
+        let main = std::fs::read(&path).unwrap();
+        assert_ne!(main[60..64], (newer as u32).to_be_bytes());
+        refused().await;
+
+        // A torn write after the last commit does not hide it.
+        let mut torn = std::fs::read(&wal).unwrap();
+        let clean = torn.clone();
+        torn.extend_from_slice(&clean[32..32 + 3000]);
+        std::fs::write(&wal, &torn).unwrap();
+        refused().await;
+
+        // Fully checkpointed, and no sidecar that an open could reuse.
+        set_stamp(true);
+        assert!(!wal.exists());
+        let main = std::fs::read(&path).unwrap();
+        assert_eq!(main[60..64], (newer as u32).to_be_bytes());
+        refused().await;
+        assert!(!wal.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The stamp read from the files is the one the engine reports, and a
+    /// commit whose frames are damaged does not count (as in recovery).
+    #[tokio::test]
+    async fn stamp_read_from_the_files_is_the_last_valid_commit() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-db-stamp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal = append_os_suffix(&path, "-wal");
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
+        std::fs::write(&path, b"not a database").unwrap();
+        assert_eq!(stamp::open_databases().await.user_version(&path), None);
+        std::fs::remove_file(&path).unwrap();
+
+        let engine = || -> i64 {
+            open_keeping_the_wal(&path)
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap()
+        };
+        drop(VelvetDb::open(&path).await.unwrap());
+        let migrated = engine();
+        assert_eq!(migrated >> 16, SCHEMA_EPOCH);
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
+
+        open_keeping_the_wal(&path)
+            .pragma_update(None, "user_version", -5)
+            .unwrap();
+        assert_eq!(engine(), -5);
+        assert_eq!(stamp::open_databases().await.user_version(&path), Some(-5));
+
+        // Damage the last frame: both fall back to the commit before it.
+        let mut bytes = std::fs::read(&wal).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&wal, &bytes).unwrap();
+        assert_eq!(
+            stamp::open_databases().await.user_version(&path),
+            Some(migrated)
+        );
+        assert_eq!(engine(), migrated);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Dropping the last handle closes the files, whatever became of the
+    /// checkpoint after its last publish. Windows refuses to delete a file
+    /// that SQLite has open; elsewhere the lock file tells.
+    #[test]
+    fn dropping_the_last_handle_closes_the_files_despite_a_checkpoint() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (release, busy) = std::sync::mpsc::channel::<()>();
+            let mut busy = Some(busy);
+            for round in 0..20 {
+                let dir = std::env::temp_dir().join(format!(
+                    "velvet-db-teardown-{}",
+                    uuid::Uuid::new_v4().simple()
+                ));
+                let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+                // At first the checkpoint stays queued behind the only blocking
+                // thread. Later ones race with the drop.
+                if let Some(busy) = busy.take() {
+                    drop(tokio::task::spawn_blocking(move || busy.recv()));
+                }
+                db.bulk_write_tx("publish", async |conn| {
+                    conn.execute(
+                        "INSERT INTO brain_kv (key, value, updated_at) \
+                         VALUES ('big', hex(zeroblob(1000000)), 'now')",
+                        (),
+                    )
+                    .await?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+                drop(db);
+                let lock = std::fs::File::open(dir.join("velvet.db.lock")).unwrap();
+                assert!(lock.try_lock().is_ok(), "still open in round {round}");
+                drop(lock);
+                assert!(!dir.join("velvet.db-wal").exists());
+                std::fs::remove_dir_all(&dir).unwrap();
+                let _ = release.send(());
+            }
+        });
+    }
+
+    /// A runtime that shuts down with a checkpoint still queued must not leave
+    /// the bulk connection locked for a handle that outlives it.
+    #[test]
+    fn a_checkpoint_lost_with_its_runtime_frees_the_bulk_connection() {
+        let runtime = || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-lost-checkpoint-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let publish = async |db: &VelvetDb| {
+            let write = db.bulk_write_tx("publish", async |conn| {
+                conn.execute("DELETE FROM brain_kv", ()).await?;
+                Ok(())
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), write)
+                .await
+                .expect("the bulk connection is still locked")
+                .unwrap();
+        };
+        let first = runtime();
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        let db = first.block_on(async {
+            let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+            drop(tokio::task::spawn_blocking(move || busy.recv()));
+            publish(&db).await;
+            db
+        });
+        first.shutdown_background();
+        drop(release);
+        runtime().block_on(publish(&db));
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A foreground write dropped inside its transaction gives the write lock
+    /// back by itself. The bulk connection never goes through `lock_conn`, so
+    /// before `WriteConn` rolled back it waited out its busy timeout.
+    #[tokio::test]
+    async fn a_cancelled_foreground_write_does_not_block_a_bulk_publish() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-cancelled-write-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+        let insert = "INSERT INTO brain_kv (key, value, updated_at) VALUES (?1, 'x', 'now')";
+        let (entered, inside) = tokio::sync::oneshot::channel();
+        let cancelled = db.write_tx("cancelled", async |conn| {
+            conn.execute(insert, ("ghost",)).await?;
+            let _ = entered.send(());
+            std::future::pending::<Result<()>>().await
+        });
+        tokio::select! {
+            _ = cancelled => unreachable!("the write never finishes"),
+            entered = inside => entered.unwrap(),
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            db.bulk_write_tx("bulk", async |conn| {
+                conn.execute(insert, ("bulk",)).await?;
+                Ok(())
+            }),
+        )
+        .await
+        .expect("the abandoned transaction still holds the write lock")
+        .unwrap();
+        assert_eq!(db.kv_get("ghost").await.unwrap(), None);
+        assert_eq!(db.kv_get("bulk").await.unwrap().as_deref(), Some("x"));
+        drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8818,6 +9514,194 @@ mod tests {
             .filter(|n| n.contains(".pre-") && !n.ends_with("-wal"))
             .collect();
         assert_eq!(remaining.len(), MAX_MIGRATION_BACKUPS);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_refuses_newer_schema_epoch_in_uncheckpointed_wal_without_mutating_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-wal-downgrade-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+        let wal_path = append_os_suffix(&path, "-wal");
+
+        // Create a valid DB at SCHEMA_EPOCH, then write a newer user_version
+        // ONLY into an uncheckpointed -wal file while main header still holds SCHEMA_EPOCH.
+        let db = VelvetDb::open(&path).await.unwrap();
+        drop(db);
+
+        let newer_stamp = ((SCHEMA_EPOCH + 1) << 16) | 3;
+        {
+            let c1 = rusqlite::Connection::open(&path).unwrap();
+            c1.execute_batch("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")
+                .unwrap();
+            // Pin a second reader transaction so c1 cannot auto-checkpoint on close.
+            let c2 = rusqlite::Connection::open_with_flags(
+                &path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            c2.execute_batch("BEGIN").unwrap();
+            let _: i64 = c2
+                .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
+                .unwrap();
+            c1.execute_batch(&format!("PRAGMA user_version = {newer_stamp};"))
+                .unwrap();
+            // Copy out the uncheckpointed main + WAL pair into a clean sibling dir
+            // while c2 holds the WAL uncheckpointed.
+            let wal_bytes = std::fs::read(&wal_path).unwrap();
+            assert!(
+                !wal_bytes.is_empty(),
+                "expected non-empty uncheckpointed WAL"
+            );
+            let staged_dir = dir.join("staged");
+            std::fs::create_dir_all(&staged_dir).unwrap();
+            let staged_db = staged_dir.join("velvet.db");
+            let staged_wal = staged_dir.join("velvet.db-wal");
+            std::fs::copy(&path, &staged_db).unwrap();
+            std::fs::write(&staged_wal, &wal_bytes).unwrap();
+            drop(c2);
+            drop(c1);
+
+            let db_before = std::fs::read(&staged_db).unwrap();
+            let wal_before = std::fs::read(&staged_wal).unwrap();
+            let entries_before: HashSet<_> = std::fs::read_dir(&staged_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+
+            let err = match VelvetDb::open(&staged_db).await {
+                Ok(_) => panic!("opening DB with newer epoch in WAL must fail"),
+                Err(err) => err,
+            };
+            assert!(
+                err.to_string()
+                    .contains("newer than this Velvet build supports"),
+                "unexpected error: {err:#}"
+            );
+            assert_eq!(std::fs::read(&staged_db).unwrap(), db_before);
+            assert_eq!(std::fs::read(&staged_wal).unwrap(), wal_before);
+            let entries_after: HashSet<_> = std::fs::read_dir(&staged_dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert_eq!(
+                entries_after, entries_before,
+                "refused WAL preflight must not create .lock, -shm, or .pre-* files"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn readonly_sqlite_can_inspect_live_wal_and_drop_checkpoints_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-db-wal-ro-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("velvet.db");
+
+        let db = VelvetDb::open(&path).await.unwrap();
+        db.kv_set("live-check", "visible").await.unwrap();
+
+        // Read-only SQLite connection inspects live WAL DB without lock contention.
+        let ro = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let val: String = ro
+            .query_row(
+                "SELECT value FROM brain_kv WHERE key = 'live-check'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(val, "visible");
+        drop(ro);
+
+        // Cross-process advisory lock (`velvet.db.lock`) must reject an
+        // independent handle while `db` is open.
+        let lock_path = append_os_suffix(&path, ".lock");
+        let contender = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        assert!(
+            contender.try_lock().is_err(),
+            "velvet.db.lock must be held exclusively while VelvetDb is open"
+        );
+        drop(contender);
+
+        // Dropping VelvetDb checkpoints the WAL cleanly and releases the lock.
+        drop(db);
+        let wal_path = append_os_suffix(&path, "-wal");
+        let wal_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(
+            wal_len, 0,
+            "dropping the last VelvetDb handle must checkpoint and clear -wal"
+        );
+        let after_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        after_lock
+            .try_lock()
+            .expect("velvet.db.lock must be released after VelvetDb drops");
+        let _ = after_lock.unlock();
+
+        let check = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap();
+        let integrity: String = check
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_rows: i64 = check
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_rows, 0);
+        drop(check);
+
+        // Simulate a current-epoch Turso-created header (version 3047000 at
+        // offset 96): first open takes a pre-560b snapshot and updates header
+        // offset 96 via checkpoint; second restart leaves the original backup
+        // bytes untouched.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[96..100].copy_from_slice(&stamp::TURSO_VERSION.to_be_bytes());
+        std::fs::write(&path, &raw).unwrap();
+
+        let upgraded = VelvetDb::open(&path).await.unwrap();
+        upgraded.kv_set("after-turso", "v1").await.unwrap();
+        drop(upgraded);
+
+        let snap_path = dir.join(format!("velvet.db.pre-{SCHEMA_EPOCH:04x}"));
+        assert!(snap_path.is_file(), "expected Turso pre-560b snapshot");
+        let original_snap = std::fs::read(&snap_path).unwrap();
+        assert_eq!(original_snap, raw);
+
+        // Second restart must NOT overwrite the pristine pre-upgrade snapshot.
+        let restarted = VelvetDb::open(&path).await.unwrap();
+        restarted.kv_set("after-turso", "v2").await.unwrap();
+        drop(restarted);
+        assert_eq!(
+            std::fs::read(&snap_path).unwrap(),
+            original_snap,
+            "subsequent restart must preserve the original pre-Turso snapshot"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

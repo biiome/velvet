@@ -1,4 +1,5 @@
 pub mod adapters;
+pub(crate) mod addon_import;
 mod addon_media;
 mod addon_source;
 pub mod anime;
@@ -15,9 +16,11 @@ pub(crate) mod fs_acl;
 pub mod household;
 pub mod http;
 mod identity;
+mod imdb;
 pub(crate) mod lan;
 pub mod lan_ignition;
 pub mod lenses;
+pub mod library;
 mod local;
 pub mod mdns;
 pub mod parental;
@@ -30,6 +33,7 @@ pub mod prefetch;
 pub mod preflight;
 pub(crate) mod process;
 pub(crate) mod profiles;
+mod provider_health;
 pub mod providers;
 pub(crate) mod radar;
 pub mod readahead;
@@ -55,6 +59,7 @@ pub mod tools;
 pub mod trailer;
 mod trakt_ratings;
 pub mod update_check;
+pub mod wan;
 pub mod watch;
 mod watched;
 pub mod wrestling;
@@ -84,15 +89,17 @@ use velvet_plugins::{
     AddonSecret, KNOWN_SLOTS, MAX_ADDONS, PluginHost, SecretConfig, secret_for_slot,
 };
 use velvet_proto::{
-    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, HistoryRemoveResponse,
-    HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind, PairingInfo,
-    PairingLinkResponse, RemoteEvent, ResolveTrace, StreamCandidate, StreamResolveRequest,
-    StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
+    AdaptivePalette, CardStyle, DeviceProfile, DeviceProfilePatchRequest, EffectiveDeviceProfile,
+    HistoryRemoveResponse, HistoryRestoreResponse, HomeRail, HomeSnapshot, MediaItem, MediaKind,
+    PairingInfo, PairingLinkResponse, RemoteEvent, ResolveTrace, StreamCandidate,
+    StreamResolveRequest, StreamResolveResponse, SubtitleSearchRequest, SubtitleSearchResponse,
+    WatchProgress,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TmdbFetchError {
-    RateLimited,
+    /// How long TMDb asked to be left alone, if it said so in seconds.
+    RateLimited(Option<Duration>),
     AuthFailed,
     Transient(String),
 }
@@ -100,7 +107,7 @@ pub(crate) enum TmdbFetchError {
 impl std::fmt::Display for TmdbFetchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::RateLimited => f.write_str("TMDb returned HTTP 429 Too Many Requests"),
+            Self::RateLimited(_) => f.write_str("TMDb returned HTTP 429 Too Many Requests"),
             Self::AuthFailed => f.write_str("TMDb API key is required or rejected"),
             Self::Transient(msg) => f.write_str(msg),
         }
@@ -115,6 +122,7 @@ pub enum RemoveDeviceOutcome {
 }
 
 struct GatheredResolve {
+    status: prefetch::GatherStatus,
     request: StreamResolveRequest,
     started: Instant,
     device: DeviceProfile,
@@ -129,6 +137,7 @@ struct GatheredResolve {
 }
 
 pub struct BrainState {
+    health: provider_health::ProviderHealthTracker,
     pub config: BrainConfig,
     secrets: RwLock<SecretConfig>,
     secret_updates: Mutex<()>,
@@ -146,6 +155,9 @@ pub struct BrainState {
     content_profiles: RwLock<HashMap<String, velvet_proto::profiles::Profile>>,
     pub(crate) local: local::LocalMedia,
     pub adapters: Arc<adapters::AdaptersService>,
+    /// Cancels the scrobble worker with the state. Requests that relay adapter
+    /// media can keep `adapters` itself for longer.
+    _scrobble_worker: adapters::sync::ScrobbleWorker,
     /// Grants and plays of streams relayed for an addon.
     pub(crate) addon_media: Arc<addon_media::AddonMedia>,
     /// What Watch Here, handoff, probes and subtitle windows read a
@@ -227,6 +239,11 @@ pub struct BrainState {
     /// Deserialized feed pages by `brain_kv` key with their `updated_at`, so
     /// warm feed requests skip the KV read + JSON parse.
     feed_pages: Mutex<HashMap<String, MemoFeedPage>>,
+    /// Deletions of durable addon-catalog pages that have not finished yet.
+    addon_feed_prunes: Arc<std::sync::atomic::AtomicUsize>,
+    addon_feed_writes: series::AddonFeedWrites,
+    /// Shared by every background lookup of IMDb-only titles.
+    imdb_lookups: imdb::LookupBudget,
     /// Canonical web-remote root (resolved lazily until the dir exists).
     remote_root: RwLock<Option<PathBuf>>,
     /// In-memory `/remote` static assets by sanitized relative path.
@@ -236,6 +253,8 @@ pub struct BrainState {
     /// Recent custom-addon validation probes (they make outbound requests to
     /// caller-supplied hosts), for [`ADDON_PROBES_PER_MINUTE`].
     addon_probes: Mutex<VecDeque<Instant>>,
+    /// Ephemeral RAM-only AIOManager import preview sessions.
+    pub(crate) aiomanager_previews: Arc<addon_import::AioManagerPreviewStore>,
     /// Byte-truth preflight, the debrid budget, shared play resolves and
     /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
     pub preflight: Arc<preflight::PreflightService>,
@@ -248,6 +267,8 @@ pub struct BrainState {
     pub watch: Arc<watch::WatchService>,
     /// LAN stream-start accelerator: striped WAN head/Cues prefetch and LAN HTTP relay.
     pub lan_ignition: Arc<lan_ignition::LanIgnitionService>,
+    /// Event-driven WAN reachability monitor (zero idle polling).
+    pub wan: Arc<wan::WanMonitor>,
     /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool
     /// ([`etc2_permits`]).
     pub(crate) etc2_semaphore: Arc<tokio::sync::Semaphore>,
@@ -330,6 +351,8 @@ pub enum AddonChange {
         name: Option<String>,
         timeout_ms: Option<u64>,
         create_only: bool,
+        /// Catalog shelves to show under Lists; `None` keeps the stored choice.
+        catalogs: Option<Vec<String>>,
     },
 }
 
@@ -535,7 +558,7 @@ pub(crate) enum ClientAccess {
 
 /// Outcome of a device profile registration.
 pub(crate) enum DeviceRegistration {
-    Registered(DeviceProfile),
+    Registered(EffectiveDeviceProfile),
     /// The caller's enrollment does not own this device ID.
     NotOwner,
     /// The device is claimed by another live connection or the device table is full.
@@ -654,7 +677,7 @@ impl BrainState {
         let _ = db
             .prune_adapter_scopes_not_matching(&adapters.expected_scope_keys())
             .await;
-        adapters.start_scrobble_worker(db.clone());
+        let scrobble_worker = adapters.start_scrobble_worker(db.clone());
         let initially_ready = config.has_local_libraries()
             || adapters.has_enabled_adapters()
             || !Self::secrets_need_setup_for_plugins(&durable, &plugins);
@@ -700,10 +723,13 @@ impl BrainState {
             initial_port,
         );
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
+        let hub = RemoteHub::default();
+        let wan = wan::WanMonitor::new(hub.clone());
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
-        let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::with_config(
-            config.readahead.clone(),
-        )?);
+        let lan_ignition = Arc::new(
+            lan_ignition::LanIgnitionService::with_config(config.readahead.clone())?
+                .with_wan(Arc::clone(&wan)),
+        );
         // One local KV read: nothing wrestling is seeded or fetched at startup.
         let wrestling_enabled = wrestling::load_from_db(&db)
             .await
@@ -746,6 +772,8 @@ impl BrainState {
             } else {
                 None
             };
+        let segments = segments::SegmentService::new(&config.data_dir)?;
+        db.link_imdb_titles(secret_for_slot("tmdb", &secrets).is_some());
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
@@ -753,6 +781,7 @@ impl BrainState {
             reception_write: tokio::sync::Mutex::new(()),
             reception: reception::ReceptionService::default(),
             update_checker,
+            health: Default::default(),
             plugin_install: plugin_install::PluginInstallService::default(),
             artwork_cache: ArtworkCache::new(&config.data_dir),
             config,
@@ -783,14 +812,16 @@ impl BrainState {
             db,
             local,
             adapters,
+            _scrobble_worker: scrobble_worker,
             addon_media,
             addon_sources,
             plugins,
-            hub: RemoteHub::default(),
+            hub,
+            wan,
             http,
             artwork_http,
             subtitles,
-            segments: segments::SegmentService::new()?,
+            segments,
             started: Instant::now(),
             brain_id,
             admin_token,
@@ -825,11 +856,15 @@ impl BrainState {
             tailscale_dns_name: RwLock::new(None),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
+            addon_feed_prunes: Arc::default(),
+            addon_feed_writes: Default::default(),
+            imdb_lookups: Default::default(),
             remote_root: RwLock::new(remote_root),
             remote_assets: Mutex::new(HashMap::new()),
             lens_payloads: Default::default(),
             wall_payloads: Default::default(),
             addon_probes: Mutex::new(VecDeque::new()),
+            aiomanager_previews: Arc::new(addon_import::AioManagerPreviewStore::default()),
             preflight: Arc::new(preflight::PreflightService::new()?),
             seasons: Default::default(),
             play_stages: Default::default(),
@@ -845,6 +880,13 @@ impl BrainState {
     /// Start the delayed, zero-telemetry background release update checker.
     pub fn spawn_update_checker(&self) -> Option<tokio::task::AbortHandle> {
         self.update_checker.spawn_background()
+    }
+
+    /// Start the periodic background IntroDB bulk snapshot refresher when
+    /// `segments.online` is enabled.
+    pub fn spawn_introdb_sync(&self) -> Option<tokio::task::AbortHandle> {
+        self.segments
+            .spawn_introdb_sync(self.config.segments_online)
     }
 
     /// Background best-effort watcher that refreshes the local Tailscale
@@ -966,6 +1008,26 @@ impl BrainState {
             preflight::Prober::for_local_testing(),
         ));
         self.watch.set_allow_private(true);
+        let wan = wan::WanMonitor::with_probe(self.hub.clone(), Arc::new(wan::AlwaysOnlineProbe));
+        self.wan = Arc::clone(&wan);
+        if let Ok(ign) =
+            lan_ignition::LanIgnitionService::with_config(self.config.readahead.clone())
+        {
+            self.lan_ignition = Arc::new(ign.with_wan(wan));
+        }
+        self
+    }
+
+    /// Replace the WAN reachability probe (used by deterministic outage tests).
+    #[doc(hidden)]
+    pub fn with_wan_probe(mut self, probe: Arc<dyn wan::WanProbe>) -> Self {
+        let wan = wan::WanMonitor::with_probe(self.hub.clone(), probe);
+        self.wan = Arc::clone(&wan);
+        if let Ok(ign) =
+            lan_ignition::LanIgnitionService::with_config(self.config.readahead.clone())
+        {
+            self.lan_ignition = Arc::new(ign.with_wan(wan));
+        }
         self
     }
 
@@ -1082,8 +1144,23 @@ impl BrainState {
         memo.insert(key.to_string(), (page, updated_at));
     }
 
+    pub(crate) fn forget_feed_page(&self, key: &str) {
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// Whether `brain_kv` may still hold catalog pages of an addon
+    /// configuration that is gone.
+    pub(crate) fn addon_feed_prune_pending(&self) -> bool {
+        self.addon_feed_prunes.load(Ordering::Acquire) > 0
+    }
+
     /// Run one bounded DB TTL prune and on-disk artwork cache LRU eviction pass.
     pub async fn run_housekeeping_once(&self) {
+        // Addons edited while the brain was off, or while a page was loading.
+        self.forget_dead_addon_feed_pages();
         match self
             .db
             .run_housekeeping(chrono::Utc::now(), velvet_db::HousekeepingPolicy::default())
@@ -1188,6 +1265,12 @@ impl BrainState {
         if let Err(err) = spawned {
             tracing::warn!(error = %err, "failed to start artwork maintenance");
         }
+        // Discovery only reads cached addon manifests: fetch them now, so the
+        // first TV to reconnect after a restart already gets their shelves.
+        let warm_state = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = warm_state.plugins.addon_catalog_shelves().await;
+        });
         let backfill_state = Arc::clone(self);
         tokio::spawn(async move {
             tokio::time::sleep(ARTWORK_BACKFILL_DELAY).await;
@@ -1203,6 +1286,35 @@ impl BrainState {
                 state.run_housekeeping_once().await;
             }
         });
+    }
+
+    /// Forget the cached catalog pages of addons that were removed or
+    /// re-pointed, and of shelves that were switched off: in memory now, in
+    /// the database right after.
+    fn forget_dead_addon_feed_pages(&self) {
+        let sources = self.plugins.addon_catalog_sources();
+        self.feed_pages
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| series::feed_page_is_live(key, &sources));
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            struct Pending(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for Pending {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            self.addon_feed_prunes.fetch_add(1, Ordering::AcqRel);
+            let pending = Pending(self.addon_feed_prunes.clone());
+            let db = self.db.clone();
+            let prune = self.addon_feed_writes.prune(sources);
+            handle.spawn(async move {
+                let _pending = pending;
+                if let Err(err) = prune.run(&db).await {
+                    tracing::debug!(error = %err, "failed to clear replaced addon catalog pages");
+                }
+            });
+        }
     }
 
     /// Clear in-memory and durable cached feed pages so TVs fetch fresh artwork
@@ -1381,7 +1493,7 @@ impl BrainState {
             }));
         });
         for profile in self.db.devices().await? {
-            let profile = match self.effective_device_profile(profile.clone()).await {
+            let profile = match self.apply_device_overrides(profile.clone()).await {
                 Ok(profile) => profile,
                 Err(err) => {
                     tracing::warn!(
@@ -1389,7 +1501,7 @@ impl BrainState {
                         error = %err,
                         "skipping corrupt device profile overrides during startup"
                     );
-                    profile
+                    profile.into()
                 }
             };
             self.hub.register_disconnected_device(profile);
@@ -1515,6 +1627,24 @@ impl BrainState {
             )
     }
 
+    /// True when Velvet has at least one external streaming playback source
+    /// (a configured debrid provider or a verified `playback_links` custom addon).
+    pub(crate) fn has_external_streaming_source(&self) -> bool {
+        let secrets = self.secrets.read().unwrap_or_else(|e| e.into_inner());
+        Self::secrets_have_debrid_for_plugins(&secrets, &self.plugins)
+            || self.plugins.has_playback_addon(&secrets.addons)
+    }
+
+    /// True when Velvet already has at least one playback-capable source
+    /// (local library, media-server adapter, configured debrid provider, or a
+    /// verified `playback_links` custom addon).
+    pub(crate) fn has_playback_source(&self) -> bool {
+        if self.has_local_libraries() || self.adapters.has_enabled_adapters() {
+            return true;
+        }
+        self.has_external_streaming_source()
+    }
+
     pub fn reload_secrets_from_disk(&self) -> Result<()> {
         let _update = self
             .secret_updates
@@ -1628,6 +1758,7 @@ impl BrainState {
                 entry.fingerprint = next_fp;
             }
         }
+        self.health.changed(&current, &secrets);
         *current = secrets;
     }
 
@@ -1670,20 +1801,203 @@ impl BrainState {
         self.take_addon_probes(1) == 1
     }
 
-    /// Take up to `wanted` slots from the addon probe budget; returns how
-    /// many were granted.
-    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
-        let now = Instant::now();
-        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+    fn prune_addon_probes(probes: &mut VecDeque<Instant>, now: Instant) {
         while probes
             .front()
             .is_some_and(|at| now.duration_since(*at) >= Duration::from_secs(60))
         {
             probes.pop_front();
         }
+    }
+
+    /// Take up to `wanted` slots from the addon probe budget; returns how
+    /// many were granted.
+    pub(crate) fn take_addon_probes(&self, wanted: usize) -> usize {
+        let now = Instant::now();
+        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_addon_probes(&mut probes, now);
         let granted = wanted.min(ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()));
         probes.extend(std::iter::repeat_n(now, granted));
         granted
+    }
+
+    /// Reserve `needed` slots from the addon probe budget all-or-nothing, so a
+    /// rejected batch request never drains slots before failing with 429.
+    pub(crate) fn try_reserve_addon_probes(&self, needed: usize) -> bool {
+        if needed == 0 {
+            return true;
+        }
+        let now = Instant::now();
+        let mut probes = self.addon_probes.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_addon_probes(&mut probes, now);
+        if ADDON_PROBES_PER_MINUTE.saturating_sub(probes.len()) < needed {
+            return false;
+        }
+        probes.extend(std::iter::repeat_n(now, needed));
+        true
+    }
+
+    /// Upgrade an existing non-host-managed addon's `playback_links` flag from
+    /// `false` to `true` after a live sample confirms playable links for the
+    /// unchanged normalized URL and scope. Never downgrades `true -> false`.
+    pub(crate) fn mark_addon_playback_links(
+        &self,
+        id: &str,
+        expected_url: &str,
+        expected_scope: velvet_plugins::NetworkScope,
+    ) -> Result<bool> {
+        let Ok(expected_norm) = velvet_plugins::normalize_addon_url(expected_url, expected_scope)
+        else {
+            return Ok(false);
+        };
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut effective = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let matches_unchanged = |addon: &velvet_plugins::AddonSecret| {
+            !addon.managed_on_host()
+                && !addon.playback_links
+                && addon.scope() == expected_scope
+                && velvet_plugins::normalize_addon_url(&addon.url, addon.scope())
+                    .is_ok_and(|u| u == expected_norm)
+        };
+        let Some(eff_entry) = effective.addons.get_mut(id) else {
+            return Ok(false);
+        };
+        if !matches_unchanged(eff_entry) {
+            return Ok(false);
+        }
+        eff_entry.playback_links = true;
+
+        // Persist when the matching entry also exists in secrets.toml.
+        let _file_lock = config::lock_for_update(&self.config.secrets_path)?;
+        let mut persisted = config::read_secrets_file(&self.config.secrets_path)?;
+        if let Some(disk_entry) = persisted.addons.get_mut(id)
+            && matches_unchanged(disk_entry)
+        {
+            disk_entry.playback_links = true;
+            config::write_secrets_atomic(&self.config.secrets_path, &persisted)?;
+        }
+        self.publish_secrets(effective);
+        Ok(true)
+    }
+
+    /// Atomically import a batch of validated custom addons (create-only).
+    ///
+    /// Allocates one fixed set of IDs against the union of effective secrets,
+    /// persisted secrets, reserved IDs, loaded plugins, and earlier items in
+    /// the batch, deduplicates by normalized URL under the write lock, enforces
+    /// `MAX_ADDONS` against both memory and disk, writes `secrets.toml` once,
+    /// and publishes once. Never modifies or removes existing or host-managed
+    /// addons.
+    pub(crate) fn import_addons_batch(
+        &self,
+        specs: Vec<addon_import::BatchAddonSpec>,
+        persist: bool,
+    ) -> Result<Vec<addon_import::BatchAddonOutcome>> {
+        let _update = self
+            .secret_updates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut effective = self
+            .secrets
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _file_lock = if persist {
+            Some(config::lock_for_update(&self.config.secrets_path)?)
+        } else {
+            None
+        };
+        let persisted = if persist {
+            Some(config::read_secrets_file(&self.config.secrets_path)?)
+        } else {
+            None
+        };
+
+        let loaded_plugin_ids: HashSet<String> = self
+            .plugins
+            .loaded_plugins()
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let (mut existing_urls, _) = addon_import::index_existing_addons(&effective.addons);
+        if let Some(ref disk) = persisted {
+            let (disk_urls, _) = addon_import::index_existing_addons(&disk.addons);
+            for (url, id) in disk_urls {
+                existing_urls.entry(url).or_insert(id);
+            }
+        }
+        let mut taken_ids: HashSet<String> = effective.addons.keys().cloned().collect();
+        if let Some(ref disk) = persisted {
+            taken_ids.extend(disk.addons.keys().cloned());
+        }
+
+        let mut outcomes = Vec::with_capacity(specs.len());
+        let mut to_commit: Vec<(String, velvet_plugins::AddonSecret)> = Vec::new();
+        let mut eff_count = effective.addons.len();
+        let mut disk_count = persisted.as_ref().map_or(0, |d| d.addons.len());
+
+        for spec in specs {
+            let canonical = spec.url.expose_secret().to_owned();
+            if let Some(existing_id) = existing_urls.get(&canonical) {
+                outcomes.push(addon_import::BatchAddonOutcome::AlreadyAdded {
+                    key: spec.key,
+                    existing_id: existing_id.clone(),
+                });
+                continue;
+            }
+            if eff_count >= velvet_plugins::MAX_ADDONS
+                || (persist && disk_count >= velvet_plugins::MAX_ADDONS)
+            {
+                outcomes.push(addon_import::BatchAddonOutcome::CapacityExceeded { key: spec.key });
+                continue;
+            }
+            let base = velvet_plugins::addon_id_from_name(&spec.name)
+                .unwrap_or_else(|| "imported".to_owned());
+            let id = addon_import::unique_addon_id_with(&base, |cand| {
+                velvet_plugins::is_reserved_addon_id(cand)
+                    || loaded_plugin_ids.contains(cand)
+                    || taken_ids.contains(cand)
+            });
+            taken_ids.insert(id.clone());
+            existing_urls.insert(canonical.clone(), id.clone());
+            eff_count += 1;
+            if persist {
+                disk_count += 1;
+            }
+            let secret = velvet_plugins::AddonSecret {
+                url: canonical,
+                name: Some(spec.name),
+                allow_private_network: spec.allow_private_network,
+                allow_p2p_engine: false,
+                playback_links: spec.playback_links,
+                timeout_ms: spec.timeout_ms,
+                ..Default::default()
+            };
+            to_commit.push((id.clone(), secret));
+            outcomes.push(addon_import::BatchAddonOutcome::Imported { key: spec.key, id });
+        }
+
+        if !to_commit.is_empty() {
+            if let Some(mut disk) = persisted {
+                for (id, secret) in &to_commit {
+                    config::set_addon(&mut disk, id, secret.clone());
+                }
+                config::write_secrets_atomic(&self.config.secrets_path, &disk)?;
+            }
+            for (id, secret) in to_commit {
+                config::set_addon(&mut effective, &id, secret);
+            }
+            self.publish_secrets(effective);
+        }
+
+        Ok(outcomes)
     }
 
     /// Create or update one media-server adapter entry in memory and optionally on disk.
@@ -1751,6 +2065,9 @@ impl BrainState {
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap_or_else(|e| e.into_inner());
         let addons_before = self.plugins.addon_incarnations();
+        let shelves_before = self.plugins.addon_catalog_epochs();
+        self.db
+            .link_imdb_titles(secret_for_slot("tmdb", &secrets).is_some());
         self.plugins.update_secrets(secrets.clone());
         // An addon that was removed, re-pointed or re-scoped took its
         // tickets with it. The ranked results the brain remembers for a
@@ -1759,6 +2076,10 @@ impl BrainState {
         // a search that is gathering right now gathers again.
         if self.plugins.addon_incarnations() != addons_before {
             self.prefetch.clear_resolve_cache();
+        }
+        // So are the shelves browsed from it, and those just switched off.
+        if self.plugins.addon_catalog_epochs() != shelves_before {
+            self.forget_dead_addon_feed_pages();
         }
         let invalidated = self.adapters.replace_configs(&secrets.adapters);
         if !invalidated.is_empty()
@@ -1801,6 +2122,7 @@ impl BrainState {
                     .unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
+        self.health.changed(&current, &secrets);
         *current = secrets;
     }
 
@@ -1820,9 +2142,26 @@ impl BrainState {
         connection: Option<uuid::Uuid>,
         access: &ClientAccess,
     ) -> Result<DeviceRegistration> {
+        let mode = match (connection, access) {
+            (Some(_), ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
+                remote::DeviceReplaceMode::ReplaceAny
+            }
+            _ => remote::DeviceReplaceMode::Exclusive,
+        };
+        self.register_device_with_mode(profile, connection, access, mode)
+            .await
+    }
+
+    pub(crate) async fn register_device_with_mode(
+        &self,
+        profile: DeviceProfile,
+        connection: Option<uuid::Uuid>,
+        access: &ClientAccess,
+        mode: remote::DeviceReplaceMode,
+    ) -> Result<DeviceRegistration> {
         Ok(
             match self
-                .register_device_inner(profile, connection, access)
+                .register_device_inner(profile, connection, access, mode)
                 .await?
             {
                 Ok(Some(profile)) => DeviceRegistration::Registered(profile),
@@ -1837,7 +2176,8 @@ impl BrainState {
         profile: DeviceProfile,
         connection: Option<uuid::Uuid>,
         access: &ClientAccess,
-    ) -> Result<Result<Option<DeviceProfile>, NotDeviceOwner>> {
+        mode: remote::DeviceReplaceMode,
+    ) -> Result<Result<Option<EffectiveDeviceProfile>, NotDeviceOwner>> {
         if !remote::valid_device_profile(&profile) {
             return Ok(Ok(None));
         }
@@ -1856,7 +2196,7 @@ impl BrainState {
         let _update = self.device_updates.lock().await;
         let id = &profile.device_id;
         if let Some(connection) = connection {
-            if !self.hub.can_claim_device(connection, id) {
+            if !self.hub.can_claim_device_with_mode(connection, id, mode) {
                 return Ok(Ok(None));
             }
         } else if !self.hub.can_add_device(id) {
@@ -1865,16 +2205,16 @@ impl BrainState {
             // TVs also request the effective profile over HTTP after connecting.
             // Only the owning socket may change a live device's base profile.
             return match self.db.get_device(id).await? {
-                Some(existing) => Ok(Ok(Some(self.effective_device_profile(existing).await?))),
+                Some(existing) => Ok(Ok(Some(self.apply_device_overrides(existing).await?))),
                 None => Ok(Ok(None)),
             };
         }
-        let effective = self.effective_device_profile(profile.clone()).await?;
-        let effective = if remote::valid_device_profile(&effective) {
+        let effective = self.apply_device_overrides(profile.clone()).await?;
+        let effective = if remote::valid_device_profile(&effective.profile) {
             effective
         } else {
             // Legacy overrides may predate the field limits.
-            profile.clone()
+            profile.clone().into()
         };
         let changed = self.db.get_device(id).await?.as_ref() != Some(&profile);
         self.db.register_device(&profile).await?;
@@ -1894,14 +2234,22 @@ impl BrainState {
             if let Ok(prefs) = wrestling::load(self).await {
                 self.hub.send_wrestling_prefs(connection, &prefs);
             }
-            let registered = self.hub.register_device(connection, effective.clone());
+            let registered =
+                self.hub
+                    .register_device_with_mode(connection, effective.clone(), mode);
             if !registered {
                 // A slow connection can be evicted while the DB write is in flight.
                 // Count its saved profile against the device limit regardless.
                 self.hub.register_disconnected_device(effective.clone());
             } else {
+                // If Brain is currently confirmed WAN-offline, inform this newly
+                // registered TV and ensure the backed-off recovery loop is active.
+                if self.wan.is_offline() {
+                    self.hub.send_wan_connectivity(connection, false);
+                    self.wan.ensure_recovery_loop();
+                }
                 // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
-                for stale_id in self.hub.stale_offline_duplicates(&effective) {
+                for stale_id in self.hub.stale_offline_duplicates(&effective.profile) {
                     if let Err(error) = self.remove_offline_device_locked(&stale_id).await {
                         tracing::warn!(%error, "could not prune an offline TV after reinstall");
                     }
@@ -1964,6 +2312,7 @@ impl BrainState {
         let key = device_override_key(device_id);
         let mut overrides = self.device_profile_overrides(device_id).await?;
         merge_device_patch(&mut overrides, patch);
+        let dolby_vision_override = overrides.supports_dolby_vision;
         apply_device_patch(&mut profile, overrides.clone());
         if !remote::valid_device_profile(&profile) {
             anyhow::bail!("invalid device profile fields");
@@ -1973,7 +2322,11 @@ impl BrainState {
             .await?;
         self.prefetch.clear_screen(device_id);
         let changed = self.hub.device(device_id).and_then(|d| d.profile).as_ref() != Some(&profile);
-        self.hub.register_disconnected_device(profile.clone());
+        self.hub
+            .register_disconnected_device(EffectiveDeviceProfile {
+                profile: profile.clone(),
+                dolby_vision_override,
+            });
         if changed {
             self.reassess_radar_screen(device_id).await;
         }
@@ -2016,10 +2369,21 @@ impl BrainState {
             .map(Option::unwrap_or_default)
     }
 
-    async fn effective_device_profile(&self, mut profile: DeviceProfile) -> Result<DeviceProfile> {
+    async fn effective_device_profile(&self, profile: DeviceProfile) -> Result<DeviceProfile> {
+        Ok(self.apply_device_overrides(profile).await?.profile)
+    }
+
+    async fn apply_device_overrides(
+        &self,
+        mut profile: DeviceProfile,
+    ) -> Result<EffectiveDeviceProfile> {
         let patch = self.device_profile_overrides(&profile.device_id).await?;
+        let dolby_vision_override = patch.supports_dolby_vision;
         apply_device_patch(&mut profile, patch);
-        Ok(profile)
+        Ok(EffectiveDeviceProfile {
+            profile,
+            dolby_vision_override,
+        })
     }
 
     pub fn note_bound_addr(&self, addr: SocketAddr) {
@@ -2806,11 +3170,14 @@ impl BrainState {
         variant: ArtworkVariant,
         url: &str,
     ) -> Option<(String, (ArtworkVariant, String, String))> {
-        if velvet_artwork::validate_artwork_url(url).is_err() {
-            return None;
-        }
-        let sha = velvet_artwork::artwork_cache_key(variant, url);
-        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, variant, &sha);
+        let (path, source) = brain_artwork_record(variant, url)?;
+        self.defer_artwork(&source);
+        Some((path, source))
+    }
+
+    /// Let the artwork route fetch `source` through on first request.
+    pub(crate) fn defer_artwork(&self, (variant, sha, url): &(ArtworkVariant, String, String)) {
+        let path = velvet_artwork::artwork_cache_path(&self.config.data_dir, *variant, sha);
         // Memo check only (no stat): an unknown-but-present file just gets a
         // harmless pending entry the artwork route never needs.
         if velvet_artwork::known_cached(&path).is_none() {
@@ -2821,10 +3188,8 @@ impl BrainState {
             if pending.len() >= MEMO_CAPACITY {
                 pending.clear();
             }
-            pending.insert(format!("{}/{sha}", variant.as_str()), url.to_string());
+            pending.insert(format!("{}/{sha}", variant.as_str()), url.clone());
         }
-        let brain_path = brain_artwork_path(variant, &sha);
-        Some((brain_path, (variant, sha, url.to_string())))
     }
 
     #[allow(dead_code)]
@@ -3123,7 +3488,10 @@ impl BrainState {
         {
             Ok(cached) => Some(cached),
             Err(err) => {
-                tracing::debug!(variant = variant.as_str(), url, error = %err, "artwork prewarm failed");
+                // A custom addon's artwork URL can carry its keys: name only the host.
+                let url = reqwest::Url::parse(url).ok();
+                let host = url.as_ref().and_then(|url| url.host_str());
+                tracing::debug!(variant = variant.as_str(), host, error = %err, "artwork prewarm failed");
                 None
             }
         }
@@ -3182,7 +3550,13 @@ impl BrainState {
         let status = response.status();
         if !status.is_success() {
             return Err(match status {
-                reqwest::StatusCode::TOO_MANY_REQUESTS => TmdbFetchError::RateLimited,
+                reqwest::StatusCode::TOO_MANY_REQUESTS => TmdbFetchError::RateLimited(
+                    response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|value| value.to_str().ok()?.trim().parse().ok())
+                        .map(Duration::from_secs),
+                ),
                 reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN => {
                     TmdbFetchError::AuthFailed
                 }
@@ -3346,11 +3720,11 @@ impl BrainState {
             // Empty rankings have no season context and are never cached. Keep
             // the final gather's hydrated IDs and normalized episode for the
             // picker without repeating hydration or caching a manual choice.
-            let mut retry_request = None;
-            let (mut response, context) = self
+            let (mut response, context, status) = self
                 .prefetch
                 .resolve_gathered(
                     key.clone(),
+                    priority,
                     || {
                         // A leader can be sent back to gather after a mapping
                         // change. Its new rows belong to the new marker.
@@ -3366,10 +3740,6 @@ impl BrainState {
                         )
                     },
                     |gathered| {
-                        retry_request = (gathered.candidates.is_empty()
-                            && planning != season::Mode::Off
-                            && priority == preflight::budget::Priority::Interactive)
-                            .then(|| gathered.request.clone());
                         let brain = self.clone();
                         Box::pin(async move { Ok(brain.rank_gathered(gathered, required).await) })
                     },
@@ -3422,7 +3792,9 @@ impl BrainState {
                 );
             }
             if response.candidates.is_empty()
-                && let Some(lookup) = retry_request
+                && planning != season::Mode::Off
+                && priority == preflight::budget::Priority::Interactive
+                && let Some(lookup) = status.retry
             {
                 let mut retained = self.retained_adapter_candidates(&lookup).await?;
                 if let Some(p) = policy {
@@ -3445,6 +3817,25 @@ impl BrainState {
                     &response.candidates,
                 )
             {
+                if status.scraper_incomplete || !status.failures.is_empty() {
+                    response.resolve_status = Some(if self.wan.is_offline() {
+                        velvet_proto::ResolveStatus::BrainOffline
+                    } else {
+                        velvet_proto::ResolveStatus::Degraded
+                    });
+                    if response.auto_play.is_none() && external && policy.is_none() {
+                        response.degraded_providers = status.failures;
+                        if response.degraded_providers.is_empty() && status.scraper_incomplete {
+                            response
+                                .degraded_providers
+                                .push(velvet_proto::ProviderIssue {
+                                    provider: "scraper".into(),
+                                    reason: "check_incomplete".into(),
+                                    retry_after_secs: None,
+                                });
+                        }
+                    }
+                }
                 return Ok(response);
             }
         }
@@ -3805,6 +4196,7 @@ impl BrainState {
         } else {
             Default::default()
         };
+        let mut scraper_incomplete = scraped.incomplete;
         let mut candidates = scraped.candidates;
         let mut scrape_hints = scraped.hints;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
@@ -3874,6 +4266,7 @@ impl BrainState {
                 "remapped scrape returned 0 candidates; falling back to original TMDb episode"
             );
             let retried = self.plugins.scrape_all_target_numbered(&retry).await;
+            scraper_incomplete |= retried.incomplete;
             candidates = retried.candidates;
             scrape_hints.extend(retried.hints);
             // Their files are numbered like TMDb: a play of them must not be
@@ -3895,20 +4288,34 @@ impl BrainState {
                 }
             }
         }
-        let hashes: Vec<String> = candidates
+        // Rank a disposable projection. The authoritative v2 pass below still
+        // sees the original order, ownership and actual cache evidence.
+        let mut preview: Vec<_> = candidates
             .iter()
-            .filter_map(|c| c.info_hash.clone())
+            .filter(|c| c.info_hash.is_some())
+            .cloned()
             .collect();
+        for c in &mut preview {
+            c.cached = true;
+        }
+        velvet_ranker::rank_candidates(&mut preview, &device);
+        let eligible = preview
+            .iter()
+            .filter(|c| c.score > 0)
+            .filter_map(|c| c.info_hash.as_deref())
+            .map(preflight::normalize_hash)
+            .collect();
+        let hashes: Vec<String> = preview.into_iter().filter_map(|c| c.info_hash).collect();
         // Fresh `debrid_cache_state` rows answer first; only the rest reach the
         // debrid plugins, through the calling request's budget class.
         let cache = if external {
-            preflight::oracle::check_cached_for(self, &hashes, priority).await?
+            preflight::oracle::check_cached_for(self, &hashes, priority, &eligible).await?
         } else {
             Default::default()
         };
         for candidate in &mut candidates {
             if let Some(hash) = &candidate.info_hash
-                && let Some(provider) = cache.get(hash)
+                && let Some(provider) = cache.cached.get(hash)
             {
                 candidate.cached = true;
                 candidate.debrid_provider = Some(provider.clone());
@@ -3989,6 +4396,11 @@ impl BrainState {
             }
         };
         Ok(GatheredResolve {
+            status: prefetch::GatherStatus {
+                scraper_incomplete,
+                failures: cache.failures,
+                retry: candidates.is_empty().then(|| request.clone()),
+            },
             request,
             started,
             device,
@@ -4034,6 +4446,8 @@ impl BrainState {
         let (audio_mode, preferred_audio_lang, preferred_subtitle_lang) =
             Self::playback_languages(&gathered.request, gathered.original_language.as_deref());
         let response = StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             audio_mode: Some(audio_mode.to_owned()),
             preferred_audio_lang,
             preferred_subtitle_lang,
@@ -4047,6 +4461,7 @@ impl BrainState {
         (
             response,
             season::Context::for_rank(gathered, required, confirmed_movies),
+            gathered.status.clone(),
         )
     }
 
@@ -4758,6 +5173,7 @@ impl BrainState {
         else {
             return;
         };
+        // Legacy clients without a playback id can only consume synchronous Cue-Clock.
         if !preflight::is_episode_key(key.1)
             && let Ok(rows) = self.db.release_facts(std::slice::from_ref(&key)).await
             && let Some(row) = rows.get(&key)
@@ -4959,6 +5375,13 @@ impl BrainState {
         &self,
         media_id: &str,
     ) -> (Option<String>, Option<u64>) {
+        if let Some((_, imdb)) = imdb::parse_media_id(media_id) {
+            let known = imdb::known_media_id(self, media_id).await;
+            return (
+                Some(imdb.to_owned()),
+                known.as_deref().and_then(parse_tmdb_id),
+            );
+        }
         let tmdb_from_id = parse_tmdb_id(media_id);
         let mut lookup_ids = vec![media_id.to_owned()];
         if let Some(rest) = media_id.strip_prefix("anime:") {
@@ -5424,7 +5847,11 @@ impl BrainState {
         })
     }
 
-    pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
+    pub async fn upsert_progress(&self, mut progress: WatchProgress) -> Result<()> {
+        // Played from an IMDb-only card: the title keeps one history.
+        if let Some(id) = imdb::known_media_id(self, &progress.media_id).await {
+            progress.media_id = id;
+        }
         if let Some((tmdb_id, season)) = series::progress_series_season(&progress)
             && !self.air_ledger_covers(tmdb_id, season)
         {
@@ -5439,6 +5866,10 @@ impl BrainState {
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
         let response = self.db.remove_history(media_id).await?;
         self.hub.broadcast_history_removed(media_id);
+        // Screens may hold the same title under its TMDb id.
+        if let Some(id) = imdb::known_media_id(self, media_id).await {
+            self.hub.broadcast_history_removed(&id);
+        }
         Ok(response)
     }
 
@@ -5474,6 +5905,7 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             name,
             timeout_ms,
             create_only,
+            catalogs,
         } => {
             if *create_only && existing.is_some() {
                 return Err(AddonChangeError::Exists.into());
@@ -5484,6 +5916,10 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             let mut addon = existing.cloned().unwrap_or_default();
             match url {
                 Some(url) => {
+                    // A different addon URL advertises different shelves.
+                    if !addon.has_url(url) {
+                        addon.catalogs = None;
+                    }
                     addon.url = url.clone();
                     addon.playback_links = *playback_links;
                 }
@@ -5497,6 +5933,9 @@ fn apply_addon_change(secrets: &mut SecretConfig, id: &str, change: &AddonChange
             }
             if timeout_ms.is_some() {
                 addon.timeout_ms = *timeout_ms;
+            }
+            if catalogs.is_some() {
+                addon.catalogs = catalogs.clone();
             }
             // The HTTP API can only ever create public addons, and never
             // one whose own engine may stream torrents.
@@ -6302,6 +6741,18 @@ pub(crate) fn parse_anilist_id(media_id: &str) -> Option<u64> {
 pub(crate) fn parse_work_id(media_id: &str) -> Option<i64> {
     let raw = media_id.strip_prefix("work:")?;
     raw.parse::<i64>().ok().filter(|&id| id > 0)
+}
+
+/// The Brain path that stands for the artwork at `url`, and the source mapping
+/// that path needs. Neither is registered yet.
+pub(crate) fn brain_artwork_record(
+    variant: ArtworkVariant,
+    url: &str,
+) -> Option<(String, (ArtworkVariant, String, String))> {
+    velvet_artwork::validate_artwork_url(url).ok()?;
+    let sha = velvet_artwork::artwork_cache_key(variant, url);
+    let path = brain_artwork_path(variant, &sha);
+    Some((path, (variant, sha, url.to_string())))
 }
 
 pub(crate) fn artwork_source_kv_key(variant: ArtworkVariant, sha256: &str) -> String {
@@ -7167,6 +7618,8 @@ mod tests {
                     )
                     .await;
                 velvet_proto::StreamResolveResponse {
+                    resolve_status: None,
+                    degraded_providers: Vec::new(),
                     audio_mode: None,
                     preferred_audio_lang: None,
                     preferred_subtitle_lang: None,
@@ -7216,6 +7669,8 @@ mod tests {
         assert!(!connections::verified_cached_4k(&brain, &verified, Some(&other_year)).await);
         // A winner the TV would not auto-play never counts.
         let no_winner = velvet_proto::StreamResolveResponse {
+            resolve_status: None,
+            degraded_providers: Vec::new(),
             auto_play: None,
             ..verified
         };
@@ -8003,6 +8458,31 @@ mod tests {
         );
     }
 
+    /// Nothing in the background may keep the database open once the state is
+    /// gone. Windows refuses to delete a file SQLite has open; elsewhere the
+    /// lock file, released after the files are closed, tells.
+    #[tokio::test]
+    async fn dropping_the_state_closes_the_database() {
+        let dir = std::env::temp_dir().join(format!("velvet-teardown-{}", uuid::Uuid::new_v4()));
+        let config = BrainConfig {
+            data_dir: dir.clone(),
+            plugins_dir: dir.join("plugins"),
+            ..Default::default()
+        };
+        let brain = Arc::new(
+            BrainState::new(config, SecretConfig::default())
+                .await
+                .unwrap(),
+        );
+        // Let every background task reach its idle state.
+        tokio::task::yield_now().await;
+        drop(brain);
+        let lock = std::fs::File::open(dir.join("velvet.db.lock")).unwrap();
+        assert!(lock.try_lock().is_ok(), "the database is still open");
+        drop(lock);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[tokio::test]
     async fn resolve_diagnostics_keep_newest_32_attempts() {
         let dir =
@@ -8361,6 +8841,8 @@ mod tests {
         brain.db.upsert_release_facts(&new_explicit).await.unwrap();
 
         let req = SubtitleSearchRequest {
+            playback_id: None,
+            audio_index: None,
             kind: MediaKind::Series,
             tmdb_id: Some(10),
             imdb_id: Some("tt0000010".into()),
@@ -8446,6 +8928,8 @@ mod tests {
             192, 168, 1, 51,
         )));
         let req = SubtitleSearchRequest {
+            playback_id: None,
+            audio_index: None,
             kind: MediaKind::Series,
             tmdb_id: Some(10),
             imdb_id: Some("tt0000010".into()),

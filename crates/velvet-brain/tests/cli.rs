@@ -649,6 +649,83 @@ async fn addon_add_explains_unusable_streams_without_requesting_playback() {
     );
 }
 
+#[tokio::test]
+async fn adding_the_same_addon_again_keeps_its_catalog_choices() {
+    let dir = Scratch::new();
+    let saved = "[addons.lists]\nurl = 'https://lists.example.com/one/manifest.json'\ncatalogs = ['movie:popular']\n";
+    fs::write(dir.path("secrets.toml"), saved).unwrap();
+    fs::write(dir.path("velvet.toml"), "").unwrap();
+    let add = async |url: &str| {
+        let mut child = dir
+            .command(&[
+                "addon",
+                "add",
+                "lists",
+                "--no-validate",
+                "--config",
+                "velvet.toml",
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{url}\n").as_bytes())
+            .await
+            .unwrap();
+        parsed(&child.wait_with_output().await.unwrap(), 0);
+        fs::read_to_string(dir.path("secrets.toml")).unwrap()
+    };
+    let same = add("https://lists.example.com/one/manifest.json").await;
+    assert!(same.contains("movie:popular"), "{same}");
+    let other = add("https://lists.example.com/two/manifest.json").await;
+    assert!(other.contains("lists.example.com/two"), "{other}");
+    assert!(!other.contains("movie:popular"), "{other}");
+}
+
+#[tokio::test]
+async fn serve_reads_addon_manifests_before_anyone_asks_for_shelves() {
+    let asked = Arc::new(tokio::sync::Notify::new());
+    let seen = asked.clone();
+    let manifest = move || {
+        seen.notify_one();
+        std::future::ready(Json(json!({
+            "id": "lists",
+            "resources": ["catalog"],
+            "catalogs": [{"type": "movie", "id": "popular"}]
+        })))
+    };
+    let addon = Mock::serve(Router::new().route("/manifest.json", get(manifest))).await;
+    let dir = Scratch::new();
+    fs::write(
+        dir.path("velvet.toml"),
+        "[brain]\nenable_mdns=false\n[catalog]\nwarm_interval_mins=0\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path("secrets.toml"),
+        format!(
+            "[addons.lists]\nurl = '{}/manifest.json'\nallow_private_network = true\n",
+            addon.url
+        ),
+    )
+    .unwrap();
+    let _brain = dir
+        .command(&["serve", "--config", "velvet.toml", "--bind", "127.0.0.1:0"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), asked.notified())
+        .await
+        .expect("the manifest is read at start");
+}
+
 fn live_diagnostics() -> Value {
     json!({
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,
@@ -1707,18 +1784,14 @@ async fn import_redlight_reads_sqlite_and_preserves_watched_precedence() {
     let dir = Scratch::new();
     let path = dir.path("watched.db");
     {
-        let db = turso::Builder::new_local(path.to_str().unwrap())
-            .build()
-            .await
-            .unwrap();
-        let conn = db.connect().unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
         for statement in [
             "CREATE TABLE watched(db_type, media_id, season, episode, last_played, title)",
             "CREATE TABLE progress(db_type, media_id, season, episode, resume_point, curr_time, last_played, title)",
             "INSERT INTO watched VALUES ('movie', '12', 9, 9, '2024-01-01 12:00:00', 'Movie'), ('unknown', '4', NULL, NULL, NULL, NULL)",
             "INSERT INTO progress VALUES ('movie', '12', 9, 9, '0.4', 80, '2024-01-01T12:00:00Z', 'At tie'), ('episode', 'imdb:tt1', '1', 2.5, 0.5, '44.5', '1704110401', NULL)",
         ] {
-            conn.execute(statement, ()).await.unwrap();
+            conn.execute(statement, []).unwrap();
         }
     }
     let original = fs::read(&path).unwrap();

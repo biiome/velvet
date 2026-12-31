@@ -2,16 +2,15 @@
 //! O(1) lookup cache, canonical key + work_id deduplication, and paginated
 //! feed materialization.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use crate::sqlite::{Connection, params};
 use anyhow::{Context, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
-use turso::{Connection, params};
 use velvet_proto::{ExternalIds, MediaItem, MediaKind, WatchProgress};
 
 use crate::{
-    VelvetDb, canonical_history_key, item_is_anime, parse_tmdb_media_id, progress_recency_cmp,
-    read, viewer, write,
+    VelvetDb, item_is_anime, parse_tmdb_media_id, progress_recency_cmp, read, viewer, write,
 };
 
 pub(crate) const SCHEMA: &str = r#"
@@ -88,13 +87,6 @@ impl SavedCache {
             self.by_work_id.remove(&wid);
         }
         Some(removed)
-    }
-
-    pub(crate) fn contains(&self, canonical_key: &str, work_id: Option<i64>) -> bool {
-        if self.by_key.contains_key(canonical_key) {
-            return true;
-        }
-        work_id.is_some_and(|wid| self.by_work_id.contains_key(&wid))
     }
 
     pub(crate) fn find_key(&self, canonical_key: &str, work_id: Option<i64>) -> Option<String> {
@@ -222,16 +214,25 @@ impl VelvetDb {
 
     /// O(1) memory check whether `media_id` (or its canonical alias / `work_id`) is saved.
     pub fn is_saved(&self, media_id: &str, work_id: Option<i64>) -> bool {
-        let key = canonical_history_key(media_id);
-        let eff_wid = self.effective_work_id(&key, work_id);
-        read(&self.cache.saved).contains(&key, eff_wid)
+        self.saved_key(media_id, work_id).is_some()
     }
 
     /// Resolve an alias to the viewer’s actual Saved row without a second write.
     pub fn saved_key(&self, media_id: &str, work_id: Option<i64>) -> Option<String> {
-        let key = canonical_history_key(media_id);
-        let eff_wid = self.effective_work_id(&key, work_id);
-        read(&self.cache.saved).find_key(&key, eff_wid)
+        self.find_saved_key(&read(&self.cache.saved), media_id, work_id)
+    }
+
+    /// The row of a title in `saved`, under any of its keys or their works.
+    fn find_saved_key(
+        &self,
+        saved: &SavedCache,
+        media_id: &str,
+        work_id: Option<i64>,
+    ) -> Option<String> {
+        self.cache
+            .title_keys(media_id)
+            .iter()
+            .find_map(|key| saved.find_key(key, self.effective_work_id(key, work_id)))
     }
 
     /// Stamp `item.saved` in-place from the in-memory Saved cache.
@@ -251,19 +252,10 @@ impl VelvetDb {
             }
             return;
         }
-        let works = read(&self.cache.works);
         for item in items {
-            let key = canonical_history_key(&item.id);
-            let eff_wid = item
-                .work_id
-                .filter(|&id| id > 0)
-                .or_else(|| {
-                    key.strip_prefix("work:")
-                        .and_then(|raw| raw.parse::<i64>().ok())
-                        .filter(|&id| id > 0)
-                })
-                .or_else(|| works.get(&key).map(|w| w.work_id));
-            item.saved = saved.contains(&key, eff_wid);
+            item.saved = self
+                .find_saved_key(&saved, &item.id, item.work_id)
+                .is_some();
         }
     }
 
@@ -282,7 +274,9 @@ impl VelvetDb {
         saved: bool,
     ) -> Result<(String, Option<DateTime<Utc>>)> {
         let media_id = media_id.trim();
-        let canonical_key = canonical_history_key(media_id);
+        self.know_title(media_id).await?;
+        let title_keys = self.cache.title_keys(media_id);
+        let canonical_key = title_keys[0].clone();
         let conn = self.lock_write_conn().await?;
         let viewer = viewer::current();
         viewer::writable(&conn, &viewer).await?;
@@ -292,8 +286,7 @@ impl VelvetDb {
             // If already saved under this key or its work_id alias, preserve original saved_at.
             let existing = {
                 let cache = read(&self.cache.saved);
-                cache
-                    .find_key(&canonical_key, eff_wid)
+                self.find_saved_key(&cache, media_id, work_id)
                     .and_then(|k| cache.by_key.get(&k).cloned())
             };
             let target_key = existing
@@ -370,39 +363,47 @@ impl VelvetDb {
             .await?;
             Ok((target_key, Some(saved_at)))
         } else {
-            // Delete both by canonical_key and by matching work_id alias if any.
-            let alias_key = {
+            // Delete the title under every key it goes by, and every row of
+            // the works behind those keys.
+            let work_ids: BTreeSet<i64> = title_keys
+                .iter()
+                .filter_map(|key| self.effective_work_id(key, work_id))
+                .collect();
+            let (removed_key, keys) = {
                 let cache = read(&self.cache.saved);
-                eff_wid
-                    .and_then(|wid| cache.by_work_id.get(&wid).cloned())
-                    .filter(|k| k != &canonical_key)
+                let mut keys = title_keys;
+                for id in &work_ids {
+                    if let Some(alias) = cache.by_work_id.get(id)
+                        && !keys.contains(alias)
+                    {
+                        keys.push(alias.clone());
+                    }
+                }
+                // Screens may still show the title by the key it was saved under.
+                let removed = keys[1..]
+                    .iter()
+                    .find(|key| cache.by_key.contains_key(*key))
+                    .unwrap_or(&canonical_key)
+                    .clone();
+                (removed, keys)
             };
             conn.execute("BEGIN IMMEDIATE", ()).await?;
             let del_res = async {
-                crate::radar::stop(&conn, &viewer, &canonical_key).await?;
-                if let Some(ref alias) = alias_key {
-                    crate::radar::stop(&conn, &viewer, alias).await?;
-                }
-                conn.prepare_cached(
-                    "DELETE FROM saved_items WHERE canonical_key = ?1 AND viewer_id = ?2",
-                )
-                .await?
-                .execute(params![canonical_key.as_str(), viewer.as_str()])
-                .await?;
-                if let Some(ref alias) = alias_key {
+                for key in &keys {
+                    crate::radar::stop(&conn, &viewer, key).await?;
                     conn.prepare_cached(
                         "DELETE FROM saved_items WHERE canonical_key = ?1 AND viewer_id = ?2",
                     )
                     .await?
-                    .execute(params![alias.as_str(), viewer.as_str()])
+                    .execute(params![key.as_str(), viewer.as_str()])
                     .await?;
                 }
-                if let Some(wid) = eff_wid {
+                for id in &work_ids {
                     conn.prepare_cached(
                         "DELETE FROM saved_items WHERE work_id = ?1 AND viewer_id = ?2",
                     )
                     .await?
-                    .execute(params![wid, viewer.as_str()])
+                    .execute(params![id, viewer.as_str()])
                     .await?;
                 }
                 Ok::<(), anyhow::Error>(())
@@ -412,17 +413,15 @@ impl VelvetDb {
                 let _ = conn.execute("ROLLBACK", ()).await;
                 return Err(err);
             }
-            let removed_key = alias_key.clone().unwrap_or_else(|| canonical_key.clone());
             self.commit_and_publish(&conn, "commit saved_items delete", || {
                 let mut cache = write(&self.cache.saved);
-                cache.remove_key(&canonical_key);
-                if let Some(ref alias) = alias_key {
-                    cache.remove_key(alias);
+                for key in &keys {
+                    cache.remove_key(key);
                 }
-                if let Some(wid) = eff_wid
-                    && let Some(k) = cache.by_work_id.remove(&wid)
-                {
-                    cache.by_key.remove(&k);
+                for id in &work_ids {
+                    if let Some(k) = cache.by_work_id.remove(id) {
+                        cache.by_key.remove(&k);
+                    }
                 }
             })
             .await?;
@@ -435,17 +434,7 @@ impl VelvetDb {
         let map = read(&self.cache.progress);
         let mut winning: Option<WatchProgress> = None;
         let mut any_anime = false;
-        let keys_to_check: Vec<String> = if let Some(raw) = canonical_key.strip_prefix("show:") {
-            vec![
-                format!("series:{raw}"),
-                format!("anime:{raw}"),
-                format!("tv:{raw}"),
-                canonical_key.to_string(),
-            ]
-        } else {
-            vec![canonical_key.to_string()]
-        };
-        for id in keys_to_check {
+        for id in self.cache.spellings(canonical_key) {
             if let Some(rows) = map.get(&id) {
                 for row in rows {
                     if row.kind == MediaKind::Anime || row.media_id.starts_with("anime:") {
@@ -521,6 +510,16 @@ impl VelvetDb {
             cache
                 .by_key
                 .values()
+                .cloned()
+                .map(|mut entry| {
+                    // Saved by IMDb id: listed as the TMDb title it is.
+                    entry.canonical_key = self.cache.title_key(&entry.canonical_key);
+                    // Anime catalogs list films too, and a film belongs to Movies.
+                    if entry.canonical_key.starts_with("movie:") {
+                        entry.kind = MediaKind::Movie;
+                    }
+                    entry
+                })
                 .filter(|entry| match section {
                     "movies" => {
                         entry.kind == MediaKind::Movie && !entry.canonical_key.starts_with("show:")
@@ -530,7 +529,6 @@ impl VelvetDb {
                     }
                     _ => true,
                 })
-                .cloned()
                 .collect()
         };
         if entries.is_empty() {
@@ -541,6 +539,9 @@ impl VelvetDb {
                 .cmp(&a.saved_at)
                 .then_with(|| a.canonical_key.cmp(&b.canonical_key))
         });
+        // Saved under both ids before anyone knew they are one title.
+        let mut seen = HashSet::new();
+        entries.retain(|entry| seen.insert(entry.canonical_key.clone()));
 
         let offset = (page.saturating_sub(1) as usize).saturating_mul(page_size);
         let needed = offset.saturating_add(page_size).saturating_add(1);
@@ -796,14 +797,14 @@ mod tests {
         );
         // Rollback must have executed before returning so the raw connection is
         // back in autocommit mode without relying on next-holder recovery.
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
 
         assert!(
             db.set_saved("movie:603", MediaKind::Movie, "", None, false)
                 .await
                 .is_err()
         );
-        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert!(db.conn.lock().await.is_autocommit());
     }
 
     fn saved_episode_progress() -> WatchProgress {

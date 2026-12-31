@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
+use crate::sqlite::{Connection, Row, params};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use turso::{Connection, Row, params};
 
 use crate::{
     InventoryWrite, ReleaseFactsRow, VelvetDb, check_failpoint,
@@ -163,6 +163,12 @@ pub struct LocalFile {
     pub certification: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+pub struct LocalBrowseRow {
+    pub file: LocalFile,
+    pub indexed_at: String,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct LocalUnit {
     pub season: i64,
@@ -272,6 +278,55 @@ impl VelvetDb {
     pub async fn local_inventory(&self) -> Result<Vec<LocalFile>> {
         self.query_local(&format!("SELECT {COLS} FROM local_files f"), ())
             .await
+    }
+
+    /// Live files across online local libraries, including `indexed_at` for browse sorting.
+    pub async fn local_browse_rows(&self) -> Result<Vec<LocalBrowseRow>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(&format!("SELECT {COLS}, f.indexed_at {LIVE}"), ())
+            .await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            let file = file_row(&r)?;
+            let indexed_at: String = r.get(19)?;
+            out.push(LocalBrowseRow { file, indexed_at });
+        }
+        Ok(out)
+    }
+
+    /// List live indexed episode units for a show `tmdb_id` across online local libraries
+    /// (used for TMDb-free series and season detail fallback alongside enabled adapters).
+    pub async fn local_series_units_by_tmdb(
+        &self,
+        tmdb_id: i64,
+        season: Option<u16>,
+    ) -> Result<Vec<(LocalFile, LocalUnit)>> {
+        let conn = self.lock_conn().await?;
+        let sql = format!(
+            "SELECT {COLS}, u.season, u.episode, u.abs_episode
+             FROM local_files f
+             JOIN local_libraries l USING(library_id)
+             JOIN local_file_units u ON u.file_id = f.file_id
+             WHERE l.status = 'online' AND f.missing_since IS NULL
+               AND f.tmdb_id = ?1
+               AND (?2 IS NULL OR u.season = ?2)
+             ORDER BY u.season ASC, u.episode ASC, f.mtime_ns DESC, f.file_id ASC"
+        );
+        let mut rows = conn
+            .query(&sql, params![tmdb_id, season.map(i64::from)])
+            .await?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().await? {
+            let file = file_row(&r)?;
+            let unit = LocalUnit {
+                season: r.get(19)?,
+                episode: r.get(20)?,
+                abs_episode: r.get(21)?,
+            };
+            out.push((file, unit));
+        }
+        Ok(out)
     }
 
     /// Read only the selected roots' files and subtitles, including missing rows
@@ -408,7 +463,7 @@ impl VelvetDb {
     async fn query_local(
         &self,
         sql: &str,
-        params: impl turso::IntoParams,
+        params: impl crate::sqlite::IntoParams,
     ) -> Result<Vec<LocalFile>> {
         let conn = self.lock_conn().await?;
         let mut rows = conn.query(sql, params).await?;
@@ -452,9 +507,9 @@ impl VelvetDb {
                  WHERE file_id IN ({}) ORDER BY file_id, season, episode",
                 placeholders.join(",")
             );
-            let params: Vec<turso::Value> = chunk
+            let params: Vec<crate::sqlite::Value> = chunk
                 .iter()
-                .map(|id| turso::Value::Text((*id).to_owned()))
+                .map(|id| crate::sqlite::Value::Text((*id).to_owned()))
                 .collect();
             let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
             while let Some(r) = rows.next().await? {
@@ -483,7 +538,7 @@ impl VelvetDb {
     async fn query_sidecars(
         &self,
         filter: &str,
-        params: impl turso::IntoParams,
+        params: impl crate::sqlite::IntoParams,
     ) -> Result<HashMap<String, Vec<LocalSidecar>>> {
         let conn = self.lock_conn().await?;
         let sql = format!(
@@ -875,9 +930,13 @@ async fn write_scan(
             "UPDATE local_files SET missing_since=COALESCE(missing_since,?1) WHERE file_id IN ({})",
             list.join(",")
         );
-        let mut values: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
-        values.push(turso::Value::Text(now.clone()));
-        values.extend(chunk.iter().map(|id| turso::Value::Text(id.clone())));
+        let mut values: Vec<crate::sqlite::Value> = Vec::with_capacity(chunk.len() + 1);
+        values.push(crate::sqlite::Value::Text(now.clone()));
+        values.extend(
+            chunk
+                .iter()
+                .map(|id| crate::sqlite::Value::Text(id.clone())),
+        );
         conn.prepare_cached(&sql).await?.execute(values).await?;
     }
 

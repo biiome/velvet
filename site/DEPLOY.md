@@ -350,8 +350,8 @@ than by local clicking. `test/helpers.ts` stands in for GitHub and Turnstile.
 
 ## Updating
 
-- **Brand assets, fonts, captures:** edit the masters elsewhere in the repository, then
-  `npm run sync-assets`. `npm run check-assets` fails when a bundled copy has drifted.
+- **Brand assets, font licenses, captures:** edit the masters elsewhere in the repository, then
+  `npm run sync-assets`. The variable fonts in `public/assets/fonts/` are masters themselves. `npm run check-assets` fails when a bundled copy has drifted.
   The sync also renders a 960px copy of each hero TV capture (`screens/<name>-960.webp`) for
   phones; that step needs ImageMagick (`magick`), and the check fails if a capture changed
   without its copy being re-rendered.

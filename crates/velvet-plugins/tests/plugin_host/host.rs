@@ -2324,8 +2324,8 @@ async fn private_network_addons_need_the_opt_in_and_probe_their_manifest() {
     assert_eq!(home.origin.as_deref(), Some("http://192.168.1.20:8000"));
     assert_eq!(
         host.probe_addon("bad").await.unwrap().status,
-        ProviderStatus::Invalid,
-        "manifest without stream resource"
+        ProviderStatus::Ok,
+        "catalog-only manifest is a usable addon"
     );
     assert_eq!(
         host.probe_addon("nolan").await.unwrap().status,

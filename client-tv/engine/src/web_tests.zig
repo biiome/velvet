@@ -120,6 +120,34 @@ test "ABI v3 keeps the original regions and appends the household zone" {
     }
 }
 
+test "each web platform hides the rows its TV handles itself and names its own maker" {
+    for ([_]struct { flags: u32, says: []const u8, never: []const u8 }{
+        .{ .flags = 2, .says = "LG webOS", .never = "Samsung" },
+        .{ .flags = 4, .says = "Samsung", .never = "LG " },
+    }) |platform| {
+        const core = try abi.WasmCore.init(t.allocator, platform.flags);
+        defer core.deinit();
+        var buf: [@import("core/state.zig").SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+        for ([_]types.SettingsTab{ .audio, .playback }) |tab| {
+            core.state.settings_tab = tab;
+            for (core.state.settingsRows(&buf)) |row| {
+                try t.expect(row != .volume_leveling and row != .match_frame_rate);
+            }
+        }
+        core.state.section = .settings;
+        core.state.settings_tab = .system;
+        core.state.settings_reset_armed = true;
+        for (core.state.settingsRows(&buf), 0..) |row, idx| {
+            core.state.settings_idx = idx;
+            core.dirty_mask = abi.ALL_REGIONS;
+            _ = core.tick(0.016);
+            const snap = payload(core.snapshot(bit(.settings)));
+            try t.expect(std.mem.find(u8, snap, platform.never) == null);
+            if (row == .device_codecs or row == .about_velvet) try t.expect(std.mem.find(u8, snap, platform.says) != null);
+        }
+    }
+}
+
 test "webOS personal snapshots expose the active controls and invalidate every old viewer region" {
     const core = try abi.WasmCore.init(t.allocator, 3);
     defer core.deinit();
@@ -145,7 +173,7 @@ test "webOS personal snapshots expose the active controls and invalidate every o
     try t.expectEqual(27, core.frame.focus_zone);
     try t.expect(core.frame.overlay_mask & fb.OVERLAY_HOUSEHOLD != 0);
     const choice = payload(core.snapshot(bit(.chrome) | bit(.overlays)));
-    try t.expect(std.mem.find(u8, choice, "\"id\":7,\"label\":\"Watching · Everyone\"") != null);
+    try t.expect(std.mem.find(u8, choice, "\"id\":255,\"profile\":true,\"label\":\"Watching · Everyone\"") != null);
     try t.expect(std.mem.find(u8, choice, "\"choice\":{\"title\":\"Who’s watching?\"") != null);
     try t.expect(std.mem.find(u8, choice, "\"index\":1,\"label\":\"Guest night\",\"color\":\"teal\",\"selected\":false,\"focused\":true") != null);
     try t.expectEqual(0, core.onPointer(1, FOCUS_CONTENT_GRID, 0));

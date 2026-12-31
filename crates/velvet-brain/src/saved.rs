@@ -46,9 +46,19 @@ pub(crate) async fn set_saved(
     let title: String = request.title.trim().chars().take(MAX_TITLE).collect();
     let work_id = request.work_id.filter(|&id| id > 0);
 
+    // Saved from an IMDb-only card: the title keeps one entry.
+    let title_id = crate::imdb::known_media_id(state, &media_id)
+        .await
+        .unwrap_or_else(|| media_id.clone());
+    // An anime card can turn out to be a film.
+    let kind = if title_id.starts_with("movie:") {
+        MediaKind::Movie
+    } else {
+        request.kind
+    };
     let (canonical_key, saved_at) = state
         .db
-        .set_saved(&media_id, request.kind, &title, work_id, request.saved)
+        .set_saved(&title_id, kind, &title, work_id, request.saved)
         .await?;
 
     state
@@ -63,14 +73,13 @@ pub(crate) async fn set_saved(
     if request.saved {
         // If this title has no warm art in `catalog_items` yet, hydrate it quietly in the background
         // so opening Saved immediately shows its poster, clearlogo, and palette.
-        let needs_hydrate = match state.db.get_catalog_item(&media_id).await {
+        let needs_hydrate = match state.db.get_catalog_item(&title_id).await {
             Ok(Some(item)) => item.poster_path.is_none() && item.backdrop_path.is_none(),
             _ => true,
         };
         if needs_hydrate {
             let bg = state.clone();
-            let id = media_id.clone();
-            let kind = request.kind;
+            let id = title_id.clone();
             let tmdb_id = if velvet_db::is_native_media_id(&id) {
                 None
             } else {

@@ -13,9 +13,10 @@ enum class AudioOutput(
         "optical_spdif",
         "Optical SPDIF",
         // AC-3 / DTS / stereo (2.0) LPCM reach the soundbar untouched (multichannel LPCM is gated
-        // in TrackCatalog). AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last;
-        // TrueHD and DTS-HD are deliberately unlisted.
-        listOf("audio/ac3", "audio/vnd.dts", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
+        // in TrackCatalog). DTS-HD reaches it as its embedded core DTS, so it ranks right behind
+        // plain DTS. AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last; TrueHD has
+        // no core to fall back to and is deliberately unlisted.
+        listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
     ),
     HDMI_EARC(
         "hdmi_earc",
@@ -40,7 +41,7 @@ enum class AudioOutput(
     }
 }
 
-/** What the platform decoders report; only consulted for devices without a preset. */
+/** Video capabilities reported by the decoder and display probes. */
 data class CodecSupport(
     val hevc: Boolean,
     val av1: Boolean,
@@ -51,6 +52,9 @@ data class CodecSupport(
 
 /** The physical width and height of one display mode, in pixels. */
 data class DisplayResolution(val width: Int, val height: Int)
+
+/** Live HDR formats advertised by the currently attached display. */
+data class DisplayHdrSupport(val hdr10: Boolean, val dolbyVision: Boolean)
 
 /** Pure, Android-free classification of an audio output sink. */
 enum class AudioSinkKind {
@@ -97,21 +101,12 @@ data class AudioRouteCapabilities(
     /** All currently connected output sinks (`AudioManager.getDevices(GET_DEVICES_OUTPUTS)`). */
     val connectedSinks: List<AudioSinkCapabilities> = emptyList(),
     /**
-     * Direct passthrough encodings matching Media3 1.6.1's playback oracle:
+     * Direct passthrough encodings matching Media3 1.9.5's playback oracle:
      * - API 33+: non-IEC61937 `AudioManager.getDirectProfilesForAttributes`
-     * - API 28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
+     * - API 29–32: per-encoding `AudioTrack.isDirectPlaybackSupported`
+     * - API 25–28: Media3 `AudioCapabilities.getCapabilities` (respects Bluetooth and external surround)
      */
     val directEncodings: Set<AudioPassthroughEncoding> = emptySet(),
-    /**
-     * True on API 29–32 where `AudioTrack.isDirectPlaybackSupported` is the active Media3 oracle
-     * (rather than API 28's `AudioCapabilities` sticky-intent path).
-     */
-    val hasDirectPlaybackProbe: Boolean = false,
-    /**
-     * True when `AudioTrack.isDirectPlaybackSupported` (API 29–32) or `getDirectProfilesForAttributes`
-     * (API 33+) confirmed Media3-usable lossless bitstream passthrough (TrueHD or DTS-HD).
-     */
-    val directPlaybackLosslessConfirmed: Boolean = false,
     /**
      * True when Android TV's global `encoded_surround_output` setting is not Auto (0):
      * Never (1) explicitly requests PCM, Always (2) forces all formats regardless of sink,
@@ -152,8 +147,8 @@ data class VelvetDeviceProfile(
 
 object DeviceProfiles {
     /**
-     * Lossless bitstream encodings supported by Media3 1.6.1 `AudioCapabilities` / `DefaultAudioSink`.
-     * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.6.1 maps
+     * Lossless bitstream encodings supported by Media3 1.9.5 `AudioCapabilities` / `DefaultAudioSink`.
+     * Platform `ENCODING_DTS_HD_MA` (29) is deliberately excluded because Media3 1.9.5 maps
      * `audio/vnd.dts.hd` exclusively to `C.ENCODING_DTS_HD` (8) and drops encoding 29.
      */
     private val LOSSLESS_PASSTHROUGH_ENCODINGS: Set<AudioPassthroughEncoding> = setOf(
@@ -161,66 +156,135 @@ object DeviceProfiles {
         AudioPassthroughEncoding.DTS_HD,
     )
 
+    private val OPTICAL_PASSTHROUGH_ENCODINGS = setOf(
+        AudioPassthroughEncoding.AC3,
+        AudioPassthroughEncoding.DTS,
+    )
+
     /**
-     * True when this device/override combination uses live HDMI eARC auto-detection rather than
+     * True when this device/override combination uses live audio detection rather than
      * a fixed hardware preset (`AFTDCT31`) or explicit user override.
      */
     fun usesAutoAudioProbe(model: String, audioOverride: String?): Boolean =
         !model.equals("AFTDCT31", ignoreCase = true) && AudioOutput.fromWire(audioOverride) == null
 
-    /**
-     * Classifies auto audio output conservatively from a probed [AudioRouteCapabilities] snapshot.
-     *
-     * Promotes to [AudioOutput.HDMI_EARC] only when:
-     * 1. Android TV's `encoded_surround_output` is Auto (neither Never, Always, nor Manual).
-     * 2. Movie audio is unambiguously routed over `HDMI` or `HDMI_EARC` (never `HDMI_ARC`,
-     *    built-in speakers, Bluetooth, USB, wired, or optical).
-     * 3. The same direct-playback oracle that Media3 1.6.1 consults confirms Dolby TrueHD or
-     *    DTS-HD passthrough (raw sink EDID profiles alone never promote).
-     */
+    /** Only the playback probe confirms passthrough. Sink advertisements alone are insufficient. */
     fun detectAutoAudioOutput(capabilities: AudioRouteCapabilities?): AudioOutput {
         if (capabilities == null || capabilities.surroundSettingUntrusted) {
             return AudioOutput.STEREO_PCM
         }
-        val directLossless = capabilities.directEncodings.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }
-
         val routed = capabilities.routedSinks
-        if (routed != null) {
-            if (routed.isEmpty()) return AudioOutput.STEREO_PCM
-            val allHdmiOrEarc = routed.all {
-                it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC
-            }
-            if (!allHdmiOrEarc) return AudioOutput.STEREO_PCM
-            return if (directLossless) {
-                AudioOutput.HDMI_EARC
-            } else {
-                AudioOutput.STEREO_PCM
-            }
+        val connected = capabilities.connectedSinks
+        // Connected devices can include passive HAL endpoints and, on HDMI source
+        // boxes such as Shield, a permanent DummySpeaker. Keep active routes intact.
+        val hasHdmi = connected.any { it.kind == AudioSinkKind.HDMI }
+        val sinks = routed ?: connected.filterNot {
+            it.kind == AudioSinkKind.OTHER || (hasHdmi && it.kind == AudioSinkKind.BUILTIN_SPEAKER)
         }
+        if (sinks.isEmpty()) return AudioOutput.STEREO_PCM
 
-        // API < 33 fallback (no authoritative routed-device API): fail closed when any competing
-        // output or built-in TV speaker coexists with HDMI (pre-33 `isDirectPlaybackSupported`
-        // evaluates all available paths, not only the active route).
-        val hdmiSinks = capabilities.connectedSinks.filter {
-            it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC
-        }
-        if (hdmiSinks.isEmpty()) return AudioOutput.STEREO_PCM
-
-        val hasCompetingOutput = capabilities.connectedSinks.any {
-            it.kind == AudioSinkKind.BLUETOOTH ||
-                it.kind == AudioSinkKind.USB_OR_WIRED ||
-                it.kind == AudioSinkKind.OPTICAL_SPDIF ||
-                it.kind == AudioSinkKind.BUILTIN_SPEAKER ||
-                it.kind == AudioSinkKind.HDMI_ARC
-        }
-        if (hasCompetingOutput) return AudioOutput.STEREO_PCM
-
-        return if (capabilities.hasDirectPlaybackProbe) {
-            // API 29–32: require `AudioTrack.isDirectPlaybackSupported` confirmation (matching Media3).
-            if (capabilities.directPlaybackLosslessConfirmed) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
+        val direct = capabilities.directEncodings
+        val losslessRoute = if (routed == null) {
+            sinks.all { it.kind == AudioSinkKind.HDMI } || sinks.all { it.kind == AudioSinkKind.HDMI_EARC }
         } else {
-            // API 28: require Media3 `AudioCapabilities` confirmation.
-            if (directLossless) AudioOutput.HDMI_EARC else AudioOutput.STEREO_PCM
+            sinks.all { it.kind == AudioSinkKind.HDMI || it.kind == AudioSinkKind.HDMI_EARC }
+        }
+        if (losslessRoute && direct.any { it in LOSSLESS_PASSTHROUGH_ENCODINGS }) {
+            return AudioOutput.HDMI_EARC
+        }
+        // AC-3 on HDMI is common even on stereo TVs. Before API 33 direct support can
+        // also come from another device or a forced surround setting.
+        if (sinks.all { it.kind == AudioSinkKind.OPTICAL_SPDIF } &&
+            direct.any { encoding ->
+                encoding in OPTICAL_PASSTHROUGH_ENCODINGS &&
+                    (routed != null || sinks.any { encoding in it.encodings })
+            }
+        ) {
+            return AudioOutput.OPTICAL_SPDIF
+        }
+        return AudioOutput.STEREO_PCM
+    }
+
+    private enum class Shield(val codename: String, val label: String) {
+        FOSTER("foster", "2015"),
+        DARCY("darcy", "2017"),
+        SIF("sif", "2019 Tube"),
+        MDARCY("mdarcy", "2019 Pro"),
+    }
+
+    private fun shieldGeneration(device: String) =
+        Shield.entries.firstOrNull { device.equals(it.codename, ignoreCase = true) }
+
+    internal fun isShield(model: String, device: String) =
+        model.equals("SHIELD Android TV", ignoreCase = true) || shieldGeneration(device) != null
+
+    /**
+     * Amazon Fire TV Stick 4K 1st Gen (`AFTMM` / `mantis`, Fire OS 6 / MT8695).
+     * Its `OMX.MTK.VIDEO.DECODER.DVHE.STH` decoder fails silently with black video on 4K hybrid
+     * DV+HDR10 / DV+HDR10+ MKVs; disabling DV by default routes compatible bases to hardware HEVC
+     * while Brain's `/api/v1/devices/{id}/profile` override can still re-enable DV explicitly.
+     */
+    internal fun isAftmm(model: String, device: String): Boolean =
+        model.equals("AFTMM", ignoreCase = true) || device.equals("mantis", ignoreCase = true)
+
+    /**
+     * True when this device can decode Dolby Vision itself, whatever display is attached.
+     *
+     * [VelvetDeviceProfile.supportsDolbyVision] also needs a Dolby Vision display, because Brain
+     * ranks streams by it. The player gate must not: on an HDR10 TV a Profile 5 stream picked by
+     * hand has no HEVC base layer, so blocking its decoder would make it unplayable.
+     *
+     * @param probe reports a Dolby Vision decoder; not called for devices with a fixed answer.
+     */
+    fun hasDolbyVisionDecoder(model: String, device: String, probe: () -> Boolean): Boolean = when {
+        model.equals("AFTDCT31", ignoreCase = true) -> true
+        isShield(model, device) ->
+            shieldGeneration(device).let { it != Shield.FOSTER && it != Shield.DARCY } && probe()
+        isSabrina(model, device) -> true
+        isAftmm(model, device) -> false
+        else -> probe()
+    }
+
+    private fun isSabrina(model: String, device: String): Boolean =
+        model.equals("sabrina", ignoreCase = true) || device.equals("sabrina", ignoreCase = true)
+
+    /**
+     * The Brain's explicit Dolby Vision override implied by an [effective] policy, or null when it
+     * only echoes the [base] this TV registered. Only for a Brain too old to name the override.
+     *
+     * An override the [base] has since come to match (a DV-off TV moved to an HDR10 display) looks
+     * just like an echo, so [current] is kept until the Brain reports otherwise.
+     */
+    fun dolbyVisionOverride(current: Boolean?, base: Boolean, effective: Boolean): Boolean? =
+        effective.takeIf { it != base || it == current }
+
+    /**
+     * Extracts `supports_dolby_vision` from a Brain effective `DeviceProfile` JSON payload.
+     * Validates `device_id` when present and requires a literal JSON boolean so legacy/empty
+     * responses return null ("keep local base").
+     */
+    fun parseEffectiveDolbyVision(json: JSONObject, expectedDeviceId: String): Boolean? {
+        val reportedId = json.opt("device_id") as? String
+        if (reportedId != null && reportedId != expectedDeviceId) return null
+        return json.opt("supports_dolby_vision") as? Boolean
+    }
+
+    /**
+     * The Dolby Vision policy in [json], a `/register` response or this TV's `device_list` row, whose
+     * effective profile is [profile]. Null when it holds none for [expectedDeviceId].
+     */
+    fun parseDolbyVisionPolicy(
+        json: JSONObject,
+        profile: JSONObject?,
+        expectedDeviceId: String,
+    ): DolbyVisionPolicy? {
+        val reportedId = json.opt("device_id") as? String
+        if (reportedId != null && reportedId != expectedDeviceId) return null
+        return when (val override = json.opt("dolby_vision_override")) {
+            is Boolean -> DolbyVisionPolicy.Override(override)
+            JSONObject.NULL -> DolbyVisionPolicy.Override(null)
+            else -> profile?.let { parseEffectiveDolbyVision(it, expectedDeviceId) }
+                ?.let(DolbyVisionPolicy::Effective)
         }
     }
 
@@ -232,6 +296,7 @@ object DeviceProfiles {
      * @param audioCapabilities live audio route/passthrough probe, only consulted when
      *   [audioOverride] is unset/auto on non-`AFTDCT31` hardware.
      * @param displayModes active and supported physical modes, probed for HDMI dongles and unknown devices.
+     * @param displayHdr live HDR capabilities of the attached display, probed for HDMI dongles without waking MediaCodecList.
      */
     fun resolve(
         model: String,
@@ -240,6 +305,7 @@ object DeviceProfiles {
         probe: () -> CodecSupport,
         audioOverride: String? = null,
         audioCapabilities: () -> AudioRouteCapabilities? = { null },
+        displayHdr: () -> DisplayHdrSupport? = { null },
         displayModes: () -> List<DisplayResolution> = { emptyList() },
     ): VelvetDeviceProfile {
         val override = AudioOutput.fromWire(audioOverride)
@@ -255,14 +321,35 @@ object DeviceProfiles {
         val resolvedAudio = override
             ?: detectAutoAudioOutput(runCatching { audioCapabilities() }.getOrNull())
 
+        if (isShield(model, device)) {
+            val shield = shieldGeneration(device)
+            val codecs = probe()
+            val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+            // Brain scores average bitrate and vetoes trusted streams at 116% of this budget.
+            // 120 Mbps puts 72–100 Mbps UHD remuxes in the best-fit band. Keep the standard
+            // budget for the lower-memory Tube, unidentified generations and sub-4K displays.
+            val remux = shield != null && shield != Shield.SIF && resolution.height >= 2160
+            return VelvetDeviceProfile(
+                deviceId, shield?.let { "NVIDIA Shield TV (${it.label})" } ?: "NVIDIA Shield TV",
+                shield?.codename ?: model, resolution.width, resolution.height,
+                supportsHevc = true, supportsAv1 = false,
+                supportsDolbyVision = hasDolbyVisionDecoder(model, device) { codecs.dolbyVision },
+                supportsHdr10 = codecs.hdr10, audioOutput = resolvedAudio,
+                maxBitrateMbps = if (remux) 120 else bitrateCapForHeight(resolution.height),
+                hasHi10pHw = false,
+            )
+        }
+
         return when {
-            model.equals("sabrina", ignoreCase = true) ||
-                device.equals("sabrina", ignoreCase = true) -> {
+            isSabrina(model, device) -> {
                 val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+                val hdr = runCatching { displayHdr() }.getOrNull()
                 VelvetDeviceProfile(
                     deviceId, "Chromecast with Google TV", "sabrina", resolution.width, resolution.height,
-                    supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
-                    supportsHdr10 = true, audioOutput = resolvedAudio,
+                    supportsHevc = true, supportsAv1 = false,
+                    supportsDolbyVision = hdr?.dolbyVision ?: true,
+                    supportsHdr10 = hdr?.hdr10 ?: true,
+                    audioOutput = resolvedAudio,
                     maxBitrateMbps = bitrateCapForHeight(resolution.height),
                 )
             }
@@ -273,8 +360,8 @@ object DeviceProfiles {
                 VelvetDeviceProfile(
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
-                    supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
-                    // Stereo is the safe baseline on unknown hardware unless eARC/lossless HDMI is confirmed.
+                    supportsDolbyVision = hasDolbyVisionDecoder(model, device) { codecs.dolbyVision },
+                    supportsHdr10 = codecs.hdr10,
                     audioOutput = resolvedAudio, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
                 )

@@ -51,7 +51,7 @@ pub struct BrainConfig {
     /// Run the bundled public scraper plugins (`[scrapers] builtin`).
     /// Custom Stremio addons from `secrets.toml` always run.
     pub builtin_scrapers: bool,
-    /// Allow online episode timestamp lookups through IntroDB.
+    /// Allow online episode timestamp sync and lookups (IntroDB bulk snapshot and AniSkip).
     pub segments_online: bool,
     /// Check GitHub Releases in the background for newer Velvet versions (zero telemetry).
     /// Opt-out via `[brain] update_check = false`, `VELVET_UPDATE_CHECK=false`, or
@@ -1190,6 +1190,7 @@ const ADDON_KEYS: &[&str] = &[
     "allow_p2p_engine",
     "playback_links",
     "timeout_ms",
+    "catalogs",
 ];
 
 /// Parse one `[addons.<id>]` entry leniently: problems (wrong types, unknown
@@ -1213,16 +1214,21 @@ fn parse_addon_entry(value: toml::Value) -> AddonSecret {
         return preserve(
             &value,
             format!(
-                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms"
+                "{shown}; expected url, name, allow_private_network, allow_p2p_engine, playback_links, timeout_ms, catalogs"
             ),
         );
     }
     match AddonSecret::deserialize(value.clone()) {
         Ok(addon) if addon.url.trim().is_empty() => preserve(&value, "addon url is missing".into()),
-        Ok(addon) => addon,
+        Ok(mut addon) => {
+            match addon.catalogs.take().map(velvet_plugins::clean_catalog_selection).transpose() {
+                Ok(catalogs) => AddonSecret { catalogs, ..addon },
+                Err(problem) => preserve(&value, problem),
+            }
+        }
         Err(_) => preserve(
             &value,
-            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer"
+            "expected url and name as strings, allow_private_network, allow_p2p_engine and playback_links as true/false, timeout_ms as an integer, catalogs as a list of strings"
                 .into(),
         ),
     }
@@ -1512,13 +1518,15 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
         addon.from_env = true;
         addon.problem = None;
         addon.preserved_toml = None;
-        // A different install link must not inherit a saved sample. Apply
+        // A different install link must not inherit a saved sample or the
+        // shelves picked from another manifest. Apply
         // the explicit environment setting below regardless of env order.
         if values
             .iter()
             .any(|(suffix, value)| *suffix == "_URL" && value != &addon.url)
         {
             addon.playback_links = false;
+            addon.catalogs = None;
         }
         for (suffix, value) in values {
             match suffix {
@@ -2019,6 +2027,76 @@ url = "https://n.example.com/x"
             secrets.addons["bad"].problem.as_deref(),
             Some("ALLOW_P2P_ENGINE must be true or false")
         );
+    }
+
+    /// Catalog choices survive a save, a restart and an unrelated rewrite.
+    /// An empty list (show none) stays distinct from no choice at all.
+    #[test]
+    fn addon_catalog_choices_round_trip_through_secrets_toml() {
+        let dir = temp_path("addon-catalogs");
+        let path = dir.join("secrets.toml");
+        let choices = [
+            ("none", Some(vec![])),
+            ("top", Some(vec!["movie:top".to_string()])),
+            ("unset", None),
+        ];
+        let mut secrets = SecretConfig::default();
+        for (id, catalogs) in &choices {
+            set_addon(
+                &mut secrets,
+                id,
+                AddonSecret {
+                    url: format!("https://{id}.example.com/SECRETCFG"),
+                    catalogs: catalogs.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        write_secrets_atomic(&path, &secrets).unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("catalogs = []"), "{written}");
+        assert!(written.contains("catalogs = [\"movie:top\"]"), "{written}");
+        for _ in 0..2 {
+            let mut reloaded = load_secrets(&path).unwrap();
+            for (id, catalogs) in &choices {
+                let addon = &reloaded.addons[*id];
+                assert_eq!(addon.problem, None, "{id}");
+                assert!(!addon.managed_on_host(), "{id}");
+                assert_eq!(&addon.catalogs, catalogs, "{id}");
+            }
+            assert_eq!(velvet_plugins::describe_addons(&reloaded.addons).len(), 3);
+            reloaded.tmdb_api_key = Some("unrelated".into());
+            write_secrets_atomic(&path, &reloaded).unwrap();
+        }
+
+        let parse = |catalogs: &str| {
+            parse_addon_entry(
+                toml::from_str(&format!(
+                    "url = \"https://aio.example.com/SECRETCFG\"\ncatalogs = {catalogs}\n"
+                ))
+                .unwrap(),
+            )
+        };
+        assert_eq!(
+            parse("[\" movie:top \", \"movie:top\", \"tv:mdblist:12\"]").catalogs,
+            Some(vec!["movie:top".into(), "tv:mdblist:12".into()])
+        );
+        let too_many = format!("[{}]", "\"movie:top\",".repeat(33));
+        for bad in [
+            "\"movie:top\"",
+            "[1]",
+            "[\"top\"]",
+            "[\"channel:live\"]",
+            "[\"movie:..\"]",
+            too_many.as_str(),
+        ] {
+            let addon = parse(bad);
+            let problem = addon.problem.expect(bad);
+            assert!(problem.contains("catalogs"), "{bad}: {problem}");
+            assert!(!problem.contains("SECRETCFG"));
+            assert!(addon.preserved_toml.is_some(), "kept as written: {bad}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

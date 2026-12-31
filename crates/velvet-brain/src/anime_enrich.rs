@@ -565,7 +565,9 @@ pub(crate) fn card_rating(
 /// Three outcomes for a TMDb anime card: linked → the AniList score;
 /// pending (no crosswalk decision yet) → no score, and with `bg` a bounded
 /// background forward link is warmed so the next load has it; a cached
-/// confirmed miss → the TMDb score, labelled TMDb.
+/// confirmed miss → the TMDb score, labelled TMDb. A score that is not known to
+/// be TMDb's (an addon's `imdbRating`) then stays without a label. A
+/// `work:<id>` card names its AniList work itself.
 pub(crate) async fn refresh_crosswalk_ratings(
     state: &BrainState,
     items: &mut [MediaItem],
@@ -600,6 +602,15 @@ async fn apply_crosswalk_ratings(
 ) {
     let mut warm: Vec<u64> = Vec::new();
     for item in items {
+        if let Some(id) = crate::parse_work_id(&item.id) {
+            if let Ok(Some(work)) = state.db.get_work(id).await
+                && work.domain == velvet_proto::WorkDomain::Anime
+            {
+                (item.rating, item.rating_source) =
+                    crate::anime::display_rating(&state.db, &work).await;
+            }
+            continue;
+        }
         let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id) else {
             continue;
         };
@@ -635,9 +646,12 @@ async fn apply_crosswalk_ratings(
                             CardScore::Pending
                         }
                     };
-                    let tmdb_vote = item.rating.filter(|_| {
-                        item.rating_source != Some(velvet_proto::RatingSource::Anilist)
-                    });
+                    if score == CardScore::ConfirmedMiss && item.rating_source.is_none() {
+                        continue;
+                    }
+                    let tmdb_vote = item
+                        .rating
+                        .filter(|_| item.rating_source == Some(velvet_proto::RatingSource::Tmdb));
                     (item.rating, item.rating_source) = card_rating(score, tmdb_vote);
                     continue;
                 }

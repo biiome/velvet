@@ -118,11 +118,26 @@ impl ResourceCaps {
     }
 }
 
+/// One Stremio catalog shelf from the manifest `catalogs` array. Catalogs that
+/// require a parameter (search text, a genre) are never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogDescriptor {
+    pub type_: String,
+    pub id: String,
+    pub name: String,
+    /// True when `extra` / `extraSupported` lists `skip` (pagination).
+    pub supports_skip: bool,
+}
+
 /// What a manifest offers. `None` means the resource is not offered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ManifestCaps {
     pub(crate) stream: Option<ResourceCaps>,
     pub(crate) subtitles: Option<ResourceCaps>,
+    /// True when `resources` includes `catalog` and/or `catalogs` is non-empty.
+    pub(crate) offers_catalog: bool,
+    /// Bounded shelves from the manifest `catalogs` array.
+    pub(crate) catalogs: Vec<CatalogDescriptor>,
 }
 
 /// Whether an addon with `caps` (`None` = unknown: cold or failed) takes
@@ -309,12 +324,14 @@ pub(crate) struct WireRule {
 enum Resource {
     Stream,
     Subtitles,
+    Catalog,
 }
 
 fn resource(name: &str) -> Option<Resource> {
     match name {
         "stream" => Some(Resource::Stream),
         "subtitles" => Some(Resource::Subtitles),
+        "catalog" => Some(Resource::Catalog),
         _ => None,
     }
 }
@@ -376,21 +393,25 @@ impl<'de> Deserialize<'de> for WireEntry {
     }
 }
 
-/// The `stream` and `subtitles` entries of `resources`, before inheritance.
-/// `Some` once the resource appears (even with every clause past the cap).
+/// The `stream`, `subtitles`, and `catalog` entries of `resources`, before
+/// inheritance. `Some` once the resource appears (even with every clause
+/// past the cap).
 #[derive(Debug, Default)]
 pub(crate) struct WireResources {
     pub(crate) stream: Option<Vec<WireRule>>,
     pub(crate) subtitles: Option<Vec<WireRule>>,
+    pub(crate) catalog: Option<Vec<WireRule>>,
 }
 
 impl WireResources {
     /// Resolve inheritance: an entry's own `types` / `idPrefixes` win, absent
     /// ones take the top-level value; no `idPrefixes` anywhere is `Omitted`.
+    /// `catalogs` are attached by [`crate::addons::WireManifest::caps`].
     pub(crate) fn resolve(
         &self,
         top_types: Option<&[String]>,
         top_prefixes: Option<&Prefixes>,
+        catalogs: Vec<CatalogDescriptor>,
     ) -> ManifestCaps {
         let resolve = |entries: &Option<Vec<WireRule>>| {
             entries.as_ref().map(|entries| {
@@ -414,10 +435,300 @@ impl WireResources {
                 ResourceCaps { rules }
             })
         };
+        let offers_catalog = self.catalog.is_some() || !catalogs.is_empty();
         ManifestCaps {
             stream: resolve(&self.stream),
             subtitles: resolve(&self.subtitles),
+            offers_catalog,
+            catalogs,
         }
+    }
+}
+
+/// Max catalogs kept from a manifest `catalogs` array.
+pub(crate) const MAX_CATALOGS: usize = 32;
+/// Most catalog keys accepted in one addon's stored selection.
+pub const MAX_ADDON_CATALOG_SELECTION: usize = MAX_CATALOGS;
+/// Longest catalog type / id / name token.
+const MAX_CATALOG_TOKEN_BYTES: usize = 64;
+
+/// A catalog type or id is one path segment of a request to the addon, so
+/// besides the byte allowlist (no `/`, `\` or `%`), the dot-segments `.` and
+/// `..` are refused: they would address the parent path.
+fn valid_catalog_segment(token: &str, extra: &[u8]) -> bool {
+    (1..=MAX_CATALOG_TOKEN_BYTES).contains(&token.len())
+        && token != "."
+        && token != ".."
+        && token.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') || extra.contains(&b)
+        })
+}
+
+pub(crate) fn valid_catalog_type(token: &str) -> bool {
+    valid_catalog_segment(token, b"")
+}
+
+/// Catalog ids may also contain ':' (MDBList, Trakt and AIOMetadata lists use
+/// ids such as 'mdblist:12345').
+pub(crate) fn valid_catalog_id(token: &str) -> bool {
+    valid_catalog_segment(token, b":")
+}
+
+/// `catalogs`: bounded list of shelf descriptors (empty / wrong type → empty).
+pub(crate) struct WireCatalogs(pub(crate) Vec<CatalogDescriptor>);
+
+impl<'de> Deserialize<'de> for WireCatalogs {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<CatalogDescriptor>;
+            lenient_visitor!(Vec<CatalogDescriptor>);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                drain_map(map).map(|_| Vec::new())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(MaybeCatalog(cat)) = seq.next_element()? {
+                    if let Some(cat) = cat
+                        && out.len() < MAX_CATALOGS
+                        && !out
+                            .iter()
+                            .any(|c: &CatalogDescriptor| c.type_ == cat.type_ && c.id == cat.id)
+                    {
+                        out.push(cat);
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(V).map(WireCatalogs)
+    }
+}
+
+struct MaybeCatalog(Option<CatalogDescriptor>);
+
+impl<'de> Deserialize<'de> for MaybeCatalog {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<CatalogDescriptor>;
+            lenient_visitor!(Option<CatalogDescriptor>);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+                drain_seq(seq).map(|_| None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut type_ = None;
+                let mut id = None;
+                let mut name = None;
+                let mut extras = Extras::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => type_ = map.next_value::<LenientStr>()?.0,
+                        "id" => id = map.next_value::<LenientStr>()?.0,
+                        "name" => name = map.next_value::<LenientStr>()?.0,
+                        "extra" | "extraSupported" => {
+                            extras |= map.next_value::<WireExtras>()?.0;
+                        }
+                        "extraRequired" => {
+                            extras.required |= map.next_value::<WireExtras>()?.0.named;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                let (Some(type_), Some(id)) = (type_, id) else {
+                    return Ok(None);
+                };
+                // Velvet has no way to send a search text or a genre yet, so
+                // a catalog that insists on one would only ever fail.
+                if extras.required || !valid_catalog_type(&type_) || !valid_catalog_id(&id) {
+                    return Ok(None);
+                }
+                let name = name
+                    .filter(|n| !n.is_empty())
+                    .map(|n| n.chars().take(MAX_CATALOG_TOKEN_BYTES).collect())
+                    .unwrap_or_else(|| id.clone());
+                Ok(Some(CatalogDescriptor {
+                    type_,
+                    id,
+                    name,
+                    supports_skip: extras.skip,
+                }))
+            }
+        }
+        d.deserialize_any(V).map(MaybeCatalog)
+    }
+}
+
+/// What a catalog's `extra` / `extraSupported` / `extraRequired` say.
+#[derive(Debug, Clone, Copy, Default)]
+struct Extras {
+    /// Anything is listed at all.
+    named: bool,
+    /// `skip` is listed: the catalog paginates.
+    skip: bool,
+    /// Some parameter must be sent, so the catalog cannot simply be browsed.
+    required: bool,
+}
+
+impl std::ops::BitOrAssign for Extras {
+    fn bitor_assign(&mut self, other: Self) {
+        self.named |= other.named;
+        self.skip |= other.skip;
+        self.required |= other.required;
+    }
+}
+
+/// One of those lists. `extra` holds `{name, isRequired}` objects, the legacy
+/// lists plain names; an element of either form is accepted in all three.
+struct WireExtras(Extras);
+
+impl<'de> Deserialize<'de> for WireExtras {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Extras;
+            lenient_visitor!(Extras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Extras, A::Error> {
+                drain_map(map).map(|_| Extras::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Extras, A::Error> {
+                let mut all = Extras::default();
+                while let Some(WireExtra(extra)) = seq.next_element()? {
+                    all |= extra;
+                }
+                Ok(all)
+            }
+        }
+        d.deserialize_any(V).map(WireExtras)
+    }
+}
+
+struct WireExtra(Extras);
+
+impl<'de> Deserialize<'de> for WireExtra {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Extras;
+            lenient_visitor!(Extras);
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Extras, E> {
+                Ok(Extras::default())
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Extras, E> {
+                Ok(Extras {
+                    named: !v.is_empty(),
+                    skip: v == "skip",
+                    required: false,
+                })
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Extras, A::Error> {
+                drain_seq(seq).map(|_| Extras::default())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Extras, A::Error> {
+                let mut extra = Extras::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "name" => {
+                            let name = map.next_value::<LenientStr>()?.0;
+                            extra.named = name.is_some();
+                            extra.skip = name.as_deref() == Some("skip");
+                        }
+                        "isRequired" => {
+                            extra.required = map.next_value::<LenientFlag>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(extra)
+            }
+        }
+        d.deserialize_any(V).map(WireExtra)
+    }
+}
+
+/// `true` only for the JSON value `true`.
+struct LenientFlag(bool);
+
+impl<'de> Deserialize<'de> for LenientFlag {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = bool;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<bool, E> {
+                Ok(v)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<bool, A::Error> {
+                drain_seq(seq).map(|_| false)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+                drain_map(map).map(|_| false)
+            }
+        }
+        d.deserialize_any(V).map(LenientFlag)
     }
 }
 
@@ -455,6 +766,7 @@ impl<'de> Deserialize<'de> for MaybeResources {
                     let rules = match resource {
                         Resource::Stream => out.stream.get_or_insert_with(Vec::new),
                         Resource::Subtitles => out.subtitles.get_or_insert_with(Vec::new),
+                        Resource::Catalog => out.catalog.get_or_insert_with(Vec::new),
                     };
                     if rules.len() < MAX_RULES && !rules.contains(&rule) {
                         rules.push(rule);
@@ -655,6 +967,10 @@ pub(crate) enum Cold {
     Fallback,
     /// Use the fallback now and fetch the manifest in the background.
     Refresh,
+    /// The same for shelf lists, which are read before anyone needs the addon
+    /// (at startup, for one): a failure only holds back other prewarms, so the
+    /// next search still asks the addon itself.
+    Prewarm,
     /// Fetch the manifest and wait up to this long for it.
     Wait(Duration),
 }
@@ -667,8 +983,21 @@ struct Slot {
     epoch: u64,
     good: Option<(Arc<ManifestCaps>, Instant)>,
     failed_at: Option<Instant>,
+    /// The same for a [`Cold::Prewarm`] fetch.
+    prewarm_failed_at: Option<Instant>,
     /// Closed (sender dropped) when the in-flight background fetch ends.
     refreshing: Option<watch::Receiver<()>>,
+}
+
+impl Slot {
+    /// Whether the last fetch of any kind failed within [`FAILURE_TTL`].
+    fn failed_recently(&self, now: Instant) -> bool {
+        within_failure_ttl(self.failed_at, now) || within_failure_ttl(self.prewarm_failed_at, now)
+    }
+}
+
+fn within_failure_ttl(failed_at: Option<Instant>, now: Instant) -> bool {
+    failed_at.is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL)
 }
 
 #[derive(Default)]
@@ -687,6 +1016,7 @@ impl CacheState {
                 epoch: self.next_epoch,
                 good: None,
                 failed_at: None,
+                prewarm_failed_at: None,
                 refreshing: None,
             };
             self.slots.insert(key.clone(), slot);
@@ -738,7 +1068,8 @@ impl CapsCache {
     /// - stale positive caps are returned and refreshed in the background;
     /// - with no positive caps, `cold` decides between the fallback (`None`),
     ///   a background fetch, or a bounded wait for one;
-    /// - a failure within [`FAILURE_TTL`] is not retried.
+    /// - a failure within [`FAILURE_TTL`] is not retried, except that callers
+    ///   who need the caps ignore one of a [`Cold::Prewarm`] fetch.
     ///
     /// Fetches run on a detached task: dropping this future (a caller's
     /// timeout) never cancels a fetch other callers wait for.
@@ -764,9 +1095,10 @@ impl CapsCache {
                 .good
                 .as_ref()
                 .is_some_and(|(_, at)| now.saturating_duration_since(*at) < CAPS_TTL);
-            let failed_recently = slot
-                .failed_at
-                .is_some_and(|at| now.saturating_duration_since(at) < FAILURE_TTL);
+            let failed_recently = match cold {
+                Cold::Fallback | Cold::Prewarm => slot.failed_recently(now),
+                Cold::Refresh | Cold::Wait(_) => within_failure_ttl(slot.failed_at, now),
+            };
             if !fresh && !failed_recently && slot.refreshing.is_none() {
                 let (done, receiver) = watch::channel(());
                 slot.refreshing = Some(receiver);
@@ -775,9 +1107,9 @@ impl CapsCache {
                 tokio::spawn(async move {
                     let result = fetching.await;
                     if let Err(err) = &result {
-                        tracing::debug!(addon = %key.id, error = %err, "addon manifest refresh failed");
+                        tracing::debug!(error = %err, "addon manifest refresh failed");
                     }
-                    cache.publish(&key, epoch, result, true);
+                    cache.publish(&key, epoch, result, Some(cold));
                     drop(done);
                 });
             }
@@ -795,6 +1127,16 @@ impl CapsCache {
         // `changed` returns as soon as the fetch task drops its sender.
         let _ = tokio::time::timeout(limit, receiver.changed()).await;
         self.peek(key)
+    }
+
+    /// Whether `key` failed within [`FAILURE_TTL`]: no fetch is coming that
+    /// could still produce caps.
+    pub(crate) fn failed_recently(&self, key: &CapsKey) -> bool {
+        let now = (self.clock)();
+        self.lock()
+            .slots
+            .get(key)
+            .is_some_and(|slot| slot.failed_recently(now))
     }
 
     /// Positive caps for `key` without refreshing anything.
@@ -815,21 +1157,30 @@ impl CapsCache {
 
     /// Publish a fetch result into `key`'s slot if it is still the same
     /// generation: a success replaces the caps, a failure keeps the last
-    /// good caps and only records the time.
-    pub(crate) fn publish(&self, key: &CapsKey, epoch: u64, result: FetchResult, background: bool) {
+    /// good caps and only records the time. `background` is the policy of the
+    /// lookup that started a background fetch.
+    pub(crate) fn publish(
+        &self,
+        key: &CapsKey,
+        epoch: u64,
+        result: FetchResult,
+        background: Option<Cold>,
+    ) {
         let now = (self.clock)();
         let mut state = self.lock();
         let Some(slot) = state.slots.get_mut(key).filter(|slot| slot.epoch == epoch) else {
             return;
         };
-        if background {
+        if background.is_some() {
             slot.refreshing = None;
         }
         match result {
             Ok(caps) => {
                 slot.good = Some((Arc::new(caps), now));
                 slot.failed_at = None;
+                slot.prewarm_failed_at = None;
             }
+            Err(_) if background == Some(Cold::Prewarm) => slot.prewarm_failed_at = Some(now),
             Err(_) => slot.failed_at = Some(now),
         }
     }
@@ -881,9 +1232,18 @@ pub(crate) async fn probe_configured(
             Ok(manifest) => manifest.caps.clone().ok_or(AddonError::NotStremioAddon),
             Err(err) => Err(*err),
         };
-        cache.publish(&key, epoch, caps, false);
+        cache.publish(&key, epoch, caps, None);
     }
     fetched?.usable()
+}
+
+/// Publish the manifest a probe already fetched for the URL `addon` is now
+/// configured with, so a just-added addon starts out warm.
+pub(crate) fn seed(cache: &CapsCache, addon: &StremioAddon, probe: &ManifestProbe) {
+    let key = CapsKey::of(addon);
+    if let (Some(caps), Some(epoch)) = (&probe.caps, cache.begin(&key)) {
+        cache.publish(&key, epoch, Ok((**caps).clone()), None);
+    }
 }
 
 #[cfg(test)]
@@ -1502,6 +1862,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_prewarm_is_not_repeated_but_the_next_search_still_asks() {
+        let clock = TestClock::new();
+        let cache = cache_with(&clock);
+        let k = key("aio");
+        cache.retain([k.clone()]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let ask = async |cold, result| {
+            let caps = cache
+                .caps(&k, cold, fetcher(&calls, Duration::ZERO, result))
+                .await;
+            settle().await;
+            (caps.is_some(), calls.load(Ordering::SeqCst))
+        };
+        let down = || Err(AddonError::Network);
+        assert_eq!(ask(Cold::Prewarm, down()).await, (false, 1));
+        assert!(cache.failed_recently(&k), "no shelf is about to arrive");
+        // Neither another shelf list nor a plain IMDb search asks again.
+        assert_eq!(ask(Cold::Prewarm, Ok(kitsu_caps())).await, (false, 1));
+        assert_eq!(ask(Cold::Fallback, Ok(kitsu_caps())).await, (false, 1));
+        clock.advance(FAILURE_TTL);
+        assert_eq!(ask(Cold::Prewarm, down()).await, (false, 2));
+        // A search that needs the manifest does, and its own failure counts.
+        let wait = Cold::Wait(Duration::from_secs(1));
+        assert_eq!(ask(wait, down()).await, (false, 3));
+        assert_eq!(ask(wait, Ok(kitsu_caps())).await, (false, 3));
+        clock.advance(FAILURE_TTL);
+        assert_eq!(ask(wait, Ok(kitsu_caps())).await, (true, 4));
+        assert!(!cache.failed_recently(&k));
+    }
+
+    #[tokio::test]
     async fn late_fetches_never_repopulate_removed_or_changed_addons() {
         let cache = Arc::new(CapsCache::new());
         let k = key("aio");
@@ -1528,12 +1919,12 @@ mod tests {
         // Probes publish into the current generation only.
         let epoch = cache.begin(&k).unwrap();
         cache.retain([]);
-        cache.publish(&k, epoch, Ok(kitsu_caps()), false);
+        cache.publish(&k, epoch, Ok(kitsu_caps()), None);
         assert!(cache.peek(&k).is_none());
         assert!(cache.begin(&k).is_none(), "unconfigured keys get no slot");
         cache.retain([k.clone()]);
         let epoch = cache.begin(&k).unwrap();
-        cache.publish(&k, epoch, Ok(kitsu_caps()), false);
+        cache.publish(&k, epoch, Ok(kitsu_caps()), None);
         assert!(cache.peek(&k).is_some());
         assert!(!format!("{k:?} {cache:?}").contains("SECRET"));
     }

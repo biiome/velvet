@@ -478,7 +478,10 @@ impl BrainState {
             let mut plays = self.radar.plays.lock().unwrap();
             if let Some(play) = plays.get_mut(pid) {
                 if play.kind != progress.kind
-                    || play.key != PlayheadKey::of_progress(viewer, progress)
+                    || self.db.unit_key(&play.key)
+                        != self
+                            .db
+                            .unit_key(&PlayheadKey::of_progress(viewer, progress))
                 {
                     return Ok(());
                 }

@@ -13,6 +13,10 @@ import android.hardware.display.DisplayManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -35,6 +39,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.ui.AspectRatioFrameLayout
 import okhttp3.Call
 import okhttp3.OkHttpClient
@@ -63,6 +68,12 @@ class MainActivity :
     private val main = Handler(Looper.getMainLooper())
 
     private lateinit var profile: VelvetDeviceProfile
+
+    /** This device's own decoder, whatever the display; see [DeviceProfiles.hasDolbyVisionDecoder]. */
+    private var hasDolbyVisionDecoder = true
+
+    /** The Brain's explicit Dolby Vision override, or null while it follows [profile]. */
+    private var dolbyVisionOverride: Boolean? = null
     private lateinit var brain: VelvetBrainClient
     private var enrollmentDialog: AlertDialog? = null
     private var brainUrlDialog: AlertDialog? = null
@@ -92,6 +103,18 @@ class MainActivity :
     internal val currentPlaybackSettings: PlaybackSettings get() = loadPlaybackSettings()
 
     internal val currentProfile: VelvetDeviceProfile get() = profile
+
+    /** The Dolby Vision support Brain ranks with: display-aware, unless overridden. */
+    internal val currentEffectiveDolbyVision: Boolean
+        get() = dolbyVisionOverride ?: profile.supportsDolbyVision
+
+    /**
+     * Whether the player may open a Dolby Vision decoder. It never depends on the display, so a
+     * profile rebuilt offline or on a legacy Brain cannot leave it stale.
+     */
+    private val allowDolbyVisionDecoder: Boolean get() = dolbyVisionOverride ?: hasDolbyVisionDecoder
+
+    internal val currentPlayerDolbyVision: Boolean get() = playback.currentAllowDolbyVision
 
     private var lastBrainStatus: VelvetBrainClient.Status? = null
     private var seekStepSecs: Double = SeekStep.DEFAULT.secs.toDouble()
@@ -127,10 +150,35 @@ class MainActivity :
 
     /** Last `GET /api/v1/system/update` body handed to the engine (`""` = no About notice). */
     private var brainUpdateJson = ""
+    private var serviceStatusJson = ""
+    private var serviceCheckedAt: Long? = null
+    private var serviceGeneration = 0
+
+    private fun clearServices() {
+        serviceGeneration++
+        serviceCheckedAt = null
+        serviceStatusJson = ""
+        engine?.setServiceStatusJson("")
+    }
+
+    private fun fetchServices() {
+        if (brain.viewer == null) return
+        val now = SystemClock.elapsedRealtime()
+        if (serviceCheckedAt?.let { now - it < 60_000 } == true) return
+        serviceCheckedAt = now
+        val generation = ++serviceGeneration
+        brain.fetchServiceStatus { raw ->
+            if (generation != serviceGeneration || isDestroyed) return@fetchServiceStatus
+            serviceStatusJson = BrainUpdateCheck.engineJson(raw)
+            if (serviceStatusJson.isBlank()) serviceCheckedAt = null
+            engine?.setServiceStatusJson(serviceStatusJson)
+        }
+    }
 
     /** Deferred, silent Brain release check (see [BrainUpdateCheck]); never on the cold-start path. */
     private val brainUpdateCheck = Runnable {
         if (isDestroyed) return@Runnable
+        fetchServices()
         brain.fetchUpdateStatus { body ->
             if (isDestroyed) return@fetchUpdateStatus
             brainUpdateJson = BrainUpdateCheck.engineJson(body)
@@ -168,8 +216,11 @@ class MainActivity :
     private var appliedAudioOverride: String? = null
     private var probeAudioOnNextStart = false
     private var audioHotplugHandle: AudioRouteProbe.HotplugHandle? = null
-    private var pendingAudioRouteRefresh = false
-    private val debouncedAudioRouteRefresh = Runnable { handleDebouncedAudioRouteRefresh() }
+    private var displayListener: DisplayManager.DisplayListener? = null
+
+    /** An HDMI audio or display change waits for playback to end before the profile is rebuilt. */
+    private var pendingProfileRefresh = false
+    private val debouncedProfileRefresh = Runnable { handleDebouncedProfileRefresh() }
 
     /**
      * Hears [ProvisioningReceiver] commit while the activity is started. It's a field because
@@ -219,6 +270,9 @@ class MainActivity :
     private var animeDiscoveryPending = false
     /** True when `connect()` cancelled an in-flight/retrying anime discovery merge for [baseDiscoveryRaw]. */
     private var animeDiscoveryInterrupted = false
+    /** Re-reads left for this catalog while an addon's manifest is still loading in the Brain. */
+    private var addonWarmRetriesLeft = 0
+    private val addonWarmRetry = Runnable { loadDiscovery(warmRetry = true) }
 
     // Stage 4B opt-in Wrestling section. Off: the engine sees the exact Brain catalog and this TV
     // never requests `/api/v1/wrestling/discovery`.
@@ -253,6 +307,59 @@ class MainActivity :
     private var autoPlayProtectedBookmarkSecs = 0.0
     private var autoPlayProtectedSkipOffsetSecs = 0.0
     private var autoPlayFallbackGen = -1
+    private var activeCandidate: JSONObject? = null
+    private var activeManualChoice = false
+
+    /** The working source a manual switch replaced, and everything needed to play it again. */
+    private class PreviousSource(
+        val session: VelvetPlaybackController.Session,
+        val context: PlayContext,
+        val candidate: JSONObject,
+        val manualChoice: Boolean,
+        val startSecs: Double,
+        val durationSecs: Double,
+    )
+
+    private val rollback = SourceRollback<PreviousSource>()
+
+    /** The session [rollback] watches: the new source, then the restored one. */
+    private var rollbackSession: VelvetPlaybackController.Session? = null
+
+    /** A revert waiting for the TV to come back from behind another window. */
+    private var deferredRevert: (() -> Unit)? = null
+    private val rollbackTicker = Runnable { tickRollback() }
+
+    /** Counts every switch, recovery and rollback this TV asks for (see [StreamPayloads.playRequest]). */
+    private var switchSeq = 0L
+
+    /** The Brain's newest lease for the source on trial, when a recovery got one it could not attach. */
+    private var unstartedPlaybackId: String? = null
+    private var recoveryReauthSessionKey: String? = null
+
+    private data class RecoveryHoldState(
+        val generation: Int,
+        val session: VelvetPlaybackController.Session,
+        val candidate: JSONObject?,
+        var startedAtMs: Long,
+        var cause: OutageCause,
+        val errorCode: Int,
+        val errorCodeName: String,
+        val describedError: String,
+        val httpStatus: Int?,
+        val isBrainOrigin: Boolean,
+        val initialBrainUrl: String,
+        var autoResumeExpired: Boolean = false,
+        var resuming: Boolean = false,
+        /** Diagnosed as the source's own failure while the TV was paused: settle it on Play. */
+        var sourceFailed: Boolean = false,
+    )
+
+    private var tvLanConnected = true
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var recoveryHoldGen = 0
+    private var activeRecoveryHold: RecoveryHoldState? = null
+    private val recoveryRetryRunnable = Runnable { runRecoveryTick() }
+    private val recoveryCapRunnable = Runnable { onRecoveryAutoResumeExpired() }
     /** Feed key of the latest in-flight `load_feed` request (used to drop stale History pages on removal). */
     private var inFlightFeedKey: String? = null
     private var inFlightFeedCall: okhttp3.Call? = null
@@ -370,6 +477,12 @@ class MainActivity :
 
     /** Sync ids whose poll cycle finished (decided, unknown, or out of tries) for this item. */
     private val subtitleSyncPolled = HashSet<String>()
+
+    /** How often the Brain has refused the timing it reported, by sync id, for this item. */
+    private val subtitleSyncRefusals = HashMap<String, Int>()
+
+    /** The lease the Brain was last asked about: it goes on reading that one's soundtrack. */
+    private var subtitleSyncAsked: String? = null
     private var syncPollId: String? = null
     private var syncPollTries = 0
     private var syncPollGeneration = 0
@@ -569,6 +682,7 @@ class MainActivity :
         appliedAudioOverride = AudioOutput.fromWire(savedAudioOverride())?.wire
         cachedAudioRoute = probeAudioRouteIfAuto()
         profile = buildProfile()
+        hasDolbyVisionDecoder = readDolbyVisionDecoder()
         emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
         val choice = readBrainChoice()
         brainUrl = choice.url
@@ -593,6 +707,7 @@ class MainActivity :
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
             manualBrain = ::isManualBrain,
             manualResolver = { brainHostResolver(it) },
+            supportsDolbyVision = allowDolbyVisionDecoder,
         ).also {
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
@@ -630,15 +745,16 @@ class MainActivity :
         // twice: connect() below picks up the new brain.
         catchUpWithProvisioning()
         if (!recreating) {
-            if (probeAudioOnNextStart) {
-                probeAudioOnNextStart = false
-                // Re-probe live before connect() so HDMI/eARC changes made while stopped are reflected
-                // on the very first Brain registration, without recreating the activity.
-                refreshAudioRouteLive()
-            }
+            // Listen first, so no display change slips in between the probe and the listener.
+            startDisplayMonitoring()
+            // Re-probe live before connect() so HDMI/eARC and HDR changes made while stopped are
+            // reflected on the very first Brain registration, without recreating the activity.
+            refreshProfileLive(probeAudio = probeAudioOnNextStart)
+            probeAudioOnNextStart = false
             updateAudioHotplugRegistration()
         }
         started = true
+        startNetworkMonitoring()
         rescanDelayMs = RESCAN_MIN_MS
         connect()
         main.post(ticker)
@@ -650,6 +766,10 @@ class MainActivity :
         artwork.clearTransientFailures()
         engineView?.onResume()
         hideSystemBars()
+        deferredRevert?.let {
+            deferredRevert = null
+            it()
+        }
     }
 
     override fun onPause() {
@@ -665,15 +785,18 @@ class MainActivity :
 
     override fun onStop() {
         started = false
+        stopNetworkMonitoring()
+        clearRecoveryHold()
         restoreDisplayMode()
         enrollmentDialog?.dismiss()
         brainUrlDialog?.dismiss()
         preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
         probeAudioOnNextStart = true
-        stopAudioHotplugMonitoring()
+        stopProfileMonitoring()
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         // The renderer may have opened the Cue before its overlay state reached the main thread.
         closeResumePromptOverlay(evenIfUntracked = true)
+        cancelRollback()
         cancelForStop()
         // Release before stopping the client so the final progress report goes out.
         playback.release()
@@ -687,8 +810,11 @@ class MainActivity :
     }
 
     override fun onDestroy() {
+        stopNetworkMonitoring()
+        cancelRollback()
+        clearRecoveryHold()
         restoreDisplayMode()
-        stopAudioHotplugMonitoring()
+        stopProfileMonitoring()
         stopBrainDiscovery()
         brainDiscovery?.shutdown()
         brainDiscovery = null
@@ -1040,7 +1166,7 @@ class MainActivity :
         val codecs = buildList {
             if (profile.supportsHevc) add("HEVC")
             if (profile.supportsAv1) add("AV1")
-            if (profile.supportsDolbyVision) add("DV")
+            if (currentEffectiveDolbyVision) add("DV")
             if (profile.supportsHdr10) add("HDR10")
         }.joinToString(" · ").ifEmpty { "H.264" }
         val maxRes = when {
@@ -1106,6 +1232,7 @@ class MainActivity :
         target?.setNavSound(loadNavSound().wire)
         target?.setSettingsJson(buildSettingsJson())
         target?.setBrainUpdateJson(brainUpdateJson)
+        target?.setServiceStatusJson(serviceStatusJson)
     }
 
     /** One check per verified (re)connect, coalesced, and well after the first home is on screen. */
@@ -1218,6 +1345,7 @@ class MainActivity :
             prefs.getString(PREF_AUDIO_OUTPUT, null),
             audioCapabilities = { cachedAudioRoute },
             displayModes = ::probeDisplayModes,
+            displayHdr = ::probeDisplayHdr,
         )
     }
 
@@ -1261,63 +1389,92 @@ class MainActivity :
         }
         if (audioHotplugHandle == null) {
             audioHotplugHandle = AudioRouteProbe.registerHotplugListener(this, main) {
-                scheduleAudioRouteRefresh()
+                scheduleProfileRefresh()
             }
         }
     }
 
     private fun stopAudioHotplugMonitoring() {
-        main.removeCallbacks(debouncedAudioRouteRefresh)
-        pendingAudioRouteRefresh = false
         audioHotplugHandle?.unregister()
         audioHotplugHandle = null
     }
 
-    private fun isAudioRefreshDeferred(): Boolean =
-        playback.mode != VelvetPlaybackController.Mode.IDLE || playPending || pendingPreparedAttach != null
-
-    private fun scheduleAudioRouteRefresh() {
-        if (recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        if (isAudioRefreshDeferred()) {
-            // Remember dirty state even if playback stops before the debounce timer fires.
-            pendingAudioRouteRefresh = true
+    /** Hears a TV or AVR waking, sleeping or being swapped, which can change every HDR flag. */
+    private fun startDisplayMonitoring() {
+        if (displayListener != null) return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == Display.DEFAULT_DISPLAY) scheduleProfileRefresh()
+            }
         }
-        main.removeCallbacks(debouncedAudioRouteRefresh)
-        main.postDelayed(debouncedAudioRouteRefresh, AUDIO_ROUTE_DEBOUNCE_MS)
+        getSystemService(DisplayManager::class.java)?.registerDisplayListener(listener, main) ?: return
+        displayListener = listener
     }
 
-    private fun handleDebouncedAudioRouteRefresh() {
+    /** Stops every hotplug listener and drops a refresh still waiting; [onStart] probes afresh. */
+    private fun stopProfileMonitoring() {
+        main.removeCallbacks(debouncedProfileRefresh)
+        pendingProfileRefresh = false
+        stopAudioHotplugMonitoring()
+        displayListener?.let { getSystemService(DisplayManager::class.java)?.unregisterDisplayListener(it) }
+        displayListener = null
+    }
+
+    private fun isProfileRefreshDeferred(): Boolean =
+        playback.mode != VelvetPlaybackController.Mode.IDLE || playPending || pendingPreparedAttach != null
+
+    private fun scheduleProfileRefresh() {
         if (!started || recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        if (isAudioRefreshDeferred()) {
+        if (isProfileRefreshDeferred()) {
+            // Remember dirty state even if playback stops before the debounce timer fires.
+            pendingProfileRefresh = true
+        }
+        main.removeCallbacks(debouncedProfileRefresh)
+        main.postDelayed(debouncedProfileRefresh, AUDIO_ROUTE_DEBOUNCE_MS)
+    }
+
+    private fun handleDebouncedProfileRefresh() {
+        if (!started || recreating || isDestroyed) return
+        if (isProfileRefreshDeferred()) {
             // Defer hotplug flips during active playback or an adopted Play request so HDMI mode
             // switches (e.g. matchFrameRate) never wipe manual audio tracks, trigger a mid-stream
             // ExoPlayer rebind, or strand an in-flight play resolution.
-            pendingAudioRouteRefresh = true
+            pendingProfileRefresh = true
             return
         }
-        pendingAudioRouteRefresh = false
-        refreshAudioRouteLive()
+        pendingProfileRefresh = false
+        refreshProfileLive(probeAudio = true)
     }
 
-    private fun refreshAudioRouteLive() {
+    /** Rebuilds the profile from the live display and, with [probeAudio], the live audio route. */
+    private fun refreshProfileLive(probeAudio: Boolean) {
         if (recreating || isDestroyed) return
-        if (!DeviceProfiles.usesAutoAudioProbe(Build.MODEL.orEmpty(), savedAudioOverride())) return
-        val previousProfile = profile
-        cachedAudioRoute = probeAudioRouteIfAuto()
-        val nextAudio = DeviceProfiles.detectAutoAudioOutput(cachedAudioRoute)
-        if (nextAudio == previousProfile.audioOutput) return
-        profile = previousProfile.copy(audioOutput = nextAudio)
-        brain.updateProfile(profile)
-        updateFallback {
-            it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
-        }
+        if (probeAudio) cachedAudioRoute = probeAudioRouteIfAuto()
+        if (applyProfile(buildProfile())) syncSettingsToEngine()
+    }
+
+    /**
+     * Adopts [next] and re-registers with Brain when anything in it changed; returns whether it
+     * did. The caller syncs Settings to the engine.
+     */
+    private fun applyProfile(next: VelvetDeviceProfile): Boolean {
+        val previous = profile
+        if (next == previous) return false
+        profile = next
+        brain.updateProfile(next)
+        // Anything resolved ahead of time was ranked for the old profile.
         if (pendingPreparedAttach == null) clearPreparedPlay()
         playbackQueue?.forgetPreResolved()
-        playback.updateTrackPreferences(audioOutput = profile.audioOutput)
-        emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
-        syncSettingsToEngine()
+        if (next.audioOutput != previous.audioOutput) {
+            updateFallback {
+                it.copy(deviceLine = "${next.name} · ${next.model} · ${next.audioOutput.label} · ${next.deviceId}")
+            }
+            playback.updateTrackPreferences(audioOutput = next.audioOutput)
+            emitAudioRouteResolved(next.audioOutput, cachedAudioRoute)
+        }
+        return true
     }
 
     private fun profileDisplay(): Display? =
@@ -1392,26 +1549,54 @@ class MainActivity :
         window.attributes = attrs
     }
 
-    private fun probeLiveHdr10(): Boolean {
+    /** HDR formats the attached display takes in any mode, or null when Android cannot say. */
+    private fun probeDisplayHdr(): DisplayHdrSupport? {
+        val display = profileDisplay() ?: return null
+        // Null also covers forced SDR on Android 16, so raw mode types must not fill in for it.
         @Suppress("DEPRECATION")
-        val hdrTypes = try {
-            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        val enabled = try {
+            display.hdrCapabilities?.supportedHdrTypes?.toSet()
         } catch (_: IllegalStateException) {
             // Android can consult the active mode when reading HDR capabilities.
             null
+        } ?: return null
+        val types = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            // hdrCapabilities covers only the active mode here, and a 4K HDR TV can run its UI in
+            // 1080p SDR. Modes list raw types, so leave out what the user turned off: whatever the
+            // active mode supports but hdrCapabilities dropped.
+            runCatching {
+                val userDisabled = display.mode.supportedHdrTypes.toSet() - enabled
+                enabled + display.supportedModes.flatMap { it.supportedHdrTypes.asList() } - userDisabled
+            }.getOrDefault(enabled)
+        } else {
+            enabled
         }
-        return hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+        return DisplayHdrSupport(
+            hdr10 = Display.HdrCapabilities.HDR_TYPE_HDR10 in types,
+            dolbyVision = Display.HdrCapabilities.HDR_TYPE_DOLBY_VISION in types,
+        )
     }
 
     private fun probeCodecs(): CodecSupport {
-        // HDMI display HDR10 capability changes when a box moves between panels or HDMI settings;
-        // always probe it live while keeping static SoC decoder codecs cached per Build.FINGERPRINT.
-        val hdr10 = probeLiveHdr10()
+        val hdr = probeDisplayHdr()
+        // Cache decoder support only. Moving an HDMI box or stick between TVs can change both HDR flags.
+        val decoders = probeDecoderSupport()
+        return decoders.copy(
+            hdr10 = hdr?.hdr10 == true,
+            dolbyVision = decoders.dolbyVision && hdr?.dolbyVision == true,
+        )
+    }
+
+    private fun readDolbyVisionDecoder(): Boolean = DeviceProfiles.hasDolbyVisionDecoder(
+        Build.MODEL.orEmpty(), Build.DEVICE.orEmpty(),
+    ) { probeDecoderSupport().dolbyVision }
+
+    private fun probeDecoderSupport(): CodecSupport {
         val prefs = preferences()
         val fp = Build.FINGERPRINT.orEmpty()
         if (fp.isNotEmpty() && prefs.getString(PREF_CODEC_CACHE_FP, null) == fp) {
             val cachedMask = prefs.getInt(PREF_CODEC_CACHE_MASK, -1)
-            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask).copy(hdr10 = hdr10)
+            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask)
         }
         val decoders = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
@@ -1448,13 +1633,13 @@ class MainActivity :
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = hdr10,
+            hdr10 = false,
             hi10pHw = hi10pHw,
         )
         if (fp.isNotEmpty()) {
             prefs.edit()
                 .putString(PREF_CODEC_CACHE_FP, fp)
-                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed.copy(hdr10 = false)))
+                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed))
                 .apply()
         }
         return probed
@@ -1541,6 +1726,7 @@ class MainActivity :
     private fun interruptPendingDiscovery() {
         discoveryCheckGeneration++
         catalogDiscoveryGeneration++
+        cancelAddonWarmRetry()
         if (animeDiscoveryPending) {
             animeDiscoveryPending = false
             animeDiscoveryInterrupted = true
@@ -1570,6 +1756,7 @@ class MainActivity :
             artwork.reset(brainUrl)
             // A different Brain: never carry the previous Brain's release notice across.
             main.removeCallbacks(brainUpdateCheck)
+            clearServices()
             brainUpdateJson = ""
             engine?.setBrainUpdateJson(brainUpdateJson)
         }
@@ -1598,12 +1785,33 @@ class MainActivity :
         if (brainSource == BrainSource.DEFAULT) startBrainDiscovery()
     }
 
-    private fun loadDiscovery() {
+    private fun cancelAddonWarmRetry() {
+        main.removeCallbacks(addonWarmRetry)
+        addonWarmRetriesLeft = 0
+    }
+
+    /**
+     * On a cold start the Brain answers without the shelves of addons it has not read yet and says
+     * so. Ask again a few times; whatever ends this viewer's session ends the retries too.
+     */
+    private fun retryWhileAddonsWarm(warming: Boolean) {
+        main.removeCallbacks(addonWarmRetry)
+        if (!warming || !started || addonWarmRetriesLeft <= 0) return
+        addonWarmRetriesLeft--
+        main.postDelayed(addonWarmRetry, ADDON_WARM_RETRY_MS)
+    }
+
+    private fun loadDiscovery(warmRetry: Boolean = false) {
+        if (!warmRetry) {
+            main.removeCallbacks(addonWarmRetry)
+            addonWarmRetriesLeft = ADDON_WARM_RETRIES
+        }
         val checkGen = ++discoveryCheckGeneration
         brain.fetchDiscovery { result ->
             if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
-                val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
+                if (catalog.optJSONArray("categories") == null) return@onSuccess
+                retryWhileAddonsWarm(catalog.optBoolean("addon_catalogs_warming"))
                 // A reconnect re-checks the catalog (TMDb may have been added or removed, which
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
                 // promoted tabs never flicker and any in-flight/retrying Anime discovery merge
@@ -1613,12 +1821,7 @@ class MainActivity :
                     // retries; restart the anime merge only if `connect()` interrupted it.
                     if (animeDiscoveryInterrupted) {
                         animeDiscoveryInterrupted = false
-                        fetchAndMergeAnimeDiscovery(
-                            catalogDiscoveryGeneration,
-                            catalog,
-                            baseCategories,
-                            allowRetry = true,
-                        )
+                        fetchAndMergeAnimeDiscovery(catalogDiscoveryGeneration, catalog, allowRetry = true)
                     }
                     return@onSuccess
                 }
@@ -1627,25 +1830,39 @@ class MainActivity :
                 baseDiscoveryRaw = raw
                 animeDiscoveryPending = false
                 animeDiscoveryInterrupted = false
-                publishDiscovery(raw)
+                // The viewer may be browsing the merged Anime tabs by now: a retry replaces them
+                // in one step, never with the base catalog in between.
+                val replaceAtOnce = warmRetry && lastDiscoveryJson != null
+                if (!replaceAtOnce) publishDiscovery(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
-                fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = true)
-            }.onFailure { Log.w(TAG, "Discovery unavailable: ${it.message}") }
+                fetchAndMergeAnimeDiscovery(
+                    gen,
+                    catalog,
+                    allowRetry = true,
+                    unmerged = raw.takeIf { replaceAtOnce },
+                )
+            }.onFailure {
+                Log.w(TAG, "Discovery unavailable: ${it.message}")
+                if (warmRetry) retryWhileAddonsWarm(true)
+            }
         }
     }
 
     private fun fetchAndMergeAnimeDiscovery(
         gen: Int,
         catalog: JSONObject,
-        baseCategories: JSONArray,
         allowRetry: Boolean,
+        /** The base catalog when it is not published yet: what to show if there is nothing to merge. */
+        unmerged: String? = null,
     ) {
         animeDiscoveryPending = true
         brain.fetchAnimeDiscovery { animeResult ->
             if (isDestroyed || gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
             animeResult.onSuccess { animeCatalog ->
+                if (animeCatalog.optBoolean("addon_catalogs_warming")) retryWhileAddonsWarm(true)
                 val animeCats = animeCatalog.optJSONArray("categories")
+                if (animeCats == null || animeCats.length() == 0) unmerged?.let(::publishDiscovery)
                 if (animeCats == null) {
                     animeDiscoveryPending = false
                     return@onSuccess
@@ -1657,7 +1874,7 @@ class MainActivity :
                         main.postDelayed(
                             {
                                 if (!isDestroyed && gen == catalogDiscoveryGeneration) {
-                                    fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = false)
+                                    fetchAndMergeAnimeDiscovery(gen, catalog, allowRetry = false)
                                 }
                             },
                             4_000L,
@@ -1668,18 +1885,10 @@ class MainActivity :
                     return@onSuccess
                 }
                 animeDiscoveryPending = false
-                val merged = JSONArray()
-                for (i in 0 until baseCategories.length()) {
-                    val obj = baseCategories.optJSONObject(i) ?: continue
-                    if (obj.str("section") != "anime") merged.put(obj)
-                }
-                for (i in 0 until animeCats.length()) {
-                    animeCats.optJSONObject(i)?.let { merged.put(it) }
-                }
-                val combined = JSONObject(catalog.toString()).put("categories", merged)
-                publishDiscovery(combined.toString())
+                publishDiscovery(AnimeDiscovery.mergeDiscovery(catalog, animeCats).toString())
             }.onFailure {
                 animeDiscoveryPending = false
+                unmerged?.let(::publishDiscovery)
             }
         }
     }
@@ -1755,6 +1964,7 @@ class MainActivity :
     }
 
     override fun onViewerLeaving() {
+        clearServices()
         select.reset()
         stopEverything()
         clearPlaybackQueueOverlay()
@@ -1828,6 +2038,7 @@ class MainActivity :
         updateFallback { it.copy(pairCode = null, remoteUrl = null, library = null, status = null) }
         brainReachable = false
         brainFailed = false
+        onDolbyVisionPolicy(DolbyVisionPolicy.Override(null)) // an override belongs to the Brain that set it
         notice?.let { showNotice(it) }
         if (started) connect()
     }
@@ -1922,8 +2133,27 @@ class MainActivity :
 
     private fun adoptBrain(found: DiscoveredBrain) {
         // Switching brains stops playback. A feature streaming straight from its CDN can
-        // outlive the brain going away, so it finishes first.
+        // outlive the brain going away, so it finishes first. The one safe exception is
+        // the exact same Brain (matching brainId) returning on a new LAN IP while held.
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            val held = activeRecoveryHold
+            if (held != null && brainId != null && found.id == brainId) {
+                stopBrainDiscovery()
+                preferences().edit()
+                    .putString(PREF_BRAIN_URL, found.url)
+                    .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
+                    .putString(PREF_BRAIN_NAME, found.name)
+                    .putString(PREF_BRAIN_ID, found.id)
+                    .remove(PREF_BRAIN_MANUAL)
+                    .remove(PREF_BRAIN_MANUAL_PIN)
+                    .apply()
+                brainSource = BrainSource.DISCOVERED
+                brainName = found.name
+                brainUrl = found.url
+                VelvetStateLog.emit("brain_rebound_for_recovery", "name" to found.name, "url" to found.url)
+                brain.rebindSameBrain(found.url)
+                return
+            }
             deferredBrain = found
             return
         }
@@ -1964,6 +2194,7 @@ class MainActivity :
 
     private fun onBrainUnreachable() {
         brainReachable = false
+        cancelAddonWarmRetry() // onBrainVerified() loads discovery again
         brainFailed = true
         if (!started || !brainSource.mayDiscover) return
         heldBrain?.let { held ->
@@ -2110,6 +2341,17 @@ class MainActivity :
         }
 
         if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            if (playback.isHoldingForRecovery) {
+                when (action) {
+                    DpadAction.BACK -> {
+                        clearRecoveryHold(hideNoticeIfShowing = true)
+                        stopEverything()
+                    }
+                    DpadAction.PLAY_PAUSE, DpadAction.SELECT -> toggleOrReclaim()
+                    else -> Unit
+                }
+                return
+            }
             if (playback.isHoldingMediaForFallback) {
                 if (action == DpadAction.BACK) {
                     stopEverything()
@@ -2208,6 +2450,10 @@ class MainActivity :
     }
 
     private fun stopEverything() {
+        cancelRollback()
+        clearRecoveryHold(hideNoticeIfShowing = true)
+        activeCandidate = null
+        recoveryReauthSessionKey = null
         playbackSessionId = ""
         fallbackSeek.reset()
         cancelForStop()
@@ -2371,6 +2617,8 @@ class MainActivity :
             is EngineCommand.LoadFeed -> loadFeed(command)
             is EngineCommand.LoadSeries -> loadSeries(command)
             is EngineCommand.LoadSeason -> loadSeason(command)
+            is EngineCommand.LoadImdbSeries -> loadImdbSeries(command)
+            is EngineCommand.LoadImdbSeason -> loadImdbSeason(command)
             is EngineCommand.LoadWork -> loadWork(command)
             is EngineCommand.LoadWorkSeason -> loadWorkSeason(command)
             EngineCommand.PlaybackToggle -> toggleOrReclaim()
@@ -2491,6 +2739,7 @@ class MainActivity :
                 connect()
             }
             EngineCommand.EditBrainUrl -> openBrainUrlDialog()
+            EngineCommand.FetchServiceStatus -> fetchServices()
             EngineCommand.RefreshHome -> {
                 responses.clear()
                 recentFocusPrefetchAtMs.clear()
@@ -2533,7 +2782,6 @@ class MainActivity :
     }
 
     private fun applyPlaybackSettings(updated: PlaybackSettings) {
-        val previousProfile = profile
         val previousAudioSetting = loadPlaybackSettings().audioOutput
         savePlaybackSettings(updated)
         matchFrameRate = updated.matchFrameRate
@@ -2547,16 +2795,7 @@ class MainActivity :
         } else if (previousAudioSetting != AudioOutputSetting.AUTO || cachedAudioRoute == null) {
             cachedAudioRoute = probeAudioRouteIfAuto()
         }
-        profile = buildProfile()
-        if (profile != previousProfile) brain.updateProfile(profile)
-        if (profile.audioOutput != previousProfile.audioOutput) {
-            updateFallback {
-                it.copy(deviceLine = "${profile.name} · ${profile.model} · ${profile.audioOutput.label} · ${profile.deviceId}")
-            }
-            if (pendingPreparedAttach == null) clearPreparedPlay()
-            playbackQueue?.forgetPreResolved()
-            emitAudioRouteResolved(profile.audioOutput, cachedAudioRoute)
-        }
+        applyProfile(buildProfile())
         if (started) updateAudioHotplugRegistration()
         playback.updateTrackPreferences(
             audioOutput = profile.audioOutput,
@@ -2609,6 +2848,9 @@ class MainActivity :
         playback.setForcedOverlayEnabled(defaultCaptions.translateForeign)
         // The Brain address is not a preference: a reset keeps a manual address and its source.
         applyPlaybackSettings(defaultPlayback)
+        // The codec cache is gone, so the player follows the fresh probe too.
+        hasDolbyVisionDecoder = readDolbyVisionDecoder()
+        playback.setSupportsDolbyVision(allowDolbyVisionDecoder)
         ViewerPlaybackPrefs.blurFallbackPrefKey(brain.viewer)?.let { key ->
             if (preferences().contains(key)) {
                 preferences().edit().remove(key).apply()
@@ -2751,6 +2993,15 @@ class MainActivity :
         syncWrestlingSettings()
         loadDiscovery()
         scheduleBrainUpdateCheck()
+        if (activeRecoveryHold != null) {
+            attemptRecoveryResume()
+        }
+    }
+
+    override fun onViewerBaseUrlUpdated() {
+        val scope = brain.viewer ?: return
+        playback.session?.viewer = scope
+        activeRecoveryHold?.session?.viewer = scope
     }
 
     override fun onProfiles(json: String, viewerChanged: Boolean) {
@@ -2758,6 +3009,7 @@ class MainActivity :
     }
 
     override fun onPlaybackPolicyChanged() {
+        clearServices()
         playbackQueue?.forgetPreResolved()
         // An unrelated rename also broadcasts profiles_changed. A named source or explicit
         // picker choice already retired automatic fallbacks and pins when it started. Keep
@@ -3032,6 +3284,21 @@ class MainActivity :
         }
     }
 
+    override fun onDolbyVisionPolicy(policy: DolbyVisionPolicy) {
+        val next = when (policy) {
+            is DolbyVisionPolicy.Override -> policy.value
+            is DolbyVisionPolicy.Effective -> DeviceProfiles.dolbyVisionOverride(
+                dolbyVisionOverride, profile.supportsDolbyVision, policy.supported,
+            )
+        }
+        if (next == dolbyVisionOverride) return
+        dolbyVisionOverride = next
+        playback.setSupportsDolbyVision(allowDolbyVisionDecoder)
+        if (pendingPreparedAttach == null) clearPreparedPlay()
+        playbackQueue?.forgetPreResolved()
+        syncSettingsToEngine()
+    }
+
     override fun onRemoteConnected() {
         lastDeviceStateKey = ""
         syncPlayback()
@@ -3076,6 +3343,13 @@ class MainActivity :
             is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
             is RemoteCommand.PlaybackPrefs -> adoptViewerPreferences(command.prefs)
             is RemoteCommand.WrestlingPrefs -> adoptWrestlingEnabled(command.enabled, command.rev)
+            is RemoteCommand.BrainConnectivity -> {
+                // Strict product rule: NEVER show browse banners or interrupt buffered/local playback.
+                // Only wake a movie already held on State C (buffer exhausted) when WAN returns.
+                if (command.wanOnline && activeRecoveryHold?.cause == OutageCause.BRAIN_NO_INTERNET) {
+                    attemptRecoveryResume()
+                }
+            }
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
@@ -3110,6 +3384,17 @@ class MainActivity :
     private fun onPlayheadMoved(moved: RemoteCommand.PlayheadMoved) {
         val snapshot = playback.snapshot()
         if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA) return
+        val previous = rollback.saved
+        if (previous != null && rollback.reverting && snapshot.session == null) {
+            // Between two sources there is no lease of ours to compare: any other screen that
+            // takes this title has it.
+            val (season, episode) = ProgressReports.wireUnit(previous.context)
+            val ids = listOf(previous.context.mediaId, previous.context.effectiveWireMediaId)
+            if (Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, null)) {
+                yieldRevert(previous, moved.positionSecs, moved.ownerName)
+            }
+            return
+        }
         val session = snapshot.session ?: return
         val context = session.context ?: return
         // The lease came back to this very playback (Undo): it is ours again under the same
@@ -3121,6 +3406,9 @@ class MainActivity :
         val (season, episode) = ProgressReports.wireUnit(context)
         val ids = listOf(context.mediaId, context.effectiveWireMediaId)
         if (!Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, session.brainPlaybackId)) return
+        cancelRollback()
+        clearRecoveryHold()
+        playback.abandonRecoveryHold()
         yieldPlayback(session, context, moved.positionSecs, moved.ownerName, snapshot.durationSecs)
         if (!snapshot.paused) playback.pause()
         showNotice("Playing on ${moved.ownerName} now")
@@ -3229,10 +3517,31 @@ class MainActivity :
 
     /** Play, unless this TV yielded what it shows: then start it again where the other screen is. */
     private fun playOrReclaim() {
+        val hold = activeRecoveryHold
+        if (hold != null) {
+            hold.startedAtMs = SystemClock.elapsedRealtime()
+            hold.autoResumeExpired = false
+            main.removeCallbacks(recoveryCapRunnable)
+            main.postDelayed(recoveryCapRunnable, OutageRecovery.MAX_AUTO_RESUME_MS)
+            playback.setRecoveryPlayWhenReady(true)
+            showNotice(OutageRecovery.holdNotice(hold.cause), persist = true)
+            attemptRecoveryResume()
+            return
+        }
         if (!reclaimYielded()) playback.play()
     }
 
     private fun toggleOrReclaim() {
+        val hold = activeRecoveryHold
+        if (hold != null) {
+            if (hold.autoResumeExpired || !playback.recoveryPlayWhenReady()) {
+                playOrReclaim()
+            } else {
+                playback.setRecoveryPlayWhenReady(false)
+                showNotice("Paused — press Play to resume when reconnected.", persist = true)
+            }
+            return
+        }
         if (!(playback.snapshot().paused && reclaimYielded())) playback.toggle()
     }
 
@@ -3547,6 +3856,73 @@ class MainActivity :
         }
     }
 
+    /**
+     * A show an addon lists by IMDb id only. The engine carries on under the TMDb id the Brain
+     * answers with, so everything after this load is [loadSeason] and the usual play path. Without
+     * TMDb the answer keeps the IMDb id, and so does the screen.
+     */
+    private fun loadImdbSeries(command: EngineCommand.LoadImdbSeries) {
+        if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
+        val generation = ++seriesGeneration
+        seasonGeneration++
+        shownSeries = ShownSeries(0L, command.mediaId, null)
+        fun tmdbIdOf(json: JSONObject) =
+            json.optJSONObject("item")?.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }
+        cachedFetch(
+            key = "series:${command.imdbId}",
+            fetch = { brain.fetchSeries(command.imdbId, onResult = it) },
+            titles = { payload ->
+                tmdbIdOf(payload.json)?.let { showTitles(it, payload.json) }
+                    ?: setOf(MediaIds.normalize(command.mediaId)).takeIf { payload.json.has("item") }
+            },
+            artPlanForHit = ArtworkPlan::forSeries,
+            isCurrent = { generation == seriesGeneration },
+        ) { result ->
+            if (generation != seriesGeneration) return@cachedFetch
+            result.onSuccess { payload ->
+                val tmdbId = tmdbIdOf(payload.json)
+                val item = payload.json.optJSONObject("item")
+                if (tmdbId != null) {
+                    indexSeries(tmdbId, command.mediaId, payload.json)
+                } else {
+                    item?.let(::indexBrowsed)
+                }
+                shownSeries = ShownSeries(
+                    tmdbId ?: 0L,
+                    item?.str("id") ?: command.mediaId,
+                    payload.json.intOrNull("active_season"),
+                )
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice(
+                    contentBlockedNotice(it)
+                        ?: if (brain.isNotFound(it)) {
+                            "No episode list for this show. A TMDb key in Setup can add it."
+                        } else {
+                            "Could not load episodes: ${it.message}"
+                        },
+                )
+            }
+        }
+    }
+
+    private fun loadImdbSeason(command: EngineCommand.LoadImdbSeason) {
+        val generation = ++seasonGeneration
+        shownSeries = shownSeries?.copy(season = command.season)
+        brain.fetchSeason(command.imdbId, command.season) { result ->
+            if (generation != seasonGeneration) return@fetchSeason
+            result.onSuccess { payload ->
+                engine?.setSeriesJson(payload.raw)
+                if (engine != null) artwork.prefetchNext(payload.artPlan)
+            }.onFailure {
+                engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
+                showNotice(contentBlockedNotice(it) ?: "Could not load season ${command.season}: ${it.message}")
+            }
+        }
+    }
+
     private fun rememberWorkSpine(mediaId: String, adapted: JSONObject) {
         workDetailCache[mediaId] = adapted
         val activeSeason = adapted.intOrNull("active_season")
@@ -3753,6 +4129,10 @@ class MainActivity :
                     loadSeries(EngineCommand.LoadSeries(fallback, command.mediaId))
                     return@cachedFetch
                 }
+                if (command.fallbackImdbId != null && brain.isNotFound(it)) {
+                    loadImdbSeries(EngineCommand.LoadImdbSeries(command.fallbackImdbId, command.mediaId))
+                    return@cachedFetch
+                }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
                 Log.w(TAG, "work detail ${command.mediaId} failed", it)
@@ -3811,6 +4191,11 @@ class MainActivity :
             refreshShownWorkSeries(played.mediaId, played.effectiveWireWorkId)
             return
         }
+        val imdbId = MediaIds.imdbShow(played.mediaId)
+        if (imdbId != null && shown != null && shown.tmdbId == 0L && shown.mediaId == played.mediaId) {
+            refreshShown(imdbId, shown)
+            return
+        }
         refreshShownSeriesIfMatching(played.kind, EpisodeProgress.tmdbIdOf(played))
     }
 
@@ -3851,27 +4236,33 @@ class MainActivity :
     private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?) {
         val shown = shownSeries ?: return
         if (kind == "movie" || tmdbId == null || tmdbId != shown.tmdbId) return
+        refreshShown(tmdbId.toString(), shown)
+    }
+
+    /** [showId] is how the Brain is asked for [shown]: its TMDb id, or else its IMDb id. */
+    private fun refreshShown(showId: String, shown: ShownSeries) {
         val refresh = ++seriesRefreshGeneration
         val series = seriesGeneration
         val season = seasonGeneration
         fun isCurrent() = refresh == seriesRefreshGeneration && series == seriesGeneration &&
             season == seasonGeneration && shownSeries?.tmdbId == shown.tmdbId
+        val tmdbId = shown.tmdbId.takeIf { it > 0L }
 
-        brain.fetchSeries(shown.tmdbId) { result ->
+        brain.fetchSeries(showId) { result ->
             if (!isCurrent()) return@fetchSeries
             val payload = result.getOrNull() ?: return@fetchSeries
             val detail = payload.json
-            indexSeries(shown.tmdbId, shown.mediaId, detail)
+            if (tmdbId != null) indexSeries(tmdbId, shown.mediaId, detail)
             val onScreen = shownSeries?.season
             if (onScreen == null || onScreen == detail.intOrNull("active_season")) {
                 engine?.setSeriesJson(payload.raw)
                 return@fetchSeries
             }
             // The brain's idea of the active season must not move the viewer off theirs.
-            brain.fetchSeason(shown.tmdbId, onScreen) { seasonResult ->
+            brain.fetchSeason(showId, onScreen) { seasonResult ->
                 if (!isCurrent()) return@fetchSeason
                 val response = seasonResult.getOrNull()?.json ?: return@fetchSeason
-                episodeProgress.rememberAll(shown.tmdbId, response.optJSONArray("episodes"))
+                if (tmdbId != null) episodeProgress.rememberAll(tmdbId, response.optJSONArray("episodes"))
                 engine?.setSeriesJson(EnginePayloads.detailShowingSeason(detail, onScreen, response))
             }
         }
@@ -4177,7 +4568,13 @@ class MainActivity :
     // ---- Resolve and play -----------------------------------------------------------------
 
     private fun contentBlockedNotice(error: Throwable): String? =
-        (error as? BrainHttpFailure)?.takeIf { it.isContentBlocked }?.contentBlockedMessage()
+        (error as? BrainHttpFailure)?.let {
+            when {
+                it.isContentBlocked -> it.contentBlockedMessage()
+                it.isBrainNoInternet -> "Velvet Brain has no internet. Check your router."
+                else -> null
+            }
+        }
 
     private fun withMedia(
         mediaId: String,
@@ -4328,9 +4725,12 @@ class MainActivity :
                 preparePlayCall = null
                 prepareInFlightKey = null
                 val attach = pendingPreparedAttach
+                val retry = retryPreparedResolve
                 pendingPreparedAttach = null
                 retryPreparedResolve = null
-                if (attach != null) {
+                if (ServiceNotices.incomplete(resolved.json)) {
+                    retry?.invoke()
+                } else if (attach != null) {
                     attach(resolveId, ctx, resolved)
                 } else {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
@@ -4404,6 +4804,7 @@ class MainActivity :
         val staged = if (bingeOrigin && streamId == null && isQueueSuccessor(mediaId, season, episode)) {
             stagedPin.also { stagedPin = null }
         } else null
+        cancelRollback()
         cancelPending(closeEnginePicker = !fromEngine, preservePrepared = preservePrepared)
         val generation = playGeneration
         val isCurrent = { generation == playGeneration }
@@ -4516,6 +4917,7 @@ class MainActivity :
         startFromBeginning: Boolean = false,
     ) {
         val response = resolved.json
+        val engineJson = ServiceNotices.pickerJson(resolved.engineJson, streamId)
         val protectedBookmarkSecs = if (startFromBeginning) context.resumeSecs() else 0.0
         val startSecs = initialStart ?: context.resumeSecs()
         autoPlayFallbacks.clear()
@@ -4548,21 +4950,21 @@ class MainActivity :
                 generation,
                 startSecs,
                 pin = confirmingPin,
-                pickerJson = resolved.engineJson,
+                pickerJson = engineJson,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 suppressAutoSkip = startSecs > 0.0,
             )
         } else {
             finishPendingPlay()
             closeResumePromptOverlay()
-            if (resolved.engineJson.isNotEmpty()) {
+            if (engineJson.isNotEmpty()) {
                 pickerMayBeOpen = true
                 sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
-                engine?.setStreamsJson(resolved.engineJson)
+                engine?.setStreamsJson(engineJson)
                 showNotice("Choose a source")
             } else {
                 sources = null
-                showNotice("No streams found for ${context.title}")
+                showNotice((if (streamId == null) ServiceNotices.resolve(response) else null) ?: "No streams found for ${context.title}")
             }
         }
     }
@@ -4687,6 +5089,8 @@ class MainActivity :
                     sourcePickerOpen = playback.mode == VelvetPlaybackController.Mode.MEDIA
                     engine?.setStreamsJson(JSONObject(resolved.engineJson).apply {
                         remove("auto_play")
+                        remove("degraded_providers")
+                        remove("resolve_status")
                         put("unsolicited", true)
                     }.toString())
                 }
@@ -4735,6 +5139,11 @@ class MainActivity :
             ?: playback.session?.context
         val initialStart = resolved?.initialStartSecs?.takeIf { candidate != null }
         if (initialStart != null) sources = resolved.copy(initialStartSecs = null)
+        // A newer pick replaces the last one for good: the source before both is not kept.
+        val interrupted = rollback.saved?.takeIf {
+            rollback.reverting && playback.session == null && context != null && sameUnit(it.context, context)
+        }
+        cancelRollback()
         cancelPending(closeEnginePicker = false)
         val generation = playGeneration
 
@@ -4742,26 +5151,19 @@ class MainActivity :
         // to start from the beginning (via the Resume / Start Fresh prompt or fallback picker).
         val activeSession = playback.session
         val current = activeSession?.context
-        val switching = initialStart == null && context != null && current != null &&
-            MediaIds.normalize(current.mediaId) == MediaIds.normalize(context.mediaId) &&
-            current.season == context.season && current.episode == context.episode
+        val switching = initialStart == null && context != null && current != null && sameUnit(current, context)
         val startFresh = command.startFromBeginning || initialStart == 0.0
         val startAt = when {
             startFresh -> 0.0
             initialStart != null -> initialStart
             switching -> playback.snapshot().positionSecs
+            interrupted != null -> interrupted.startSecs
             else -> context?.resumeSecs() ?: 0.0
         }
-        val protectedBookmarkSecs = when {
-            startFresh -> context?.resumeSecs() ?: 0.0
-            switching -> activeSession?.protectedBookmarkSecs ?: 0.0
-            else -> 0.0
-        }
-        val protectedSkipOffsetSecs = when {
-            startFresh -> 0.0
-            switching -> activeSession?.protectedSkipOffsetSecs ?: 0.0
-            else -> 0.0
-        }
+        val replaced = if (switching) activeSession else interrupted?.session
+        val protectedBookmarkSecs =
+            if (startFresh) context?.resumeSecs() ?: 0.0 else replaced?.protectedBookmarkSecs ?: 0.0
+        val protectedSkipOffsetSecs = if (startFresh) 0.0 else replaced?.protectedSkipOffsetSecs ?: 0.0
 
         val launch = candidate ?: command.url.takeIf {
             brain.viewer?.profileId != null && BrainUrls.isHttp(it)
@@ -4776,6 +5178,7 @@ class MainActivity :
                 badge = command.badge,
                 protectedBookmarkSecs = protectedBookmarkSecs,
                 protectedSkipOffsetSecs = protectedSkipOffsetSecs,
+                switchFrom = playingUnit(context),
             )
         } else if (BrainUrls.isHttp(command.url)) {
             val session = VelvetPlaybackController.Session(
@@ -4785,12 +5188,25 @@ class MainActivity :
                 context,
                 protectedBookmarkSecs = protectedBookmarkSecs,
             ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
-            if (!startPlayback(session, startAt)) showNotice(BLOCKED_SOURCE)
+            val pick = JSONObject().put("direct_url", command.url)
+            if (!startPlayback(session, startAt, pick = pick)) showNotice(BLOCKED_SOURCE)
         } else {
             showNotice("That source is no longer available")
         }
     }
 
+    private fun sameUnit(a: PlayContext, b: PlayContext): Boolean =
+        MediaIds.normalize(a.mediaId) == MediaIds.normalize(b.mediaId) && a.season == b.season && a.episode == b.episode
+
+    /** The play of [context]'s own unit on screen, unless another screen has the title by now. */
+    private fun playingUnit(context: PlayContext): VelvetPlaybackController.Session? = playback.session?.takeIf {
+        it.context?.let { playing -> sameUnit(playing, context) } == true && !yielded.isYielded(yieldKey(it))
+    }
+
+    /**
+     * [switchFrom]: the play of this same unit that a source picked on the TV is to replace. The
+     * Brain swaps their leases only while that play still holds the unit.
+     */
     private fun playCandidate(
         candidate: JSONObject,
         context: PlayContext,
@@ -4803,7 +5219,12 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
         pin: CreditsPin? = null,
         pickerJson: String = "",
+        switchFrom: VelvetPlaybackController.Session? = null,
     ) {
+        val fence = switchFrom?.brainPlaybackId?.takeIf { it.isNotBlank() }
+        val replacing = playingUnit(context)
+        val manual = pendingPlay == PendingPlay.MANUAL
+        fun drop(response: JSONObject?, lease: PlaybackLease?) = dropPlay(response, lease, replacing)
         fun start(
             url: String,
             playResponse: JSONObject? = null,
@@ -4811,7 +5232,7 @@ class MainActivity :
             headers: okhttp3.Headers? = null,
         ) {
             if (!resumed) {
-                lease?.release(brain::releasePlaybackLease)
+                drop(playResponse, lease)
                 cancelPending()
                 return
             }
@@ -4829,11 +5250,19 @@ class MainActivity :
                 print = PlaybackInfoPayloads.cleanPrint(candidate.str("print")),
                 printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
                 lease = lease,
+                streamRoute = StreamPayloads.streamRoute(playResponse),
             ).apply {
                 this.protectedSkipOffsetSecs = protectedSkipOffsetSecs
                 supplierHeaders = headers
             }
-            if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
+            if (startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip, pick = candidate.takeIf { manual })) {
+                activeCandidate = candidate
+                activeManualChoice = manual
+                return
+            }
+            // Its reservation is already released. The play it was to replace is still up.
+            drop(playResponse, null)
+            if (!tryNextAutoFallback(generation)) {
                 finishPendingPlay()
                 closeResumePromptOverlay()
                 releaseHeldFallbackPlayback()
@@ -4868,7 +5297,13 @@ class MainActivity :
                 startSecs = startAtSecs,
                 skipHeadBytes = ignitionHints.skipHeadBytes,
                 resumeByteOffset = ignitionHints.resumeByteOffset,
-                manualChoice = pendingPlay == PendingPlay.MANUAL,
+                manualChoice = manual,
+                // Exact, so a slow reply can never retire a newer play. The Brain may still hold
+                // an earlier switch from this same play that was dropped or lost: this later one
+                // replaces it.
+                expectedPlaybackId = fence,
+                strictExpected = true,
+                switchSeq = fence?.let { ++switchSeq },
             ).apply {
                 if (confirming != null) {
                     if (!SeasonPlayback.bound(candidate)) remove("season_choice")
@@ -4882,7 +5317,7 @@ class MainActivity :
             val playResponse = result.getOrNull()
             val lease = PlaybackLease.fromResponse(playResponse)
             if (cancelled || generation != playGeneration || !resumed) {
-                lease?.release(brain::releasePlaybackLease)
+                drop(playResponse, lease)
                 if (generation == playGeneration) cancelPending()
                 return@playStream
             }
@@ -4906,10 +5341,22 @@ class MainActivity :
                 closeResumePromptOverlay()
                 return@playStream
             }
+            if (failure?.isSuperseded == true && switchFrom != null) {
+                // Another screen took the title before this TV heard about it.
+                cancelPendingPlay()
+                closeResumePromptOverlay()
+                if (playback.session === switchFrom) {
+                    yieldPlayback(switchFrom, context, null, failure.ownerName, playback.snapshot().durationSecs)
+                    playback.pause()
+                    syncPlayback()
+                }
+                showNotice("Playing on ${failure.ownerName ?: "another screen"} now")
+                return@playStream
+            }
             val conflict = failure?.code == "PIN_CONFLICT"
             if (conflict || ((confirming != null || bound) && (url == null || invalidBinding))) {
                 // An ambiguous commit must not re-roll another file or acquire another playhead.
-                lease?.release(brain::releasePlaybackLease)
+                drop(playResponse, lease)
                 cancelPendingPlay()
                 forcedWatchedSession = null
                 closeResumePromptOverlay()
@@ -4931,16 +5378,27 @@ class MainActivity :
                 if (acknowledged) autoPlayFallbacks.clear()
                 start(url, playResponse, lease, headers)
             } else {
-                lease?.release(brain::releasePlaybackLease)
+                drop(playResponse, lease)
                 val error = result.exceptionOrNull()
                 val brainError = error as? BrainHttpFailure
-                applyAutoFallbackPolicy(generation, brainError?.code, candidate)
+                if (brainError == null && error is java.io.IOException) {
+                    finishPendingPlay()
+                    closeResumePromptOverlay()
+                    releaseHeldFallbackPlayback()
+                    showNotice(
+                        if (!tvLanConnected) "This TV is off your network." else "Can’t reach your Velvet Brain.",
+                    )
+                    return@playStream
+                }
+                applyAutoFallbackPolicy(generation, brainError, candidate)
                 if (!tryNextAutoFallback(generation)) {
                     finishPendingPlay()
                     closeResumePromptOverlay()
                     releaseHeldFallbackPlayback()
                     showNotice(
-                        AutoFallbackPolicy.failureNotice(
+                        brainError?.takeUnless { it.code == "TORBOX_MONTHLY_LIMIT" }?.provider?.let { ServiceNotices.names[it] }?.let { name ->
+                            name + " · " + brainError.serverMessage.orEmpty()
+                        } ?: AutoFallbackPolicy.failureNotice(
                             brainError?.code,
                             brainError?.serverMessage,
                             brainError?.hint,
@@ -4959,9 +5417,10 @@ class MainActivity :
     }
 
     /** Narrows the automatic play's queue by what the brain said about the failed [candidate]. */
-    private fun applyAutoFallbackPolicy(generation: Int, code: String?, candidate: JSONObject) {
+    private fun applyAutoFallbackPolicy(generation: Int, failure: BrainHttpFailure?, candidate: JSONObject) {
+        val code = failure?.code
         if (generation != playGeneration || generation != autoPlayFallbackGen) return
-        val kept = AutoFallbackPolicy.prune(code, candidate, autoPlayFallbacks.toList(), autoPlayRetriedProviders)
+        val kept = AutoFallbackPolicy.prune(code, candidate, autoPlayFallbacks.toList(), autoPlayRetriedProviders, failure?.skipProvider == true, failure?.provider)
         if (kept.size == autoPlayFallbacks.size) return
         Log.i(TAG, "Fallback queue narrowed after ${code ?: "error"}: ${autoPlayFallbacks.size} -> ${kept.size}")
         autoPlayFallbacks.clear()
@@ -4988,17 +5447,26 @@ class MainActivity :
         return true
     }
 
+    /** [pick]: the candidate, when the viewer chose it by hand. [paused]: start behind another window. */
     private fun startPlayback(
         session: VelvetPlaybackController.Session,
         startAtSecs: Double,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
+        pick: JSONObject? = null,
+        paused: Boolean = false,
     ): Boolean {
+        // Read while the source on screen still is: starting this one tears it down.
+        val previous = pick?.let { workingSource(session, it) }
+        clearRecoveryHold()
+        recoveryReauthSessionKey = null
         session.viewer = brain.viewer
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
-        if (!resumed || !startOrAdopt(session, startAtSecs)) {
+        if ((!resumed && !paused) || !startOrAdopt(session, startAtSecs)) {
             session.lease?.release(brain::releasePlaybackLease)
             return false
         }
+        if (paused) playback.pause()
+        if (previous != null) armRollback(previous, session)
         autoFallbackSession = session.takeIf { playGeneration == autoPlayFallbackGen }
         finishPendingPlay()
         detailNavGeneration++
@@ -5104,6 +5572,7 @@ class MainActivity :
         val session = playback.session
         main.post {
             if (isDestroyed || session !== playback.session) return@post
+            recoveryReauthSessionKey = null
             flushDeferredChapterProbe()
             val nowMs = SystemClock.elapsedRealtime()
             val clickMs = playClickAtMs
@@ -5499,6 +5968,7 @@ class MainActivity :
         pushPlaybackQueueJson(queue)
 
         if (tmdbId <= 0L) {
+            MediaIds.imdbShow(queue.seriesId)?.let { fillImdbQueue(queue, it, gen) }
             if (queue.seriesId.startsWith("al:") || queue.seriesId.startsWith("work:")) {
                 fun maybePreloadNextWorkSeason() {
                     val preloadSeason = queue.nextSeasonToPreload(todayProvider()) ?: return
@@ -5571,6 +6041,33 @@ class MainActivity :
         }
     }
 
+    /** Episodes for a show that has no TMDb id: its season list, then the season that is playing. */
+    private fun fillImdbQueue(queue: PlaybackSeriesQueue, imdbId: String, generation: Int) {
+        brain.fetchSeries(imdbId) { result ->
+            val detail = result.getOrNull()?.json
+            if (generation != playbackQueueGeneration || playbackQueue !== queue || detail == null) {
+                return@fetchSeries
+            }
+            queue.mergeSeries(detail)
+            pushPlaybackQueueJson(queue)
+            sendDeviceStateIfActive()
+            val season = queue.currentSeason
+            if (queue.episodesFor(season).isEmpty()) fetchImdbQueueSeason(queue, imdbId, season, generation)
+        }
+    }
+
+    private fun fetchImdbQueueSeason(queue: PlaybackSeriesQueue, imdbId: String, season: Int, generation: Int) {
+        brain.fetchSeason(imdbId, season) { result ->
+            val episodes = result.getOrNull()?.json
+            if (generation != playbackQueueGeneration || playbackQueue !== queue || episodes == null) {
+                return@fetchSeason
+            }
+            queue.mergeSeason(season, episodes, selectLoadedSeason = true)
+            pushPlaybackQueueJson(queue)
+            sendDeviceStateIfActive()
+        }
+    }
+
     private fun fetchQueueSeason(
         queue: PlaybackSeriesQueue,
         tmdbId: Long,
@@ -5637,6 +6134,11 @@ class MainActivity :
             pushPlaybackQueueJson(queue)
             requestQueueOverlayArt(queue)
             sendDeviceStateIfActive()
+            return
+        }
+        val imdbId = MediaIds.imdbShow(command.mediaId)
+        if (tmdbId == null && imdbId != null) {
+            fetchImdbQueueSeason(queue, imdbId, command.season, playbackQueueGeneration)
             return
         }
         if (tmdbId == null) {
@@ -5965,25 +6467,103 @@ class MainActivity :
         engine?.setPlaybackTracksJson(json)
     }
 
-    /**
-     * Cue-Clock copy and the rail's timing escape for the ACTIVE external subtitle, and the
-     * status poll that feeds them: started when a synced copy becomes active, cancelled when
-     * the active track changes.
-     */
+    private var onlineAudio: Int? = null
+    private var syncTarget = ""
+    private var embeddedLease: String? = null
+    private var timedPath: String? = null
+    private var loadedVariant: String? = null
+    private var pendingVariant: String? = null
+
+    private fun resetTimingTarget() {
+        cancelSubtitleSyncPoll()
+        playback.clearTimedCaptions()
+        syncTarget = ""
+        embeddedLease = null
+        timedPath = null
+        loadedVariant = null
+        pendingVariant = null
+    }
+
     private fun decorateSubtitleTiming(catalog: TrackCatalog.BuiltCatalog): TrackCatalog.BuiltCatalog {
-        val active = catalog.subtitleTracks.firstOrNull { it.selected && it.external && !catalog.textDisabled }
-        val syncId = active?.let { playback.externalTrack(it.id) }?.syncId
+        val active = catalog.subtitleTracks.firstOrNull { it.selected && !catalog.textDisabled }
+        val audio = playback.selectedAudioOrdinal()
+        val pid = playback.session?.brainPlaybackId
+        val ext = active?.let { playback.externalTrack(it.id) }
+        val target = "$playbackSessionId|$audio|${active?.id}|${ext?.syncId}|${captionSettings.translateForeign}"
+        if (syncTarget != target) {
+            resetTimingTarget()
+            syncTarget = target
+            if (ext != null && pid != null && audio != onlineAudio && audio != null) {
+                // A lease describes one soundtrack. Keep playing the already attached
+                // original while looking up the same subtitle for the new audio.
+                fetchExternalSubtitles(autoActivate = false, refreshTiming = true)
+                return catalog
+            }
+            if (ext != null) {
+                timedPath = android.net.Uri.parse(ext.url.removePrefix(brainUrl)).encodedPath?.takeIf { it.startsWith("/api/v1/subtitles/file/") }
+            } else if (pid != null && active != null && !active.external && !active.forced &&
+                !active.isBitmap && !active.commentary && active.format != "ASS") {
+                val number = playback.subtitleNumber(active.id)
+                brain.subtitleInventory(pid, audio) { result ->
+                    if (isDestroyed || syncTarget != target) return@subtitleInventory
+                    val rows = result.getOrNull()?.optJSONArray("subtitles")?.objects().orEmpty()
+                    val row = SubtitleSync.embeddedRow(rows, number, active.lang) ?: return@subtitleInventory
+                    timedPath = row.str("vtt_url")?.takeIf { it.startsWith("/api/v1/streams/") } ?: return@subtitleInventory
+                    embeddedLease = row.str("sync_id")
+                    lastTrackCatalog?.let(::pushPlaybackTracks)
+                }
+            }
+        }
+        if (ext != null && pid != null && audio != null && audio != onlineAudio) return catalog
+        val syncId = ext?.syncId ?: embeddedLease
         val original = playback.originalSubtitleTiming
         val status = syncId?.let { subtitleSyncStatus[it] }
+        val variant = status?.variant
+        val path = timedPath
+        if (!original && variant != null && pendingVariant != variant && path != null) {
+            pendingVariant = variant
+            playback.useTimedCaptions({ from, done ->
+                brain.timedCaptions(path, variant, from, ext != null && captionSettings.translateForeign) { result ->
+                    done(result)
+                    if (syncTarget == target && SubtitleSync.refusesTiming(result.exceptionOrNull())) askTimingAgain(syncId)
+                }
+            }) { ready ->
+                if (syncTarget == target) {
+                    loadedVariant = if (ready) variant else null
+                    lastTrackCatalog?.let(::pushPlaybackTracks)
+                }
+            }
+        }
         val wantPoll = syncId != null && !original &&
             (status == null || status.state == SubtitleSync.State.PENDING) &&
             syncId !in subtitleSyncPolled
         if (wantPoll) {
             if (syncPollId != syncId) startSubtitleSyncPoll(syncId!!)
-        } else if (syncPollId != null) {
-            cancelSubtitleSyncPoll()
+        } else {
+            if (syncPollId != null) cancelSubtitleSyncPoll()
+            // Nothing left to learn, but the Brain may still be reading the soundtrack that was on
+            // before. Only an undecided lease could make it start on this one, which the original
+            // timing has no use for.
+            val decided = status != null && status.state != SubtitleSync.State.PENDING
+            if (syncId != null && syncId != subtitleSyncAsked && (decided || !original)) {
+                subtitleSyncAsked = syncId
+                brain.fetchSubtitleSync(syncId) {}
+            }
         }
-        return SubtitleSync.decorate(catalog, active?.id, hasLease = syncId != null, status, original)
+        val shown = status?.takeIf { variant == null || loadedVariant == variant || original }
+        return SubtitleSync.decorate(catalog, active?.id, syncId != null, shown, original)
+    }
+
+    /** The timing this lease was last known to have is gone, so what was decided is forgotten too. */
+    private fun askTimingAgain(syncId: String) {
+        playback.clearTimedCaptions()
+        pendingVariant = null
+        loadedVariant = null
+        subtitleSyncStatus -= syncId
+        val refusals = (subtitleSyncRefusals[syncId] ?: 0) + 1
+        subtitleSyncRefusals[syncId] = refusals
+        if (refusals <= SubtitleSync.MAX_REFUSALS) subtitleSyncPolled -= syncId
+        lastTrackCatalog?.let(::pushPlaybackTracks)
     }
 
     private fun startSubtitleSyncPoll(syncId: String) {
@@ -6004,10 +6584,12 @@ class MainActivity :
 
     /** Item boundary: statuses and leases belong to the outgoing play. */
     private fun resetSubtitleSync() {
-        cancelSubtitleSyncPoll()
+        resetTimingTarget()
         releaseTimingSwitchHold()
         subtitleSyncStatus.clear()
         subtitleSyncPolled.clear()
+        subtitleSyncRefusals.clear()
+        subtitleSyncAsked = null
     }
 
     private fun releaseTimingSwitchHold() {
@@ -6034,6 +6616,7 @@ class MainActivity :
         syncPollTries++
         syncPollInFlight = true
         val generation = syncPollGeneration
+        subtitleSyncAsked = syncId
         brain.fetchSubtitleSync(syncId) { result ->
             if (isDestroyed || generation != syncPollGeneration || syncPollId != syncId) return@fetchSubtitleSync
             syncPollInFlight = false
@@ -6044,10 +6627,12 @@ class MainActivity :
             if (decided || unknownLease || syncPollTries >= SubtitleSync.MAX_POLLS) {
                 finishSubtitleSyncPoll(syncId)
             } else {
-                val delay = if (syncPollExpedite) 0L else SubtitleSync.POLL_INTERVAL_MS
+                val delay = if (syncPollExpedite) 0L else SubtitleSync.pollDelayMs(syncPollTries)
                 syncPollExpedite = false
                 main.postDelayed(syncPollTask, delay)
             }
+            val winner = result.getOrNull()?.str("auto_subtitle")
+            if (decided && !winner.isNullOrBlank() && playback.preferRankedSubtitle("ext:$winner")) return@fetchSubtitleSync
             if (decided) lastTrackCatalog?.let(::pushPlaybackTracks)
         }
     }
@@ -6059,8 +6644,8 @@ class MainActivity :
             if (session == null || session !== playback.session) return@post
             val loadedSyncId = playback.externalTrack(catalogId)?.syncId
             val activeSyncId = lastTrackCatalog?.subtitleTracks
-                ?.firstOrNull { it.selected && it.external }
-                ?.let { playback.externalTrack(it.id)?.syncId }
+                ?.firstOrNull { it.selected }
+                ?.let { playback.externalTrack(it.id)?.syncId ?: embeddedLease }
             if (SubtitleSync.reasksAfterLoad(
                     loadedSyncId = loadedSyncId,
                     activeSyncId = activeSyncId,
@@ -6068,6 +6653,7 @@ class MainActivity :
                     pollFinished = loadedSyncId != null && loadedSyncId in subtitleSyncPolled,
                     status = loadedSyncId?.let { subtitleSyncStatus[it] },
                     original = playback.originalSubtitleTiming,
+                    refusals = loadedSyncId?.let { subtitleSyncRefusals[it] } ?: 0,
                 )
             ) {
                 // The poll ran out before this slow sidecar arrived: one fresh cycle, asked now.
@@ -6100,9 +6686,15 @@ class MainActivity :
         } else {
             // An explicit return to the synced copy may poll its lease again.
             subtitleSyncPolled.clear()
+            subtitleSyncRefusals.clear()
         }
-        val activeId = lastTrackCatalog?.subtitleTracks?.firstOrNull { it.selected && it.external }?.id
-        val reattached = playback.setOriginalSubtitleTiming(original)
+        val activeId = lastTrackCatalog?.subtitleTracks?.firstOrNull { it.selected }?.id
+        val lease = activeId?.let { playback.externalTrack(it)?.syncId } ?: embeddedLease
+        val async = embeddedLease != null || subtitleSyncStatus[lease]?.variant != null ||
+            (session.brainPlaybackId != null && subtitleSyncStatus[lease] == null)
+        pendingVariant = null
+        loadedVariant = null
+        val reattached = playback.setOriginalSubtitleTiming(original, reattach = !async)
         lastTrackCatalog?.let(::pushPlaybackTracks)
         if (reattached && activeId != null) {
             timingSwitchHoldId = activeId
@@ -6115,14 +6707,14 @@ class MainActivity :
     private fun subtitleFileKey(session: VelvetPlaybackController.Session): String =
         SubtitleSync.fileKey(session.infoHash, session.fileIdx, session.releaseFilename, session.url)
 
-    private fun fetchExternalSubtitles(autoActivate: Boolean) {
+    private fun fetchExternalSubtitles(autoActivate: Boolean, refreshTiming: Boolean = false) {
         val sess = playback.session ?: return
         val context = sess.context ?: run {
             playback.updateExternalSubtitles(emptyList(), "unavailable", "No catalog metadata for online search")
             return
         }
         val gen = ++externalSubGeneration
-        playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
+        if (!refreshTiming) playback.updateExternalSubtitles(emptyList(), "loading", "Searching online subtitles…")
 
         val localeLang = java.util.Locale.getDefault().language
         val langs = context.subtitleLanguages(captionSettings.language, localeLang)
@@ -6131,6 +6723,9 @@ class MainActivity :
             .distinct()
         val req = context.subtitleSearchRequest(langs, sess.releaseFilename, sess.infoHash, sess.fileIdx)
 
+        sess.brainPlaybackId?.let { req.put("playback_id", it) }
+        val requestedAudio = playback.selectedAudioOrdinal()
+        requestedAudio?.let { req.put("audio_index", it) }
         brain.searchSubtitles(req) { result ->
             if (gen != externalSubGeneration || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@searchSubtitles
             result.onSuccess { json ->
@@ -6152,13 +6747,17 @@ class MainActivity :
                         hashMatch = o.optBoolean("hash_match", false),
                     )
                 }
-                if (list.isEmpty()) {
+                onlineAudio = requestedAudio
+                if (refreshTiming) {
+                    playback.refreshTimingLeases(list)
+                } else if (list.isEmpty()) {
                     playback.updateExternalSubtitles(emptyList(), "empty", "No matching online subtitles found")
                 } else {
                     val msg = "Found ${list.size} online ${if (list.size == 1) "track" else "tracks"}"
                     playback.updateExternalSubtitles(list, "loaded", msg, autoActivate = autoActivate)
                 }
             }.onFailure { err ->
+                if (refreshTiming) return@onFailure
                 Log.w(TAG, "Online subtitle search failed: ${err.message}")
                 playback.updateExternalSubtitles(emptyList(), "error", "Couldn’t reach subtitle service")
             }
@@ -6231,7 +6830,11 @@ class MainActivity :
         ended: Boolean,
         firstFrameRendered: Boolean,
     ) {
+        if (session === rollbackSession && (ended || !rollback.reverting)) cancelRollback()
         if (!owns(session)) return
+        clearRecoveryHold()
+        activeCandidate = null
+        recoveryReauthSessionKey = null
         discardStage()
         session.lease?.release(brain::releasePlaybackLease)
         // The engine drops its geometry when playback stops; keep the sticky copy in step.
@@ -6285,9 +6888,239 @@ class MainActivity :
     }
 
     private fun releaseHeldFallbackPlayback() {
-        if (!playback.isHoldingMediaForFallback) return
+        // A revert holds the player too, and ends only on its own terms (see [cancelRollback]).
+        if (!playback.isHoldingMediaForFallback || rollback.reverting) return
         playback.stop()
         if (!replacingEpisodePlayback) clearPlaybackQueueOverlay()
+    }
+
+    // ---- Going back when a manual source switch fails -------------------------------------
+
+    /** What [next] is about to replace, if it plays this same unit and is worth coming back to. */
+    private fun workingSource(next: VelvetPlaybackController.Session, pick: JSONObject): PreviousSource? {
+        val playing = playback.session ?: return null
+        val context = playing.context ?: return null
+        val candidate = activeCandidate?.let { SourceRollback.savedCandidate(it) } ?: return null
+        if (activeRecoveryHold != null || yielded.isYielded(yieldKey(playing)) || !owns(playing)) return null
+        // Coming back takes the unit from the new source, so the Brain must have given it an id.
+        val replayable = playsWithoutBrain(candidate) || !next.brainPlaybackId.isNullOrBlank()
+        val snapshot = playback.snapshot()
+        val armable = SourceRollback.canArm(
+            rendered = snapshot.videoVisible,
+            replayable = replayable,
+            sameUnit = next.context?.let { sameUnit(it, context) } == true,
+            sameSource = SourceRollback.sameSource(candidate, pick),
+        )
+        if (!armable) return null
+        return PreviousSource(playing, context, candidate, activeManualChoice, snapshot.positionSecs, snapshot.durationSecs)
+    }
+
+    /** A direct link under a Brain too old to register it: opened as is, with no lease to fence. */
+    private fun playsWithoutBrain(candidate: JSONObject): Boolean =
+        brain.viewer?.profileId == null && candidate.str("direct_url")?.let(BrainUrls::isHttp) == true
+
+    private fun armRollback(previous: PreviousSource, session: VelvetPlaybackController.Session) {
+        rollbackSession = session
+        unstartedPlaybackId = null
+        val local = previous.session.streamRoute == "local" || StreamPayloads.isLocalOrAdapterCandidate(previous.candidate)
+        rollback.arm(previous, local, SystemClock.elapsedRealtime())
+        main.removeCallbacks(rollbackTicker)
+        main.postDelayed(rollbackTicker, SourceRollback.TICK_MS)
+    }
+
+    /** Nothing is owed to the previous source any more. The caller settles the player. */
+    private fun cancelRollback() {
+        rollback.cancel()
+        rollbackSession = null
+        unstartedPlaybackId = null
+        deferredRevert = null
+        main.removeCallbacks(rollbackTicker)
+    }
+
+    private fun tickRollback() {
+        if (!rollback.active) return
+        val snapshot = playback.snapshot()
+        val session = rollbackSession
+        val watching = session != null && snapshot.session === session && activeRecoveryHold == null
+        val effect = rollback.tick(
+            nowMs = SystemClock.elapsedRealtime(),
+            positionMs = (snapshot.positionSecs * 1000).toLong(),
+            frame = watching && snapshot.videoVisible,
+            playing = watching && resumed && playback.isMeantToPlay,
+        )
+        when (effect) {
+            SourceRollback.Effect.RESTORED -> showNotice(SourceRollback.notice(rollback.reason))
+            SourceRollback.Effect.CHECK_OUTAGE -> if (session != null) diagnoseStall(session, snapshot)
+            SourceRollback.Effect.FAILED -> revertFailed()
+            else -> Unit
+        }
+        if (rollback.active) main.postDelayed(rollbackTicker, SourceRollback.TICK_MS) else cancelRollback()
+    }
+
+    /** Nothing has moved for a while. It may be the network rather than the source. */
+    private fun diagnoseStall(session: VelvetPlaybackController.Session, snapshot: VelvetPlaybackController.Snapshot) {
+        val held = playback.holdStalledMedia() && onMediaNetworkError(
+            VelvetPlaybackController.PlaybackFailureInfo(
+                session = session,
+                errorCode = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                errorCodeName = "ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT",
+                describedError = "No playback for ${SourceRollback.STALL_MS / 1000} seconds",
+                httpStatus = null,
+                velvetFault = null,
+                isBrainOrigin = false,
+                positionSecs = snapshot.positionSecs,
+                durationSecs = snapshot.durationSecs,
+                videoVisible = snapshot.videoVisible,
+            ),
+        )
+        if (!held) stopEverything()
+    }
+
+    /**
+     * Ends a hold whose source is gone for good: the usual fallback, or back to the previous one.
+     * [unplayable]: a recovery the Brain answered, but whose reply cannot be played.
+     */
+    private fun failHeldSource(hold: RecoveryHoldState, unplayable: JSONObject? = null) {
+        if (rollback.armed) {
+            // Going back swaps leases by exact id, so it names this newest one: nothing is given
+            // back first.
+            unstartedPlaybackId = unplayable?.str("playback_id")?.takeIf { it.isNotBlank() }
+            PlaybackLease.fromResponse(unplayable)?.release(brain::releasePlaybackLease)
+        } else {
+            dropPlay(unplayable, PlaybackLease.fromResponse(unplayable), hold.session)
+        }
+        clearRecoveryHold()
+        playback.releaseRecoveryHoldForFallback(hold.session, hold.errorCodeName, hold.errorCode, hold.describedError)
+    }
+
+    /** Without internet, only a source from this house is worth going back to. */
+    private fun revertOnOutage(hold: RecoveryHoldState, cause: OutageCause): Boolean {
+        // Paused, the hold stays as it is; Play comes back through here.
+        if (!resumed || !playback.recoveryPlayWhenReady()) return false
+        if (rollback.outage(cause == OutageCause.BRAIN_NO_INTERNET) != SourceRollback.Effect.REVERT) return false
+        clearRecoveryHold()
+        leaveFailedItem()
+        // Nothing is reported against the new source: the outage is not its fault.
+        playback.holdMediaForFallback()
+        revertToPrevious(hold.session)
+        return true
+    }
+
+    /**
+     * One attempt, under the failed source's exact lease (the last one the Brain minted for it):
+     * any newer play wins over it. The failed reservation goes first, for providers that allow
+     * one stream at a time.
+     */
+    private fun revertToPrevious(failed: VelvetPlaybackController.Session?) {
+        val previous = rollback.saved ?: return
+        val token = rollback.token
+        rollbackSession = null
+        showNotice("Preparing the stream…", persist = true)
+        var next: (() -> Unit)? = {
+            if (token == rollback.token) {
+                if (resumed) replay(previous, failed, token) else deferredRevert = { replay(previous, failed, token) }
+            }
+        }
+        fun released() {
+            next?.also { next = null }?.invoke()
+        }
+        var waiting = false
+        failed?.lease?.release { body ->
+            waiting = true
+            brain.releasePlaybackLease(body, ::released)
+        }
+        if (waiting) main.postDelayed(::released, REVERT_RELEASE_WAIT_MS) else released()
+    }
+
+    private fun replay(previous: PreviousSource, failed: VelvetPlaybackController.Session?, token: Int) {
+        val candidate = previous.candidate
+        fun start(url: String, response: JSONObject?, lease: PlaybackLease?) {
+            val session = previous.session.copy(
+                url = url,
+                releaseFilename = StreamPayloads.releaseFilename(candidate, response) ?: previous.session.releaseFilename,
+                brainPlaybackId = response?.str("playback_id"),
+                lease = lease,
+                streamRoute = StreamPayloads.streamRoute(response),
+            ).apply {
+                protectedSkipOffsetSecs = previous.session.protectedSkipOffsetSecs
+                supplierHeaders = response?.let { CreditsPin.headers(it, url) }
+                    ?: previous.session.supplierHeaders?.takeIf { url == previous.session.url }
+            }
+            if (!startPlayback(session, previous.startSecs, suppressAutoSkip = true, paused = !resumed)) return revertFailed()
+            activeCandidate = candidate
+            activeManualChoice = previous.manualChoice
+            rollbackSession = session
+            rollback.restarting()
+        }
+        if (playsWithoutBrain(candidate)) return start(candidate.getString("direct_url"), null, null)
+        playback.preShowVideoSurface()
+        brain.playStream(
+            StreamPayloads.playRequest(
+                candidate = candidate,
+                context = previous.context,
+                deviceId = profile.deviceId,
+                startSecs = previous.startSecs,
+                manualChoice = previous.manualChoice,
+                expectedPlaybackId = unstartedPlaybackId ?: failed?.brainPlaybackId,
+                strictExpected = true,
+                switchSeq = ++switchSeq,
+            ),
+        ) { result ->
+            val response = result.getOrNull()
+            val lease = PlaybackLease.fromResponse(response)
+            if (token != rollback.token) {
+                lease?.release(brain::releasePlaybackLease)
+                return@playStream
+            }
+            val url = response?.let(StreamPayloads::playableUrl)
+            val error = result.exceptionOrNull() as? BrainHttpFailure
+            when {
+                url != null -> start(url, response, lease)
+                error?.isSuperseded == true -> yieldRevert(previous, null, error.ownerName)
+                else -> {
+                    lease?.release(brain::releasePlaybackLease)
+                    revertFailed()
+                }
+            }
+        }
+    }
+
+    private fun revertFailed() {
+        cancelRollback()
+        finishPendingPlay()
+        // Held empty between the two sources, or never showing the one restored.
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            playback.stop()
+            clearPlaybackQueueOverlay()
+        }
+        showNotice(SourceRollback.FAILED_NOTICE)
+    }
+
+    /** Another screen took the title between the two sources: leave it there, off this screen. */
+    private fun yieldRevert(previous: PreviousSource, positionSecs: Double?, ownerName: String?) {
+        cancelRollback()
+        yieldPlayback(previous.session, previous.context, positionSecs, ownerName, previous.durationSecs)
+        releaseHeldFallbackPlayback()
+        showNotice("Playing on ${ownerName ?: "another screen"} now")
+        syncPlayback()
+    }
+
+    /**
+     * Drops a play the TV will not start. If [replaced], the one it was to replace, is still on
+     * screen, that one gets the unit back. Once anything newer plays, the lease is no longer this
+     * reply's to give.
+     */
+    private fun dropPlay(response: JSONObject?, lease: PlaybackLease?, replaced: VelvetPlaybackController.Session?) {
+        val abandoned = response?.str("playback_id")
+            ?.takeIf { it.isNotBlank() && replaced != null && playback.session === replaced }
+        if (abandoned == null) {
+            lease?.release(brain::releasePlaybackLease)
+            return
+        }
+        val body = JSONObject()
+        lease?.release { sent -> body.put("lease_id", sent.getString("lease_id")) }
+        body.put("abandoned_playback_id", abandoned).put("device_id", profile.deviceId)
+        brain.releasePlaybackLease(body)
     }
 
     private fun observeAutoFallbackPosition(snap: VelvetPlaybackController.Snapshot) {
@@ -6300,17 +7133,13 @@ class MainActivity :
     }
 
     override fun canFallbackFromMediaError(): Boolean {
-        if (playPending || playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty()) {
+        if (playPending) return false
+        if (!rollback.armed &&
+            (playGeneration != autoPlayFallbackGen || autoPlayContext == null || autoPlayFallbacks.isEmpty())
+        ) {
             return false
         }
-        externalSubGeneration++
-        cancelActiveChapterProbe()
-        playbackQueueGeneration++
-        playbackOverlaySkipVisible = false
-        playbackOverlaySkipUndoKind = null
-        playbackOverlaySkipUndoSeq = 0
-        playbackOverlaySkipConsumedMask = 0
-        lastSkipOffer = null
+        leaveFailedItem()
         val snap = playback.snapshot()
         observeAutoFallbackPosition(snap)
         val sess = snap.session
@@ -6322,6 +7151,20 @@ class MainActivity :
             }
         }
         return true
+    }
+
+    /** Orphans per-item work for a source that failed while playback stays on screen. */
+    private fun leaveFailedItem() {
+        externalSubGeneration++
+        // The player stays in MEDIA while the next source resolves: end the polls here.
+        resetSubtitleSync()
+        cancelActiveChapterProbe()
+        playbackQueueGeneration++
+        playbackOverlaySkipVisible = false
+        playbackOverlaySkipUndoKind = null
+        playbackOverlaySkipUndoSeq = 0
+        playbackOverlaySkipConsumedMask = 0
+        lastSkipOffer = null
     }
 
     override fun onTrailerFinished() = endTrailer()
@@ -6360,6 +7203,334 @@ class MainActivity :
         brain.postPlaybackOutcome(body)
     }
 
+    // ---- Outage recovery (States A / B / C / D) -------------------------------------------
+
+    private fun startNetworkMonitoring() {
+        tvLanConnected = readTvLanConnected()
+        if (networkCallback != null) return
+        val cm = runCatching { getSystemService(ConnectivityManager::class.java) }.getOrNull() ?: return
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .build()
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                main.post { onTvLanChanged(true) }
+            }
+
+            override fun onLost(network: Network) {
+                main.post { onTvLanChanged(readTvLanConnected()) }
+            }
+        }
+        runCatching {
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        }
+    }
+
+    private fun stopNetworkMonitoring() {
+        val cb = networkCallback ?: return
+        networkCallback = null
+        runCatching {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+        }
+    }
+
+    private fun readTvLanConnected(): Boolean = runCatching {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return true
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+    }.getOrDefault(true)
+
+    private fun onTvLanChanged(connected: Boolean) {
+        val wasConnected = tvLanConnected
+        tvLanConnected = connected
+        if (!wasConnected && connected) {
+            brain.reconnectNow()
+            if (activeRecoveryHold?.cause == OutageCause.TV_OFFLINE) {
+                attemptRecoveryResume()
+            }
+        }
+    }
+
+    private fun clearRecoveryHold(hideNoticeIfShowing: Boolean = false) {
+        val hadHold = activeRecoveryHold != null
+        recoveryHoldGen++
+        activeRecoveryHold = null
+        main.removeCallbacks(recoveryRetryRunnable)
+        main.removeCallbacks(recoveryCapRunnable)
+        brain.setRecoveryHoldActive(false)
+        if (hideNoticeIfShowing && hadHold) hideNotice.run()
+    }
+
+    override fun onMediaNetworkError(info: VelvetPlaybackController.PlaybackFailureInfo): Boolean {
+        if (!owns(info.session) || playPending) return false
+        val reauthKey = info.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: info.session.url
+        val canReauthBrainUrl = OutageRecovery.shouldReauthorizeBrainUrl(
+            httpStatus = info.httpStatus,
+            isBrainOrigin = info.isBrainOrigin,
+            hasCandidate = activeCandidate != null && info.session.context != null,
+            // On trial, or just restored, one failure is enough.
+            alreadyRetried = rollback.active || recoveryReauthSessionKey == reauthKey,
+        )
+        // An immediate HTTP error (e.g. 404/403) before any video frame ever rendered is a
+        // dead/missing source unless Brain explicitly tagged it `brain_no_internet` (State C)
+        // or Brain restarted between ticket minting and first frame (1-shot re-mint).
+        if (!info.videoVisible && info.httpStatus != null &&
+            info.velvetFault != "brain_no_internet" && !canReauthBrainUrl
+        ) {
+            return false
+        }
+        if (!playback.holdMediaForRecovery()) return false
+        rollback.suspend()
+        val gen = ++recoveryHoldGen
+        val lanUp = tvLanConnected || info.httpStatus != null
+        val tentative = when {
+            !lanUp -> OutageCause.TV_OFFLINE
+            info.velvetFault == "brain_no_internet" && info.session.streamRoute != "local" -> OutageCause.BRAIN_NO_INTERNET
+            else -> OutageCause.BRAIN_UNREACHABLE
+        }
+        val hold = RecoveryHoldState(
+            generation = gen,
+            session = info.session,
+            candidate = activeCandidate,
+            startedAtMs = SystemClock.elapsedRealtime(),
+            cause = tentative,
+            errorCode = info.errorCode,
+            errorCodeName = info.errorCodeName,
+            describedError = info.describedError,
+            httpStatus = info.httpStatus,
+            isBrainOrigin = info.isBrainOrigin,
+            initialBrainUrl = brainUrl,
+        )
+        activeRecoveryHold = hold
+        brain.setRecoveryHoldActive(true)
+        main.removeCallbacks(recoveryCapRunnable)
+        main.postDelayed(recoveryCapRunnable, OutageRecovery.MAX_AUTO_RESUME_MS)
+
+        if (!lanUp) {
+            showNotice(OutageRecovery.holdNotice(OutageCause.TV_OFFLINE), persist = true)
+            scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            return true
+        }
+        brain.probeHealth(brainUrl, checkWan = true) { reply ->
+            if (gen != recoveryHoldGen || activeRecoveryHold !== hold) return@probeHealth
+            val cause = OutageRecovery.classify(
+                tvLanConnected = tvLanConnected || info.httpStatus != null,
+                healthReply = reply,
+                velvetFault = info.velvetFault,
+                streamRoute = info.session.streamRoute,
+            )
+            if (revertOnOutage(hold, cause)) return@probeHealth
+            if (cause == OutageCause.SOURCE_FAILED) {
+                if (!resumed || !playback.recoveryPlayWhenReady()) {
+                    // The hold stays up, paused. Play retries a source, unless there is a better
+                    // one to go back to.
+                    hold.sourceFailed = rollback.active
+                    showNotice("Paused — press Play to resume.", persist = true)
+                    return@probeHealth
+                }
+                if (canReauthBrainUrl) {
+                    recoveryReauthSessionKey = reauthKey
+                    hold.cause = OutageCause.BRAIN_UNREACHABLE
+                    showNotice("Reconnecting to Velvet Brain…", persist = true)
+                    attemptRecoveryResume()
+                    return@probeHealth
+                }
+                failHeldSource(hold)
+                return@probeHealth
+            }
+            hold.cause = cause
+            showNotice(OutageRecovery.holdNotice(cause), persist = true)
+            if (cause == OutageCause.BRAIN_UNREACHABLE) {
+                if (!brain.isVerified) brain.reconnectNow()
+                if (brainSource.mayDiscover) startBrainDiscovery()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            } else {
+                scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+            }
+        }
+        return true
+    }
+
+    private fun scheduleRecoveryRetry(delayMs: Long) {
+        main.removeCallbacks(recoveryRetryRunnable)
+        if (activeRecoveryHold != null) main.postDelayed(recoveryRetryRunnable, delayMs)
+    }
+
+    private fun onRecoveryAutoResumeExpired() {
+        val hold = activeRecoveryHold ?: return
+        hold.autoResumeExpired = true
+        main.removeCallbacks(recoveryRetryRunnable)
+        playback.setRecoveryPlayWhenReady(false)
+        val posSecs = playback.snapshot().positionSecs
+        showNotice(OutageRecovery.holdNotice(hold.cause, expiredAtSecs = posSecs), persist = true)
+    }
+
+    private fun runRecoveryTick() {
+        val hold = activeRecoveryHold ?: return
+        if (hold.autoResumeExpired || hold.resuming) return
+        if (SystemClock.elapsedRealtime() - hold.startedAtMs >= OutageRecovery.MAX_AUTO_RESUME_MS) {
+            onRecoveryAutoResumeExpired()
+            return
+        }
+        attemptRecoveryResume()
+    }
+
+    private fun attemptRecoveryResume() {
+        val hold = activeRecoveryHold ?: return
+        if (hold.resuming || hold.autoResumeExpired || !resumed || !playback.recoveryPlayWhenReady()) return
+        // A pick on its way decides what plays next. If it fails, the hold is still here.
+        if (playPending) return scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+        if (hold.sourceFailed) return failHeldSource(hold)
+        if (!tvLanConnected) {
+            hold.cause = OutageCause.TV_OFFLINE
+            showNotice(OutageRecovery.holdNotice(OutageCause.TV_OFFLINE), persist = true)
+            scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+            return
+        }
+        val gen = hold.generation
+        brain.probeHealth(brainUrl, checkWan = true) { reply ->
+            if (gen != recoveryHoldGen || activeRecoveryHold !== hold || hold.resuming ||
+                hold.autoResumeExpired || !resumed || !playback.recoveryPlayWhenReady()
+            ) {
+                return@probeHealth
+            }
+            if (playPending) {
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                return@probeHealth
+            }
+            if (reply == null) {
+                hold.cause = OutageCause.BRAIN_UNREACHABLE
+                showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_UNREACHABLE), persist = true)
+                brain.reconnectNow()
+                if (brainSource.mayDiscover) startBrainDiscovery()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                return@probeHealth
+            }
+            val onlineRoute = hold.session.streamRoute == "brain_online" || hold.session.streamRoute == "direct_online"
+            if (reply.wan == "offline" && onlineRoute) {
+                if (revertOnOutage(hold, OutageCause.BRAIN_NO_INTERNET)) return@probeHealth
+                hold.cause = OutageCause.BRAIN_NO_INTERNET
+                showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_NO_INTERNET), persist = true)
+                scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+                return@probeHealth
+            }
+            if (!brain.isVerified) {
+                brain.reconnectNow()
+                scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                return@probeHealth
+            }
+            val brainUrlChanged = brainUrl != hold.initialBrainUrl
+            val cand = hold.candidate
+            val ctx = hold.session.context
+            val hasCandidate = cand != null && ctx != null
+            val needsFresh = OutageRecovery.needsFreshPlay(
+                hasCandidate = hasCandidate,
+                httpStatus = hold.httpStatus,
+                isBrainOrigin = hold.isBrainOrigin,
+                brainUrlChanged = brainUrlChanged,
+            )
+            if (!needsFresh || cand == null || ctx == null) {
+                clearRecoveryHold(hideNoticeIfShowing = true)
+                if (playback.resumeHeldMedia()) rollback.resume(SystemClock.elapsedRealtime())
+                return@probeHealth
+            }
+            hold.resuming = true
+            val startSecs = playback.snapshot().positionSecs
+            brain.playStream(
+                StreamPayloads.playRequest(
+                    candidate = cand,
+                    context = ctx,
+                    deviceId = profile.deviceId,
+                    startSecs = startSecs,
+                    expectedPlaybackId = hold.session.brainPlaybackId,
+                    switchSeq = ++switchSeq,
+                ),
+            ) { result ->
+                val playResponse = result.getOrNull()
+                val newLease = PlaybackLease.fromResponse(playResponse)
+                if (gen != recoveryHoldGen || activeRecoveryHold !== hold) {
+                    dropPlay(playResponse, newLease, hold.session)
+                    return@playStream
+                }
+                hold.resuming = false
+                if (!resumed || playPending || hold.autoResumeExpired || !playback.recoveryPlayWhenReady() ||
+                    !owns(hold.session)
+                ) {
+                    dropPlay(playResponse, newLease, hold.session)
+                    if (playPending) scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                    return@playStream
+                }
+                val newUrl = playResponse?.let(StreamPayloads::playableUrl)
+                if (newUrl != null) {
+                    val headers = CreditsPin.headers(playResponse, newUrl)
+                        ?: hold.session.supplierHeaders?.takeIf { newUrl == hold.session.url }
+                    val newSession = hold.session.copy(
+                        url = newUrl,
+                        releaseFilename = StreamPayloads.releaseFilename(cand, playResponse) ?: hold.session.releaseFilename,
+                        brainPlaybackId = playResponse.str("playback_id") ?: hold.session.brainPlaybackId,
+                        lease = newLease ?: hold.session.lease,
+                        streamRoute = StreamPayloads.streamRoute(playResponse),
+                    ).apply {
+                        viewer = brain.viewer
+                        protectedSkipOffsetSecs = hold.session.protectedSkipOffsetSecs
+                        supplierHeaders = headers
+                    }
+                    if (playback.replaceHeldMedia(newSession, startSecs, playWhenReady = true)) {
+                        val oldReauthKey = hold.session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: hold.session.url
+                        val newReauthKey = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: newSession.url
+                        recoveryReauthSessionKey = OutageRecovery.carryReauthKey(
+                            recoveryReauthSessionKey, oldReauthKey, newReauthKey,
+                        )
+                        if (autoFallbackSession === hold.session) autoFallbackSession = newSession
+                        val oldLease = hold.session.lease
+                        if (oldLease != null && newLease != null && oldLease.id != newLease.id) {
+                            oldLease.release(brain::releasePlaybackLease)
+                        }
+                        clearRecoveryHold(hideNoticeIfShowing = true)
+                        if (rollbackSession === hold.session) {
+                            rollbackSession = newSession
+                            rollback.resume(SystemClock.elapsedRealtime())
+                        }
+                        playbackSessionId = newSession.brainPlaybackId?.takeIf { it.isNotBlank() } ?: playbackSessionId
+                    } else {
+                        failHeldSource(hold, playResponse)
+                    }
+                    return@playStream
+                }
+                if (playResponse != null) return@playStream failHeldSource(hold, playResponse)
+                val err = result.exceptionOrNull()
+                val brainErr = err as? BrainHttpFailure
+                when {
+                    brainErr?.isSuperseded == true -> {
+                        cancelRollback()
+                        clearRecoveryHold()
+                        yieldPlayback(hold.session, ctx, null, brainErr.ownerName, playback.snapshot().durationSecs)
+                        playback.stop()
+                        showNotice("Playing on ${brainErr.ownerName ?: "another screen"} now")
+                    }
+                    brainErr?.isBrainNoInternet == true -> {
+                        if (revertOnOutage(hold, OutageCause.BRAIN_NO_INTERNET)) return@playStream
+                        hold.cause = OutageCause.BRAIN_NO_INTERNET
+                        showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_NO_INTERNET), persist = true)
+                        scheduleRecoveryRetry(RECOVERY_RETRY_WAN_MS)
+                    }
+                    brainErr == null -> {
+                        hold.cause = OutageCause.BRAIN_UNREACHABLE
+                        showNotice(OutageRecovery.holdNotice(OutageCause.BRAIN_UNREACHABLE), persist = true)
+                        scheduleRecoveryRetry(RECOVERY_RETRY_LAN_MS)
+                    }
+                    else -> failHeldSource(hold)
+                }
+            }
+        }
+    }
+
     override fun onPlaybackError(mode: VelvetPlaybackController.Mode, message: String) {
         onPlaybackError(mode, message, playback.session, 0)
     }
@@ -6375,7 +7546,8 @@ class MainActivity :
             endTrailer()
             if (!lastTrailerMuted) showNotice("Trailer unavailable")
         }
-        if (mode == VelvetPlaybackController.Mode.MEDIA) {
+        // A revert waits for the failed source's release, so it sends that one itself.
+        if (mode == VelvetPlaybackController.Mode.MEDIA && !rollback.armed) {
             (failedSession ?: playback.session)?.lease?.release(brain::releasePlaybackLease)
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA && !playPending) {
@@ -6393,6 +7565,13 @@ class MainActivity :
                     result = outcomeResult,
                     errorCode = message,
                 )
+            }
+            // 1xxx and 2xxx are about reaching the file; from 3xxx on it arrived and can't be played.
+            val reason = if (errorCode < 3000) SourceRollback.Reason.START else SourceRollback.Reason.DECODE
+            when (rollback.fail(reason)) {
+                SourceRollback.Effect.REVERT -> return revertToPrevious(failedSession ?: playback.session)
+                SourceRollback.Effect.FAILED -> return revertFailed()
+                else -> Unit
             }
             if (tryNextAutoFallback(playGeneration)) return
             finishPendingPlay()
@@ -6473,6 +7652,7 @@ class MainActivity :
         val snapshot = playback.snapshot()
         if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA || snapshot.session != session) return
         if (yielded.isYielded(yieldKey(session))) return
+        cancelRollback()
         yieldPlayback(session, context, null, ack.ownerName, snapshot.durationSecs)
         if (!snapshot.paused) playback.pause()
         showNotice("Playing on ${ack.ownerName ?: "another screen"} now")
@@ -6680,14 +7860,14 @@ class MainActivity :
         if (snapshot.mode == VelvetPlaybackController.Mode.IDLE &&
             !playPending &&
             pendingPreparedAttach == null &&
-            pendingAudioRouteRefresh &&
+            pendingProfileRefresh &&
             started &&
             !recreating
         ) {
-            pendingAudioRouteRefresh = false
+            pendingProfileRefresh = false
             // Debounce rather than probing immediately on the same tick as restoreDisplayMode()
             // so a 24p -> 60p HDMI resync settles first.
-            scheduleAudioRouteRefresh()
+            scheduleProfileRefresh()
         }
 
         if (media && !snapshot.paused) {
@@ -6909,9 +8089,18 @@ class MainActivity :
         private const val RESCAN_MIN_MS = 15_000L
         private const val RESCAN_MAX_MS = 120_000L
         private const val PREPARE_PLAY_TTL_MS = 90_000L
+
+        /** How often discovery is read again while an addon's catalogs are still loading. */
+        private const val ADDON_WARM_RETRIES = 3
+        private const val ADDON_WARM_RETRY_MS = 2_500L
         private const val FOCUS_PREFETCH_COOLDOWN_MS = 30_000L
         private const val FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES = 64
         private const val BOOKMARK_PROTECT_SECS = 120.0
+        private const val RECOVERY_RETRY_LAN_MS = 2_000L
+        private const val RECOVERY_RETRY_WAN_MS = 5_000L
+
+        /** How long going back waits for the Brain to confirm the failed source's release. */
+        private const val REVERT_RELEASE_WAIT_MS = 2_000L
         private const val BLOCKED_SOURCE = "That source points to a blocked address"
     }
 }

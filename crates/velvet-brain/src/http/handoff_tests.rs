@@ -432,6 +432,270 @@ async fn an_older_tv_build_still_saves_progress_under_its_own_lease() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// One `/streams/play` of the test movie by `device`, with extra fences.
+async fn tv_play(client: &reqwest::Client, base: &str, extra: Value) -> (StatusCode, Value) {
+    let mut body = json!({
+        "media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    post(client, format!("{base}/api/v1/streams/play"), body).await
+}
+
+async fn held_by(state: &BrainState) -> velvet_db::Playhead {
+    let key = velvet_db::PlayheadKey::for_media("household", MOVIE, None, None);
+    state.db.playhead(&key).await.unwrap().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_strict_play_never_retires_a_newer_play_on_the_same_tv() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let id = |reply: &Value| reply["playback_id"].as_str().unwrap().to_string();
+    let (_, a) = tv_play(&client, &base, json!({})).await;
+    let strict =
+        |of: &str| json!({"expected_playback_id": of, "strict_expected_playback_id": true});
+    let (status, b) = tv_play(&client, &base, strict(&id(&a))).await;
+    assert_eq!(status, StatusCode::OK, "{b}");
+    let (_, c) = tv_play(&client, &base, json!({})).await;
+
+    // B's rollback arrives after pick C on the same TV: refused before anything resolves.
+    let (status, refused) = tv_play(&client, &base, strict(&id(&b))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "SUPERSEDED");
+    assert_eq!(held_by(&state).await.playback_id, id(&c));
+    // The same fence without `strict` keeps its outage-recovery meaning: same TV, so it plays.
+    let (status, lenient) = tv_play(&client, &base, json!({"expected_playback_id": id(&b)})).await;
+    assert_eq!(status, StatusCode::OK, "{lenient}");
+
+    // A rollback that passed the first check still loses to C inside the transaction.
+    let caller = crate::playhead::principal(
+        &state,
+        None,
+        &HeaderMap::new(),
+        Some("127.0.0.1".parse().unwrap()),
+    );
+    let raced = crate::playhead::after_play(
+        &state,
+        &caller,
+        crate::playhead::PlayStarted {
+            media_id: Some(MOVIE),
+            season: None,
+            episode: None,
+            claimed_device: Some("tv-lr"),
+            attempt_id: None,
+            source: None,
+            expected_playback_id: Some(&id(&b)),
+            strict_expected: true,
+            switch_seq: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        raced,
+        Err(crate::playhead::AfterPlayError::Superseded { .. })
+    ));
+    assert_eq!(held_by(&state).await.playback_id, id(&lenient));
+
+    // Another TV naming the right id does not own the lease either.
+    let mut other = strict(&id(&lenient));
+    other["device_id"] = json!("tv-den");
+    let (status, _) = tv_play(&client, &base, other).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A plays. C is picked and cancelled, D is picked and starts, and only then does the Brain
+/// finish resolving C. D keeps the unit, its lease and its reports.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_cancelled_switch_never_retires_the_one_picked_after_it() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let id = |reply: &Value| reply["playback_id"].as_str().unwrap().to_string();
+    let a = id(&tv_play(&client, &base, json!({})).await.1);
+    let switch = |seq: u64| json!({"expected_playback_id": a, "strict_expected_playback_id": true, "switch_seq": seq});
+    // The reply to the first switch is lost: A plays on and the next pick simply follows it.
+    let (status, lost) = tv_play(&client, &base, switch(1)).await;
+    assert_eq!(status, StatusCode::OK, "{lost}");
+    let (status, d) = tv_play(&client, &base, switch(3)).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "never a 409 against this TV itself: {d}"
+    );
+    let (status, refused) = tv_play(&client, &base, switch(2)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+
+    // C had already passed the first check when D arrived: the transaction refuses it too.
+    let caller = crate::playhead::principal(
+        &state,
+        None,
+        &HeaderMap::new(),
+        Some("127.0.0.1".parse().unwrap()),
+    );
+    let raced = crate::playhead::after_play(
+        &state,
+        &caller,
+        crate::playhead::PlayStarted {
+            media_id: Some(MOVIE),
+            season: None,
+            episode: None,
+            claimed_device: Some("tv-lr"),
+            attempt_id: None,
+            source: None,
+            expected_playback_id: Some(&a),
+            strict_expected: true,
+            switch_seq: Some(2),
+        },
+    )
+    .await;
+    assert!(matches!(
+        raced,
+        Err(crate::playhead::AfterPlayError::Superseded { .. })
+    ));
+    let held = held_by(&state).await;
+    assert_eq!(held.playback_id, id(&d));
+    assert_eq!(held.prev_playback_id.as_deref(), Some(a.as_str()));
+    let (_, ack) = post(
+        &client,
+        format!("{base}/api/v1/progress"),
+        progress(
+            610.0,
+            json!({"playback_id": id(&d), "event_seq": 1, "device_id": "tv-lr"}),
+        ),
+    )
+    .await;
+    assert_eq!(ack["applied"], true);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_switches_leave_the_playing_source_its_lease_and_its_reports() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let (_, play) = tv_play(&client, &base, json!({})).await;
+    let a = play["playback_id"].as_str().unwrap().to_string();
+    let beat = |id: &str, seq: i64| {
+        let body = progress(
+            600.0 + seq as f64,
+            json!({"playback_id": id, "event_seq": seq, "device_id": "tv-lr"}),
+        );
+        post(&client, format!("{base}/api/v1/progress"), body)
+    };
+    assert_eq!(beat(&a, 5).await.1["applied"], true);
+    let strict = json!({"expected_playback_id": a, "strict_expected_playback_id": true});
+    for seq in [6, 8] {
+        let (status, switch) = tv_play(&client, &base, strict.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{switch}");
+        let b = switch["playback_id"].as_str().unwrap();
+        let late = beat(&a, seq).await.1;
+        assert_eq!(
+            (&late["applied"], &late["reason"]),
+            (&json!(false), &json!("stale"))
+        );
+        assert!(held_by(&state).await.receipt_at.is_none());
+        // The replaced play is no longer read for its soundtrack, unless it is given back.
+        let sampled = |id: &str| state.watch.speech.authorized(id);
+        assert!(!sampled(&a) && sampled(b));
+        // Another TV cannot drop it; this one can, with no reservation to release.
+        for (device, holder) in [("tv-den", b), ("tv-lr", a.as_str())] {
+            let released = client
+                .post(format!("{base}/api/v1/streams/release"))
+                .json(&json!({"abandoned_playback_id": b, "device_id": device}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(released.status(), StatusCode::NO_CONTENT);
+            assert_eq!(held_by(&state).await.playback_id, holder);
+            assert_eq!((sampled(&a), sampled(b)), (holder == a, holder == b));
+        }
+        assert_eq!(
+            beat(&a, seq).await.1["applied"],
+            true,
+            "A reports as before"
+        );
+    }
+    assert_eq!(held_by(&state).await.last_event_seq, Some(8));
+
+    // Once the replacement reports, A's late report is superseded and nothing goes back.
+    let (_, switch) = tv_play(&client, &base, strict).await;
+    let b = switch["playback_id"].as_str().unwrap();
+    assert_eq!(beat(b, 9).await.1["applied"], true);
+    assert_eq!(beat(&a, 10).await.1["reason"], "superseded");
+    let empty = client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({"abandoned_playback_id": b, "device_id": "tv-lr"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty.status(), StatusCode::NO_CONTENT);
+    assert_eq!(held_by(&state).await.playback_id, b);
+
+    // So is one that arrives after another screen took the unit from an unstarted switch.
+    let (_, pending) = tv_play(&client, &base, json!({})).await;
+    assert_ne!(pending["playback_id"], *b);
+    tv_play(&client, &base, json!({"device_id": "tv-den"})).await;
+    assert_eq!(beat(b, 11).await.1["reason"], "superseded");
+    let status = client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_second_of_two_switches_gives_the_screen_back_to_what_plays() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let id = |reply: &Value| reply["playback_id"].as_str().unwrap().to_string();
+    let a = id(&tv_play(&client, &base, json!({})).await.1);
+    // The answer to the first switch never reaches the TV, so the second is made from A too.
+    let switch = |seq: u64| json!({"expected_playback_id": a, "strict_expected_playback_id": true, "switch_seq": seq});
+    let b = id(&tv_play(&client, &base, switch(1)).await.1);
+    let c = id(&tv_play(&client, &base, switch(2)).await.1);
+    let sampled = || [&a, &b, &c].map(|id| state.watch.speech.authorized(id));
+    assert_eq!(sampled(), [false, false, true]);
+    let released = client
+        .post(format!("{base}/api/v1/streams/release"))
+        .json(&json!({"abandoned_playback_id": c, "device_id": "tv-lr"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(released.status(), StatusCode::NO_CONTENT);
+    assert_eq!(held_by(&state).await.playback_id, a);
+    assert_eq!(sampled(), [true, false, false]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn late_progress_for_one_title_never_revives_it_under_another() {
+    let (_dir, state) = crate::season::radar::tests::brain().await;
+    let _lr = tv(&state, "tv-lr", "Living Room");
+    let a = lan_play(&state, "tv-lr", "movie:603").await;
+    let b = lan_play(&state, "tv-lr", "movie:604").await;
+    let sampled = || [&a, &b].map(|id| state.watch.speech.authorized(id));
+    let beat = async |id: &str, media: &str, seq: i64| {
+        let body =
+            json!({"media_id": media, "playback_id": id, "event_seq": seq, "device_id": "tv-lr"});
+        lan_progress(&state, body).await
+    };
+    assert_eq!(sampled(), [false, true]);
+    // It still owns that title, so the position is saved. The screen shows something else.
+    assert_eq!(beat(&a, "movie:603", 1).await["applied"], true);
+    assert_eq!(sampled(), [false, true]);
+    assert_eq!(beat(&b, "movie:604", 2).await["applied"], true);
+    assert_eq!(sampled(), [false, true]);
+}
+
 async fn lan_play(state: &Arc<BrainState>, device: &str, media: &str) -> String {
     let caller = crate::playhead::principal(
         state,
@@ -449,6 +713,9 @@ async fn lan_play(state: &Arc<BrainState>, device: &str, media: &str) -> String 
             claimed_device: Some(device),
             attempt_id: None,
             source: None,
+            expected_playback_id: None,
+            strict_expected: false,
+            switch_seq: None,
         },
     )
     .await
@@ -3453,6 +3720,51 @@ async fn a_named_viewers_playhead_moved_never_reaches_the_households_tvs() {
         den_id.as_str(),
         "the Den's lease is the one replaced"
     );
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The Living Room started a film by its IMDb id. Once the TMDb id is known the Den takes the
+/// lease by that, and the Living Room is told under the id it is playing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_displaced_tv_is_told_under_the_id_it_plays() {
+    const IMDB: &str = "movie:tt0133093";
+    let (base, state, dir) = server().await;
+    state.db.link_imdb_titles(true);
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let _den = tv(&state, "tv-den", "Den");
+    let play = async |media: &str, device: &str| {
+        let body = json!({"media_id": media, "direct_url": "https://cdn.example/m.mkv", "device_id": device});
+        let (status, played) = post(&client, format!("{base}/api/v1/streams/play"), body).await;
+        assert_eq!(status, StatusCode::OK, "{played}");
+        played["playback_id"].as_str().unwrap().to_string()
+    };
+    let lr_id = play(IMDB, "tv-lr").await;
+    let playing = NowPlayingState {
+        media_id: IMDB.into(),
+        ..now_playing(4330.0, Some(&lr_id), false)
+    };
+    report(&state, &lr, "tv-lr", Some(playing), "player");
+    let imdb = velvet_db::imdb::ImdbKind::Movie;
+    let known = state.db.remember_imdb_title(imdb, "tt0133093", 603);
+    known.await.unwrap();
+
+    let den_id = play(MOVIE, "tv-den").await;
+    let moved = moved_to(&mut lr.rx, &den_id).await;
+    assert_eq!(moved["prev_playback_id"], lr_id.as_str());
+    assert_eq!(moved["media_id"], IMDB);
+
+    // A screen that is on another title by now says nothing about this one.
+    play(IMDB, "tv-lr").await;
+    let elsewhere = NowPlayingState {
+        media_id: "movie:8".into(),
+        ..now_playing(5.0, None, false)
+    };
+    report(&state, &lr, "tv-lr", Some(elsewhere), "player");
+    let den_id = play(MOVIE, "tv-den").await;
+    let moved = moved_to(&mut lr.rx, &den_id).await;
+    assert_eq!(moved["media_id"], MOVIE);
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

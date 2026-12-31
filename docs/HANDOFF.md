@@ -25,7 +25,8 @@ which `playback_id`.
   its session id. `now_playing.playback_id` therefore names the exact source a phone can catch.
 - **Acquiring the lease** happens on every play, and on a catch at the phone's first frame. The
   `epoch` only goes up when the owner changes. Each change of hands sends `playhead_moved` with
-  `media_id`, `season`, `episode`, `position_secs`, `owner_name`, `playback_id`, `epoch`,
+  `media_id` (as the displaced TV spells it, when the title goes by an IMDb and a TMDb id),
+  `season`, `episode`, `position_secs`, `owner_name`, `playback_id`, `epoch`,
   `prev_playback_id` (the lease it replaced), `viewer_id` and, when the owner is a TV,
   `owner_device`. The household's playhead goes to every screen. A named viewer's never reaches
   the household's TVs: it goes only to the TVs whose lease it was or is now, and only while they
@@ -61,6 +62,29 @@ which `playback_id`.
   - History import (`/api/v1/progress/batch`) skips any unit whose household lease has a newer
     receipt. The check runs inside the import's own write transaction and matches legacy
     `media_id` aliases (`tv:`, `series:`) to their canonical title.
+- **A source switch is fenced to what it replaces.** A TV that picks another source mid-title, or
+  goes back because that source failed, sends `POST /api/v1/streams/play` with
+  `expected_playback_id` and `strict_expected_playback_id: true`. The Brain swaps the lease only
+  while that exact id still holds the unit on that same TV, checked before resolving and again
+  inside the lease's transaction. Otherwise the reply is `409 {"code":"SUPERSEDED"}`, so a slow
+  switch never retires a newer pick or a throw. Without the flag, `expected_playback_id` keeps its
+  outage-recovery meaning: any lease this TV holds will do.
+- **Switches keep the order they were picked in.** Each switch, recovery and rollback also sends
+  `switch_seq`, a number that rises with every one the TV asks for. While the lease is still an
+  unreported switch or recovery from the same `expected_playback_id` on that TV, a switch or rollback
+  with a higher `switch_seq` replaces it, so a lost reply or a cancelled pick never blocks the next
+  one. An equal or lower `switch_seq` is refused with the same `409`, so a slow cancelled pick never
+  retires the one made after it. A lease minted without a `switch_seq` (a fresh play, a phone's cast)
+  is never replaced this way: that needs the exact lease. Brain keeps the order in memory.
+- **A switch dropped before it starts gives the unit back.** The new lease is minted while the old
+  source still plays. If the TV then drops it, `POST /api/v1/streams/release` takes
+  `abandoned_playback_id` (with `device_id` on an open LAN; `lease_id` may be omitted). While
+  that lease is current, on that TV and unreported, the play it replaced becomes current again with
+  its `event_seq` floor. Until the new source reports, the old one's progress is answered `stale`,
+  not `superseded`, so the TV keeps playing. If the new source has not reported within 60 seconds,
+  the old one's next report takes the unit back and is saved, so a lost reply or an older TV that
+  never releases its switch cannot stop progress for good. A report with `playback_stopped` never
+  does, nor one under a play that belonged to another screen.
 - **Undo** restores the TV's lease with its `event_seq` floor, so a late report from before the
   catch still can't land.
 - **A screen that loses the lease pauses.** The phone pauses on a `superseded` reply or on a

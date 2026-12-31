@@ -23,7 +23,7 @@ error format.
 | Binary | `~/.local/bin/velvet-brain` (+ `velvet` symlink) | `/usr/local/bin/velvet-brain` (+ `velvet`) |
 | Config | `~/.config/velvet/velvet.toml` | `./config/velvet.toml` → `/config/velvet.toml` |
 | Secrets | `~/.config/velvet/secrets.toml` (`0600`) | `./config/secrets.toml` → `/config/secrets.toml` (`0600`) |
-| Data (Turso DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
+| Data (SQLite 3 DB, artwork cache) | `~/.local/share/velvet/data` | `./data` → `/data` |
 | Local admin token | `<data_dir>/admin.token` (`0600`, new on every start) | `/data/admin.token` (`0600`) |
 | MCP HTTP token | `<data_dir>/mcp.token` (`0600`, optional, for `mcp --http`) | `/data/mcp.token` (`0600`) |
 | First-run setup link | `<data_dir>/first-run-setup.url` (`0600`, until setup completes) | `/data/first-run-setup.url` |
@@ -43,16 +43,35 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `velvet-plugins.tar.gz` | The three core catalog and metadata components on their own |
 | `velvet-tv.apk` | Android TV / Fire TV client, `armeabi-v7a` + `arm64-v8a` |
 | `velvet-webos.ipk` | LG webOS TV client |
+| `velvet-tizen-unsigned.wgt` | Samsung Tizen TV client (beta). Unsigned: it installs only after the owner signs it for their TV |
 | `THIRD_PARTY_NOTICES.md` | Third-party attributions and licenses |
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
 Each Unix tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
 `velvet.example.toml`, `README.md`, `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (`velvet-proto` + `wit/`),
-`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
+`THIRD_PARTY_NOTICES.md`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
 contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notices (with no symlink).
 
 Container image: `ghcr.io/getvelvet/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).
+
+### Manual setup & optional provider plugins
+
+If you prefer manual steps over the interactive `velvet-brain setup` wizard:
+
+```bash
+cfg=~/.config/velvet/velvet.toml                                          # default on Windows: %APPDATA%\Velvet\velvet.toml
+velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + private secrets.toml
+velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
+velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config "$cfg"
+velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS, Task Scheduler on Windows
+```
+
+To add the optional MIT-licensed Wasm scraper and debrid plugins from [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) after setup:
+
+```bash
+velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz
+```
 
 ---
 
@@ -100,7 +119,7 @@ config. Set `VELVET_BRAIN_URL` to that brain’s URL. Ambient admin, setup and b
 | `VELVET_RELEASE_BASE` | `update` | Optional flat public HTTPS mirror base URL for release assets (`<base>/<asset>` and `<base>/SHA256SUMS.txt`; requires `--version TAG`) |
 
 Addons defined through `VELVET_ADDON_*` are read-only over HTTP and never written to `secrets.toml`.
-Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-remove) or `setup-url`) for
+Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-import--addon-remove) or `setup-url`) for
 addon URLs anyway: environment values are visible to anyone who can read the systemd unit file or run
 `docker inspect`.
 
@@ -246,7 +265,7 @@ JSON lists the affected files, verified `sha256`, `verification` mode, and `relo
 includes live metadata under `loaded` when diagnostics are reachable.
 
 Run the command as the Brain user. In Docker, run `docker compose exec velvet velvet plugin install SOURCE`
-with an HTTPS URL or a path inside the container. The default plugin directory is `/data/plugins`, persisted via the `./data` mount. On container startup core plugins auto-refresh from `/usr/share/velvet/plugins`; companion installs survive container replacement. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-remove).
+with an HTTPS URL or a path inside the container. The default plugin directory is `/data/plugins`, persisted via the `./data` mount. On container startup core plugins auto-refresh from `/usr/share/velvet/plugins`; companion installs survive container replacement. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-import--addon-remove).
 
 ### `config get` / `config set`
 
@@ -273,7 +292,7 @@ whole effective config. Useful keys:
 | `scrapers.builtin` | `true` (bundled Torrentio/Comet/Torz). `false` scrapes only custom Stremio addons. Restart the brain to apply. |
 
 Use absolute paths. The brain doesn't expand `~`. Credentials are not config keys: use `auth` or
-`setup-url`. Neither are addon URLs: use [`addon add`](#addon-list--addon-add--addon-remove) or
+`setup-url`. Neither are addon URLs: use [`addon add`](#addon-list--addon-add--addon-import--addon-remove) or
 `setup-url`.
 
 ### `auth`
@@ -327,11 +346,12 @@ automatically on the brain host) or `VELVET_ADMIN_TOKEN` / an enrolled Remote `V
 against a remote brain. Unlike reading `/api/v1/pairing`, `pair-url` never prints the persistent
 6-digit manual code.
 
-### `addon list` / `addon add` / `addon remove`
+### `addon list` / `addon add` / `addon import` / `addon remove`
 
 ```text
 velvet-brain addon list [--probe] [--config PATH] [--json]
 velvet-brain addon add <ID> [--name NAME] [--allow-private-network] [--allow-p2p-engine] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
+velvet-brain addon import aiomanager [--url URL] [--allow-private-network] [--dry-run] [--include-disabled] [--timeout-ms N] [--no-validate] [--config PATH] [--json]
 velvet-brain addon remove <ID> [--config PATH] [--json]
 ```
 
@@ -355,6 +375,7 @@ user. For Docker, that's `docker compose exec velvet velvet addon …`.
 - `--allow-p2p-engine` opts into the addon's own torrent engine. Only the host can grant this,
   and it makes the addon read-only over HTTP. For Usenet, leave it off and keep the torrent
   engine disabled on the AIOStreams server. See the [setup guide](for-users/AIOSTREAMS.md).
+- `import aiomanager` pulls a one-time snapshot from an AIOManager Hydra endpoint (`GET /hydra/addons`), skips meta-only, catalog-only and duplicate entries (add a catalog-only addon with `addon add`), validates manifests concurrently (unless `--no-validate`), and saves compatible stream/subtitle addons atomically in one `secrets.toml` write without storing the AIOManager API key. The API key is read only from stdin (hidden prompt on a TTY, never argv). `--dry-run` prints the display-safe preview without modifying `secrets.toml`. With `--allow-private-network`, public addons still save without the LAN flag so they stay editable from the phone remote; only addons that target plain `http` or private hosts are marked host-managed.
 - `remove` deletes the addon's entry from `secrets.toml`.
 
 After writing the file, the CLI asks the running local brain to reload (`POST /api/v1/admin/reload`).
@@ -442,15 +463,19 @@ velvet-brain tv sideload <HOST> [--apk PATH] [--brain-url URL] [--json]
 velvet-brain tv profile <DEVICE_ID> --audio-output <optical_spdif|hdmi_earc|stereo_pcm> [--max-bitrate-mbps N] [--name NAME] [--brain URL] [--config PATH] [--json]
 ```
 
+The APK supports Android 7.1+ and Fire OS 6+ (`minSdk 25`) with OpenGL ES 3.0+.
+Hardware tests cover Android 9+ and Fire OS 7+. The community validated the Fire OS 6 Stick
+(`AFTMM`). Full hardware testing is still pending for that model.
+
 `discover` scans the LAN for Android TV / Fire TV devices and lists their host, model, and whether ADB
 is reachable. `sideload` connects over ADB (`HOST` or `HOST:5555`), installs or upgrades the APK, and
 launches Velvet. The first connection needs the user to accept the "Allow debugging" prompt on the TV.
 Requires `adb` on the host running the command.
 
 With `--brain-url`, `sideload` provisions the brain address before launching the app, through the TV
-app's ADB-only provisioning receiver. That works on release builds on every supported Android level,
-API 28 through 34+, Fire TV included. If the TV doesn't accept the URL, it fails with
-`provision_failed`; the APK stays installed. To do the same by hand:
+app's ADB-only provisioning receiver. This works on all supported release builds, including Fire TV.
+If the TV rejects the URL, `sideload` returns `provision_failed` and leaves the APK installed.
+To set the address by hand, run
 
 ```bash
 adb shell am broadcast -n tv.getvelvet/.ProvisioningReceiver -a tv.getvelvet.ACTION_PROVISION \
@@ -471,6 +496,12 @@ ignore launch-intent extras (`am start … --es brain_url`); those work only on 
 
 ```text
 bash scripts/sideload-webos.sh --ipk velvet-webos.ipk --tv <tv-ip> [--key PATH]
+```
+
+**Samsung Tizen TV (Beta, 2020 and newer).** The TV accepts only packages signed with a Samsung certificate that lists its own device ID, so the user has to create one first in Samsung's Certificate Manager; an agent cannot do that step for them. With the certificate profile, Developer Mode, and the release asset `velvet-tizen-unsigned.wgt` in place, run this from a Velvet checkout ([full guide](../client-tv/tizen/README.md)):
+
+```text
+bash scripts/sideload-tizen.sh --wgt velvet-tizen-unsigned.wgt --profile <certificate-profile> --tv <tv-ip>
 ```
 
 ### `import`
@@ -740,8 +771,10 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/auth/{provider}/start` | `POST` | Agent sends `{}` or `{ client_id }` → `DeviceAuthStartResponse` |
 | `/api/v1/setup/auth/{provider}/poll` | `POST` | `DeviceAuthPollRequest { session_id }` → `DeviceAuthPollResponse { status, retry_after_secs }` |
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
-| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
+| `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, catalogs?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
+| `/api/v1/setup/addons/aiomanager/preview` | `POST` | `SetupAioManagerPreviewRequest { url, api_key }` → `SetupAioManagerPreviewResponse { import_id, expires_in_secs, source_origin, total_remote, truncated, configured_addons, max_addons, remaining_slots, items }` |
+| `/api/v1/setup/addons/aiomanager/import` | `POST` | `SetupAioManagerImportRequest { import_id, keys, validate?, persist? }` → `SetupAioManagerImportResponse { imported_count, skipped_count, failed_count, persisted, results, addons }` |
 | `/api/v1/setup/local-libraries` | `GET` | → `{ libraries: SetupLocalLibraryView[], config_writable, os }` (setup-token scope, `no-store`) |
 | `/api/v1/setup/local-libraries/test` | `POST` | `{ path, id?, removable?, sentinel? }` → `LocalLibraryDiagnostic` (rate-limited, zero config writes) |
 | `/api/v1/setup/local-libraries` | `POST` | `{ id?, name, path, kind, enabled?, removable?, sentinel? }` → `201 { library, needs_setup, setup_completed }` |
@@ -761,7 +794,7 @@ user where to get the key.
 
 ### Custom addon endpoints
 
-The three `/api/v1/setup/addons*` routes back the addon section of `/remote#setup`. They use the
+The `/api/v1/setup/addons*` routes back the addon section of `/remote#setup`. They use the
 setup-token scope from the table above, with no first-run exception. The addon `url` is a secret, just
 like a slot value: agents never send one. Listing addons, validating one by `id`, and removing one the
 user asked to remove don't involve the URL.
@@ -779,18 +812,23 @@ user asked to remove don't involve the URL.
   "timeout_ms": 5000,
   "playback_links": true,              // optional hint for setup readiness
   "status": "unchecked",               // same values as slots[].status
-  "problem": "…"                       // optional; fixed text, never the URL
+  "problem": "…",                      // optional; fixed text, never the URL
+  "catalogs": [                        // optional; catalog shelves and whether Lists shows them
+    { "key": "movie:top", "name": "Top", "section": "movies", "enabled": true }
+  ]
 }
 ```
 
 `POST /api/v1/setup/addons`:
 
-- **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "validate"?: true, "persist"?: true }`.
+- **Create or update:** `{ "name"?, "id"?, "url"?, "timeout_ms"?, "catalogs"?, "validate"?: true, "persist"?: true }`.
   With an explicit `id`, that addon is updated (or created); `url` is optional for an existing id and
   the stored URL is kept. Without `id`, the request only ever creates: the id is a slug of `name` (or
   of the manifest's name), suffixed `-2`, `-3`, … when taken or reserved, so adding a second
   "AIOStreams" never replaces the first one's URL. A URL sent over HTTP is always public scope (https,
   public host). LAN addons are set up on the brain host only.
+- **Pick catalogs:** `{ "id": "aiostreams", "catalogs": ["movie:top"], "validate": false }` replaces the shelves shown
+  under Lists; `[]` shows none. Without `catalogs` the pick is kept, unless `url` changes to another addon.
 - **Remove:** `{ "id": "aiostreams", "clear": true }`.
 - `persist: false` keeps the change in memory (until the next restart or reload) instead of writing
   `secrets.toml`.
@@ -805,11 +843,25 @@ user asked to remove don't involve the URL.
   `secrets.toml` are clamped instead).
 
 `POST /api/v1/setup/addons/validate` takes `{ "id" }` for a configured addon or `{ "url" }` for a
-candidate. A manifest must advertise `stream` or `subtitles`. Only a stream addon gets a sample
+candidate. A manifest must advertise `stream`, `subtitles` or `catalog`. Only a stream addon gets a sample
 search. `sample_streams` is the result count. `sample_torrents` and `sample_links` count torrent
 hashes and usable video links. Optional counts explain other results, including `sample_nzb_only`,
 `sample_login`, `sample_base_url_mismatch`, `sample_no_size` and `sample_unreachable`. Surface
-`warning` even for a mixed sample. `manifest_name` can prefill the label.
+`warning` even for a mixed sample. `manifest_name` can prefill the label. When validating a
+configured non-host-managed addon by `id` finds `sample_links > 0`, the Brain upgrades its
+`playback_links` readiness flag to `true`.
+
+`POST /api/v1/setup/addons/aiomanager/preview` and `POST /api/v1/setup/addons/aiomanager/import`
+implement stateless one-click import from AIOManager's Hydra pull endpoint (`GET /hydra/addons`):
+
+- Preview enforces `NetworkScope::Public`, never follows redirects with `X-API-Key`, drops the API
+  key immediately after fetching, and returns display-safe items plus a 10-minute RAM-only
+  `import_id` (never returning `transportUrl` or upstream logos).
+- Import accepts `{ import_id, keys, validate?, persist? }`, validates selected manifests
+  concurrently without bulk stream scraping (sampling at most one stream addon when Velvet has no
+  playback source yet), and writes all passing addons in one atomic `secrets.toml` update.
+- Upstream key rejection returns `422 AIOMANAGER_KEY_REJECTED` (never Brain `401`); an expired
+  preview returns `410 ADDON_IMPORT_EXPIRED`.
 
 An addon link arrives as a candidate with an opaque `<addon>:play:<ticket>` id and no `info_hash`
 or `direct_url`. `POST /api/v1/streams/play` resolves that ticket only when the user wants playback.
@@ -827,6 +879,7 @@ healthy manifest into a failed probe.
 | --- | --- | --- |
 | 409 | `ADDON_NOT_READY` | Wait for preparation or pick a different source. |
 | 409 | `ADDON_P2P_REFUSED` | Choose a Usenet or debrid result. Leave the host's torrent policy alone. |
+| 409 | `SUPERSEDED` | Another screen took over playback during recovery; yield instead of retrying. |
 | 410 | `PLAYBACK_EXPIRED` | Resolve the title again. |
 | 429 | `ADDON_RATE_LIMITED`, `ADDON_RETRY_PAUSED` | Wait a few minutes. Avoid retry loops. |
 | 502 | `ADDON_ACCOUNT` | Have the user check their account in the addon. |
@@ -834,6 +887,7 @@ healthy manifest into a failed probe.
 | 502 | `ADDON_STREAM_UNSUPPORTED` | Choose a seekable video. Check for a proxy stripping byte ranges. |
 | 502 | `ADDON_SOURCE_GONE`, `ADDON_PLAYBACK_FAILED` | Choose a different source. |
 | 503 | `ADDON_PLAYBACK_BUSY` | Let another stream finish starting. |
+| 503 | `BRAIN_NO_INTERNET` | Brain lost external internet; keep local/LAN copies playable and wait for WAN recovery. |
 
 Addon error codes (same `ApiErrorBody` as [Errors](#errors); `error` is fixed text and never echoes the
 URL):
@@ -869,7 +923,7 @@ require `SetupToken` scope (admin token, minted setup token, or enrolled Remote 
   `io::Error` strings, filenames, entry counts, or canonical paths.
 - `POST /api/v1/setup/local-libraries`, `PATCH /api/v1/setup/local-libraries/{id}`, and
   `DELETE /api/v1/setup/local-libraries/{id}` mutate `[[local_libraries]]` atomically in `velvet.toml`
-  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update Turso in
+  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update SQLite in
   one transaction (rolling back `velvet.toml` on DB failure), hot-reload the live Brain snapshot, and
   rotate per-library playback leases so disabling/repointing/removing immediately revokes active tickets
   and streams.

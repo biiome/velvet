@@ -1347,6 +1347,8 @@ pub async fn fetch_lens_feed(
 /// the cour holding the newest legacy progress); with no AniList match this
 /// errors (`404`) and the TV falls back to the legacy TMDb series view.
 pub async fn resolve_media_to_work_id(state: &Arc<BrainState>, media_id: &str) -> Result<i64> {
+    let resolved = crate::imdb::resolve_media_id(state, media_id).await;
+    let media_id = resolved.as_deref().unwrap_or(media_id);
     if let Some(wid) = crate::parse_work_id(media_id) {
         if state.db.get_work(wid).await?.is_some() {
             return Ok(wid);

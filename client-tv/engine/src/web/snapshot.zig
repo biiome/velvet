@@ -367,7 +367,7 @@ fn brainStatusLabel(s: *const AppState) []const u8 {
 }
 
 fn writeChrome(s: *const AppState, w: anytype) !void {
-    const sections = types.Section.drawerSections(s.wrestling_enabled);
+    const sections = s.drawerSections();
     var clock_buf: [16]u8 = undefined;
     const clock_str = s.clock.formatNow(&clock_buf);
     try w.writeAll("{\"section_label\":");
@@ -402,7 +402,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     }
     if (s.household.available()) {
         var buf: [192]u8 = undefined;
-        try w.writeAll(",{\"id\":7,\"label\":");
+        try w.print(",{{\"id\":{d},\"profile\":true,\"label\":", .{types.Section.DRAWER_PROFILE_ID});
         try jstr(w, std.fmt.bufPrint(&buf, "Watching · {s}", .{s.household.activeName()}) catch "Profiles");
         try w.writeAll(",\"active\":false}");
     }
@@ -439,7 +439,13 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
         try jstr(w, s.topTabLabelAt(i));
         try w.writeByte('}');
     }
-    try w.writeAll("],\"strip_idx\":");
+    try w.writeAll("],\"library_sort\":");
+    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.wire() else null);
+    try w.writeAll(",\"library_sort_label\":");
+    try jopt(w, if (s.hasLibrarySortControl()) s.library_sort.label() else null);
+    try w.writeAll(",\"library_sort_focused\":");
+    try jbool(w, s.hasLibrarySortControl() and s.library_sort_focused and s.focus_zone == .top_tabs and !s.drawerOpen());
+    try w.writeAll(",\"strip_idx\":");
     const strip_idx = s.categoryIndex(s.tab);
     try w.print("{d},\"strip\":[", .{strip_idx});
     const cat_count = s.categoryCount(s.tab);
@@ -675,6 +681,13 @@ fn writePicker(s: *const AppState, w: anytype) !void {
     try jstr(w, s.source_picker.title_buf[0..s.source_picker.title_len]);
     try w.writeAll(",\"subtitle\":");
     try jstr(w, s.source_picker.subtitle_buf[0..s.source_picker.subtitle_len]);
+    if (s.source_picker.response) |*resp| {
+        var buf: [128]u8 = undefined;
+        if (resp.notice(&buf)) |notice| {
+            try w.writeAll(",\"notice\":");
+            try jstr(w, notice);
+        }
+    }
     try w.writeAll(",\"has_inline_cue\":");
     try jbool(w, has_cue);
     try w.writeAll(",\"start_fresh\":");
@@ -995,13 +1008,15 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
                             try w.writeAll("{\"kind\":\"track\",\"label\":");
                             try jstr(w, t.label);
                             try w.writeAll(",\"detail\":");
-                            try jstr(w, if (t.selected) "Active" else t.detail);
+                            try jstr(w, if (t.selected and t.detail.len == 0) "Active" else t.detail);
                             try w.writeAll(",\"active\":");
                             try jbool(w, t.selected);
                             try w.writeAll(",\"tucked\":false}");
                         },
                         .sync_timing => {
-                            try w.writeAll("{\"kind\":\"sync_timing\",\"label\":\"Subtitle timing\",\"detail\":");
+                            try w.writeAll("{\"kind\":\"sync_timing\",\"label\":");
+                            try jstr(w, if (s.playback.sync_timing_original) "Time to this file" else "Original timing");
+                            try w.writeAll(",\"detail\":");
                             try jstr(w, if (s.playback.sync_timing_original) "Original timing" else "Timed to this file");
                             try w.writeAll(",\"active\":false,\"tucked\":true}");
                         },
@@ -1243,7 +1258,7 @@ fn settingsRowTucked(row: types.SettingsRowId) bool {
 fn settingsRowKind(row: types.SettingsRowId) []const u8 {
     if (row.isChoice()) return "choice";
     if (row.isToggle()) return "toggle";
-    if (row == .device_codecs or row == .about_velvet) return "info";
+    if (row.isReadOnly()) return "info";
     return "action";
 }
 
@@ -1341,7 +1356,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "DISPLAY REFRESH";
             title = "Match frame rate";
             desc = "Uses a matching refresh rate during playback when your TV supports it.";
-            footer = "Handled natively by LG Real Cinema on webOS.";
+            footer = "Handled by the TV itself.";
         },
         .instant_trailer => {
             eyebrow = "TRAILERS";
@@ -1496,12 +1511,24 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "THIS TV";
             title = "Device & codecs";
             desc = "Hardware profile reported to your Velvet Brain for direct-play stream ranking.";
-            footer = "Probed live from LG webOS Luna services and Starfish codec support.";
+            footer = switch (s.web_platform) {
+                .tizen => "Probed live from Samsung TV services and AVPlay codec support.",
+                else => "Probed live from LG webOS Luna services and Starfish codec support.",
+            };
+        },
+        .service_status => {
+            eyebrow = "SYSTEM";
+            title = "Service status";
+            desc = s.service_status.summary;
+            footer = s.service_status.footer();
         },
         .about_velvet => {
             eyebrow = "THIS TV";
             title = "About Velvet";
-            desc = "Zero-transcode living-room cinema for LG webOS, driven by the shared Velvet Zig core.";
+            desc = switch (s.web_platform) {
+                .tizen => "Zero-transcode living-room cinema for Samsung TVs, driven by the shared Velvet Zig core.",
+                else => "Zero-transcode living-room cinema for LG webOS, driven by the shared Velvet Zig core.",
+            };
             footer = if (s.brain_update.notice() != null)
                 "A newer Velvet Brain release is available. Run `velvet-brain update` on the Brain host."
             else
@@ -1517,7 +1544,7 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             eyebrow = "MAINTENANCE";
             title = "Reset settings";
             desc = if (s.settings_reset_armed)
-                "Press OK a second time to restore default TV settings on this LG TV."
+                "Press OK a second time to restore default settings on this TV."
             else
                 "Restores audio, playback, subtitle, and appearance settings on this TV to defaults.";
             footer = if (s.settings_reset_armed)
@@ -1695,6 +1722,12 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
             try writeSettingSpec(w, &spec_first, "Audio route", s.effectiveAudioOutput().label(), false);
             try writeSettingSpec(w, &spec_first, "Device ID", s.runtime.deviceId(), false);
         },
+        .service_status => {
+            for (s.service_status.visible()) |service| {
+                var buf: [64]u8 = undefined;
+                try writeSettingSpec(w, &spec_first, service.name, service.detail(&buf), false);
+            }
+        },
         .about_velvet => {
             try writeSettingSpec(w, &spec_first, "TV Client", s.runtime.appVersion(), false);
             if (s.brain_update.current().len > 0) {
@@ -1816,6 +1849,10 @@ fn writeSettings(s: *const AppState, w: anytype) !void {
         if (settingsRowToggleState(s, row)) |on| try jbool(w, on) else try w.writeAll("null");
         try w.writeAll(",\"armed\":");
         try jbool(w, row == .reset_settings and s.settings_reset_armed);
+        if (row == .service_status and s.service_status.pip) {
+            try w.writeAll(",\"warning\":");
+            try jstr(w, if (s.service_status.critical) "expired" else "attention");
+        }
         try w.writeAll(",\"value\":");
         try jstr(w, settingsRowValue(s, row, &vbuf));
         try w.writeByte('}');
@@ -1867,6 +1904,7 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .blur_unwatched => "Blur unwatched episodes",
         .wrestling_section => "Wrestling",
         .device_codecs => "Device & codecs",
+        .service_status => "Service status",
         .about_velvet => "About Velvet",
         .clear_cache => "Clear local cache",
         .reset_settings => "Reset settings",
@@ -1912,6 +1950,7 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId, buf: *[48]u8) 
         .blur_unwatched => if (s.blur_unwatched_episodes) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
         .device_codecs => s.runtime.deviceModel(),
+        .service_status => s.service_status.summary,
         .about_velvet => if (s.brain_update.notice() != null)
             "Update available"
         else

@@ -1,6 +1,8 @@
 package tv.getvelvet
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +123,50 @@ class DeviceProfilesTest {
             displayModes = { listOf(DisplayResolution(3840, 2160)) },
         )
         assertEquals(AudioOutput.HDMI_EARC, overridden.audioOutput)
+
+        // Live display HDR probe overrides HDR10 and Dolby Vision without invoking MediaCodecList.
+        val hdr10Only = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = true, dolbyVision = false) },
+        )
+        assertTrue(hdr10Only.supportsHdr10)
+        assertFalse(hdr10Only.supportsDolbyVision)
+
+        val sdr = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(1920, 1080)) },
+            displayHdr = { DisplayHdrSupport(hdr10 = false, dolbyVision = false) },
+        )
+        assertFalse(sdr.supportsHdr10)
+        assertFalse(sdr.supportsDolbyVision)
+    }
+
+    @Test
+    fun dolbyVisionDecoderIsJudgedPerDevice() {
+        fun decodes(model: String, device: String) =
+            DeviceProfiles.hasDolbyVisionDecoder(model, device) { true }
+        assertTrue(decodes("Generic4K", "generic"))
+        assertTrue(decodes("SHIELD Android TV", "mdarcy"))
+        assertTrue(decodes("Chromecast", "sabrina"))
+        for ((model, device) in listOf(
+            "AFTMM" to "mantis", "SHIELD Android TV" to "foster", "SHIELD Android TV" to "darcy",
+        )) {
+            assertFalse(device, decodes(model, device))
+        }
+        assertFalse(DeviceProfiles.hasDolbyVisionDecoder("Generic4K", "generic") { false })
+    }
+
+    @Test
+    fun onlyAPolicyThatDiffersFromTheRegisteredBaseIsAnOverride() {
+        fun next(current: Boolean?, base: Boolean, effective: Boolean) =
+            DeviceProfiles.dolbyVisionOverride(current, base, effective)
+        for (base in listOf(true, false)) {
+            assertNull("echo of $base", next(null, base, base))
+            assertEquals(!base, next(null, base, !base))
+            assertNull("override lifted", next(!base, base, base))
+            assertEquals("base caught up with the override", base, next(base, base, base))
+        }
     }
 
     @Test
@@ -177,11 +223,11 @@ class DeviceProfilesTest {
     }
 
     @Test
-    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsLossless() {
+    fun opticalPreferenceRanksNativeCodecsAheadOfDownmixAndOmitsTrueHd() {
         val optical = AudioOutput.OPTICAL_SPDIF.preferredAudioMimeTypes
-        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/raw"), optical.take(3))
+        assertEquals(listOf("audio/ac3", "audio/vnd.dts", "audio/vnd.dts.hd", "audio/raw"), optical.take(4))
         assertTrue(optical.indexOf("audio/eac3") > optical.indexOf("audio/raw"))
-        assertTrue("audio/true-hd" !in optical && "audio/vnd.dts.hd" !in optical)
+        assertTrue("audio/true-hd" !in optical)
     }
 
     @Test
@@ -195,8 +241,6 @@ class DeviceProfilesTest {
                 ),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD, AudioPassthroughEncoding.PCM),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = true,
         )
         val routedHdmiDtsHd = AudioRouteCapabilities(
             routedSinks = listOf(
@@ -206,8 +250,6 @@ class DeviceProfilesTest {
                 ),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.DTS_HD, AudioPassthroughEncoding.AC3),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = true,
         )
         assertEquals(
             AudioOutput.HDMI_EARC,
@@ -227,30 +269,26 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Contradictory API 33+ case: routed sink EDID lists TrueHD, but direct profiles do NOT -> STEREO_PCM.
-        val sinkOnlyTrueHdNoDirect = AudioRouteCapabilities(
+        // EDID lists TrueHD but direct playback only confirms AC-3.
+        val sinkTrueHdDirectAc3 = AudioRouteCapabilities(
             routedSinks = listOf(
                 AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.PCM, AudioPassthroughEncoding.AC3),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = false,
         )
         assertEquals(
             AudioOutput.STEREO_PCM,
             DeviceProfiles.resolve(
                 "Chromecast", "sabrina", "id", unexpectedProbe,
-                audioCapabilities = { sinkOnlyTrueHdNoDirect },
+                audioCapabilities = { sinkTrueHdDirectAc3 },
                 displayModes = modes,
             ).audioOutput,
         )
 
-        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.6.1 -> STEREO_PCM.
+        // Platform ENCODING_DTS_HD_MA (29) alone is not supported by Media3 1.9.5 -> STEREO_PCM.
         val dtsHdMaOnly = AudioRouteCapabilities(
             routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
             directEncodings = setOf(AudioPassthroughEncoding.DTS_HD_MA),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = false,
         )
         assertEquals(
             AudioOutput.STEREO_PCM,
@@ -261,7 +299,7 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Plain stereo / AC3 / EAC3 / DD+ Atmos (JOC) / DTS / Dolby MAT HDMI stays STEREO_PCM.
+        // AC-3 and DTS only in EDID, direct support only for JOC and MAT.
         val lossyHdmi = AudioRouteCapabilities(
             routedSinks = listOf(
                 AudioSinkCapabilities(
@@ -277,7 +315,6 @@ class DeviceProfilesTest {
                 ),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.EAC3_JOC, AudioPassthroughEncoding.DOLBY_MAT),
-            hasDirectPlaybackProbe = true,
         )
         assertEquals(
             AudioOutput.STEREO_PCM,
@@ -288,7 +325,7 @@ class DeviceProfilesTest {
             ).audioOutput,
         )
 
-        // Routed HDMI_EARC advertising only PCM/AC3/EAC3 (e.g. stereo/DD+ eARC bar or TV set to PCM) stays STEREO_PCM.
+        // Lossy eARC stays stereo even when both AC-3 and DD+ are available.
         val earcLossyOnly = AudioRouteCapabilities(
             routedSinks = listOf(
                 AudioSinkCapabilities(
@@ -297,7 +334,6 @@ class DeviceProfilesTest {
                 ),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.PCM, AudioPassthroughEncoding.AC3, AudioPassthroughEncoding.EAC3),
-            hasDirectPlaybackProbe = true,
         )
         assertEquals(
             AudioOutput.STEREO_PCM,
@@ -314,8 +350,6 @@ class DeviceProfilesTest {
                 AudioSinkCapabilities(AudioSinkKind.HDMI_ARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = true,
         )
         assertEquals(
             AudioOutput.STEREO_PCM,
@@ -328,6 +362,100 @@ class DeviceProfilesTest {
     }
 
     @Test
+    fun shieldGenerationsUseLiveHdrAndAndroid11HdmiWithDummySpeaker() {
+        val hd = DisplayResolution(1920, 1080)
+        val uhd = DisplayResolution(3840, 2160)
+        val hdmi = AudioRouteCapabilities(
+            connectedSinks = listOf(
+                AudioSinkCapabilities(AudioSinkKind.HDMI),
+                AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER),
+            ),
+            directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD, AudioPassthroughEncoding.AC3),
+        )
+        for ((code, dv, budget) in listOf(
+            Triple("foster", false, 120),
+            Triple("darcy", false, 120),
+            Triple("sif", true, 65),
+            Triple("mdarcy", true, 120),
+        )) {
+            var codecProbes = 0
+            val profile = DeviceProfiles.resolve(
+                "SHIELD Android TV", code.uppercase(), "id", { codecProbes++; codecs },
+                audioCapabilities = { hdmi }, displayModes = { listOf(hd, uhd) },
+            )
+            assertEquals(1, codecProbes)
+            assertEquals(code, profile.model)
+            assertTrue(profile.name.startsWith("NVIDIA Shield TV"))
+            assertTrue(profile.supportsHevc && profile.supportsHdr10)
+            assertEquals(dv, profile.supportsDolbyVision)
+            assertEquals(false, profile.supportsAv1)
+            assertEquals(false, profile.hasHi10pHw)
+            assertDisplay(profile, 3840, 2160, budget)
+            assertEquals(AudioOutput.HDMI_EARC, profile.audioOutput)
+
+            val dts = setOf(AudioPassthroughEncoding.DTS)
+            val byDevice = DeviceProfiles.resolve(
+                "unknown", code.uppercase(), "id", { codecs },
+                audioCapabilities = {
+                    AudioRouteCapabilities(
+                        connectedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.OPTICAL_SPDIF, dts)),
+                        directEncodings = dts,
+                    )
+                },
+                displayModes = { listOf(hd) },
+            )
+            assertEquals(
+                profile.copy(
+                    maxWidth = 1920, maxHeight = 1080, maxBitrateMbps = 40, audioOutput = AudioOutput.OPTICAL_SPDIF,
+                ),
+                byDevice,
+            )
+
+            var probes = 0
+            val forced = DeviceProfiles.resolve(
+                "SHIELD Android TV", code, "id", { codecs }, audioOverride = "stereo_pcm",
+                audioCapabilities = {
+                    probes++
+                    hdmi
+                },
+            )
+            assertEquals(0, probes)
+            assertEquals(profile.copy(audioOutput = AudioOutput.STEREO_PCM), forced)
+        }
+    }
+
+    @Test
+    fun shieldRespectsSdrAndHdr10OnlyDisplays() {
+        for (device in listOf("foster", "darcy", "sif", "mdarcy", "unknown")) {
+            for (hdr10 in listOf(false, true)) {
+                val profile = DeviceProfiles.resolve(
+                    "SHIELD Android TV", device, "id", { codecs.copy(hdr10 = hdr10, dolbyVision = false) },
+                )
+                assertEquals(hdr10, profile.supportsHdr10)
+                assertEquals(false, profile.supportsDolbyVision)
+            }
+        }
+    }
+
+    @Test
+    fun unidentifiedShieldUsesTheCodecProbeForHdrOnly() {
+        for (dv in listOf(true, false)) {
+            val profile = DeviceProfiles.resolve(
+                "shield ANDROID tv", "unknown", "id",
+                probe = { CodecSupport(false, true, dv, false, hi10pHw = true) },
+            )
+            assertEquals(
+                VelvetDeviceProfile(
+                    "id", "NVIDIA Shield TV", "shield ANDROID tv", 3840, 2160,
+                    supportsHevc = true, supportsAv1 = false, supportsDolbyVision = dv,
+                    supportsHdr10 = false, audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = 65,
+                ),
+                profile,
+            )
+        }
+    }
+
+    @Test
     fun genericAndroidTvPromotesOnLosslessEarcAndFallsBackSafely() {
         val modes = { listOf(DisplayResolution(3840, 2160)) }
         val earc = AudioRouteCapabilities(
@@ -335,11 +463,9 @@ class DeviceProfilesTest {
                 AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)),
             ),
             directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
-            hasDirectPlaybackProbe = true,
-            directPlaybackLosslessConfirmed = true,
         )
         val promoted = DeviceProfiles.resolve(
-            "SHIELD Android TV", "mdarcy", "id", { codecs },
+            "Mystery", "box", "id", { codecs },
             audioCapabilities = { earc },
             displayModes = modes,
         )
@@ -347,21 +473,21 @@ class DeviceProfilesTest {
 
         // Empty, null, or throwing audio probe falls back safely to STEREO_PCM.
         val emptyProbe = DeviceProfiles.resolve(
-            "SHIELD Android TV", "mdarcy", "id", { codecs },
+            "Mystery", "box", "id", { codecs },
             audioCapabilities = { AudioRouteCapabilities() },
             displayModes = modes,
         )
         assertEquals(AudioOutput.STEREO_PCM, emptyProbe.audioOutput)
 
         val nullProbe = DeviceProfiles.resolve(
-            "SHIELD Android TV", "mdarcy", "id", { codecs },
+            "Mystery", "box", "id", { codecs },
             audioCapabilities = { null },
             displayModes = modes,
         )
         assertEquals(AudioOutput.STEREO_PCM, nullProbe.audioOutput)
 
         val throwingProbe = DeviceProfiles.resolve(
-            "SHIELD Android TV", "mdarcy", "id", { codecs },
+            "Mystery", "box", "id", { codecs },
             audioCapabilities = { throw RuntimeException("AudioManager binder died") },
             displayModes = modes,
         )
@@ -446,7 +572,34 @@ class DeviceProfilesTest {
     }
 
     @Test
-    fun autoAudioClassifierRejectsNonHdmiRoutesCompetingSinksAndUntrustedSurround() {
+    fun autoAudioDistinguishesConnectedOutputsFromActiveRoutes() {
+        val hdmi = AudioSinkCapabilities(AudioSinkKind.HDMI)
+        val other = AudioSinkCapabilities(AudioSinkKind.OTHER)
+        val mixed = listOf(hdmi, AudioSinkCapabilities(AudioSinkKind.HDMI_EARC))
+        val connected = AudioRouteCapabilities(
+            connectedSinks = listOf(hdmi, other),
+            directEncodings = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD),
+        )
+        assertEquals(AudioOutput.HDMI_EARC, DeviceProfiles.detectAutoAudioOutput(connected))
+        assertEquals(
+            AudioOutput.STEREO_PCM,
+            DeviceProfiles.detectAutoAudioOutput(connected.copy(routedSinks = listOf(other))),
+        )
+        assertEquals(
+            AudioOutput.STEREO_PCM,
+            DeviceProfiles.detectAutoAudioOutput(connected.copy(routedSinks = listOf(hdmi, other))),
+        )
+
+        val hdmiAndEarc = connected.copy(connectedSinks = mixed)
+        assertEquals(AudioOutput.STEREO_PCM, DeviceProfiles.detectAutoAudioOutput(hdmiAndEarc))
+        assertEquals(
+            AudioOutput.HDMI_EARC,
+            DeviceProfiles.detectAutoAudioOutput(hdmiAndEarc.copy(routedSinks = mixed)),
+        )
+    }
+
+    @Test
+    fun autoAudioClassifierRejectsCompetingSinksAndUntrustedSurround() {
         val trueHd = setOf(AudioPassthroughEncoding.DOLBY_TRUEHD)
         val hdmiWithTrueHd = AudioSinkCapabilities(AudioSinkKind.HDMI, trueHd)
         val earcWithTrueHd = AudioSinkCapabilities(AudioSinkKind.HDMI_EARC, trueHd)
@@ -459,8 +612,6 @@ class DeviceProfilesTest {
                     routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER)),
                     connectedSinks = listOf(earcWithTrueHd, AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER)),
                     directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
                 ),
             ),
         )
@@ -471,8 +622,6 @@ class DeviceProfilesTest {
                     routedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.BLUETOOTH)),
                     connectedSinks = listOf(hdmiWithTrueHd, AudioSinkCapabilities(AudioSinkKind.BLUETOOTH)),
                     directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
                 ),
             ),
         )
@@ -482,8 +631,6 @@ class DeviceProfilesTest {
                 AudioRouteCapabilities(
                     routedSinks = listOf(earcWithTrueHd, AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER)),
                     directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
                 ),
             ),
         )
@@ -494,51 +641,10 @@ class DeviceProfilesTest {
                     routedSinks = emptyList(),
                     connectedSinks = listOf(earcWithTrueHd),
                     directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
                 ),
             ),
         )
 
-        // API 29-32 (routedSinks == null, hasDirectPlaybackProbe == true):
-        // HDMI-only dongle requires directPlaybackLosslessConfirmed (raw sink/sticky encodings alone do NOT promote).
-        assertEquals(
-            AudioOutput.HDMI_EARC,
-            DeviceProfiles.detectAutoAudioOutput(
-                AudioRouteCapabilities(
-                    routedSinks = null,
-                    connectedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
-                ),
-            ),
-        )
-        assertEquals(
-            AudioOutput.STEREO_PCM,
-            DeviceProfiles.detectAutoAudioOutput(
-                AudioRouteCapabilities(
-                    routedSinks = null,
-                    connectedSinks = listOf(hdmiWithTrueHd),
-                    directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = false,
-                ),
-            ),
-        )
-
-        // API 28 (routedSinks == null, hasDirectPlaybackProbe == false):
-        // HDMI-only dongle promotes on Media3-confirmed directEncodings; raw sink encodings alone do NOT promote.
-        assertEquals(
-            AudioOutput.HDMI_EARC,
-            DeviceProfiles.detectAutoAudioOutput(
-                AudioRouteCapabilities(
-                    routedSinks = null,
-                    connectedSinks = listOf(AudioSinkCapabilities(AudioSinkKind.HDMI)),
-                    directEncodings = trueHd,
-                    hasDirectPlaybackProbe = false,
-                ),
-            ),
-        )
         assertEquals(
             AudioOutput.STEREO_PCM,
             DeviceProfiles.detectAutoAudioOutput(
@@ -546,17 +652,33 @@ class DeviceProfilesTest {
                     routedSinks = null,
                     connectedSinks = listOf(hdmiWithTrueHd),
                     directEncodings = emptySet(),
-                    hasDirectPlaybackProbe = false,
                 ),
             ),
         )
 
-        // Pre-33 competing sinks (including BUILTIN_SPEAKER and HDMI_ARC) always fail closed.
+        val direct = trueHd + AudioPassthroughEncoding.AC3
+        val speaker = AudioSinkCapabilities(AudioSinkKind.BUILTIN_SPEAKER)
+        val hdmiAndSpeaker = listOf(hdmiWithTrueHd, speaker)
+        assertEquals(
+            AudioOutput.STEREO_PCM,
+            DeviceProfiles.detectAutoAudioOutput(
+                AudioRouteCapabilities(routedSinks = hdmiAndSpeaker, directEncodings = direct),
+            ),
+        )
+        for (kind in listOf(AudioSinkKind.HDMI_EARC, AudioSinkKind.OPTICAL_SPDIF)) {
+            val panel = listOf(AudioSinkCapabilities(kind, direct), speaker)
+            assertEquals(
+                AudioOutput.STEREO_PCM,
+                DeviceProfiles.detectAutoAudioOutput(
+                    AudioRouteCapabilities(connectedSinks = panel, directEncodings = direct),
+                ),
+            )
+        }
+
         for (competing in listOf(
             AudioSinkKind.BLUETOOTH,
             AudioSinkKind.USB_OR_WIRED,
             AudioSinkKind.OPTICAL_SPDIF,
-            AudioSinkKind.BUILTIN_SPEAKER,
             AudioSinkKind.HDMI_ARC,
         )) {
             assertEquals(
@@ -565,10 +687,8 @@ class DeviceProfilesTest {
                 DeviceProfiles.detectAutoAudioOutput(
                     AudioRouteCapabilities(
                         routedSinks = null,
-                        connectedSinks = listOf(hdmiWithTrueHd, AudioSinkCapabilities(competing)),
-                        directEncodings = trueHd,
-                        hasDirectPlaybackProbe = true,
-                        directPlaybackLosslessConfirmed = true,
+                        connectedSinks = listOf(hdmiWithTrueHd, AudioSinkCapabilities(competing, direct)),
+                        directEncodings = direct,
                     ),
                 ),
             )
@@ -581,8 +701,6 @@ class DeviceProfilesTest {
                 AudioRouteCapabilities(
                     routedSinks = listOf(earcWithTrueHd),
                     directEncodings = trueHd,
-                    hasDirectPlaybackProbe = true,
-                    directPlaybackLosslessConfirmed = true,
                     surroundSettingUntrusted = true,
                 ),
             ),

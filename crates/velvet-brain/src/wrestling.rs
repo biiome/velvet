@@ -1028,7 +1028,11 @@ pub fn discovery_catalog() -> DiscoveryCatalog {
             ));
         }
     }
-    DiscoveryCatalog { categories }
+    DiscoveryCatalog {
+        categories,
+        library: None,
+        addon_catalogs_warming: false,
+    }
 }
 
 /// Feeds the wrestling section owns (`wrestling_*`, and the generic tab

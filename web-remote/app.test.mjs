@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { brotliDecompressSync } from "node:zlib";
 import vm from "node:vm";
 import { fileURLToPath } from "node:url";
 
@@ -69,6 +70,20 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
           const idx = el.parent.children.indexOf(el);
           if (idx >= 0) el.parent.children.splice(idx, 1);
           el.parent = null;
+        },
+        get nextElementSibling() {
+          if (!el.parent) return null;
+          const idx = el.parent.children.indexOf(el);
+          return idx >= 0 ? (el.parent.children[idx + 1] ?? null) : null;
+        },
+        after(...nodes) {
+          if (!el.parent) return;
+          const parent = el.parent;
+          for (const n of nodes) n.remove?.();
+          const idx = parent.children.indexOf(el);
+          if (idx < 0) return;
+          for (const n of nodes) n.parent = parent;
+          parent.children.splice(idx + 1, 0, ...nodes);
         },
         prepend(...nodes) {
           for (const n of nodes) n.parent = el;
@@ -2116,6 +2131,14 @@ const w3aJsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((
   }), delayMs);
 });
 const w3aSettle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits for an observable state instead of a guessed delay; the ceiling only bounds a real failure. */
+const w3aUntil = async (what, ready, ceilingMs = 10_000) => {
+  const deadline = performance.now() + ceilingMs;
+  while (!ready()) {
+    if (performance.now() > deadline) assert.fail(`timed out waiting for ${what}`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+};
 
 const VILLENEUVE = { role: "directed_by", kind: "person", id: "tmdb:person:137427", name: "Denis Villeneuve", titles: 6 };
 
@@ -2243,7 +2266,7 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   const remote = loadRemoteHelpers({ fetchImpl });
   const [conn, zimmer] = plain(remote.api.connectionChips([VILLENEUVE, { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 }]));
   remote.api.openConnection(conn, { strip: [conn, zimmer], origin: { title: "Dune: Part Two", mediaId: "movie:693134", kind: "movie", ids: null } });
-  await w3aSettle();
+  await w3aUntil("the canonical wall", () => remote.elementById("connection-summary").textContent === "3 films · 1 watched");
   assert.equal(calls[0], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by&local=1");
   assert.equal(calls[1], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by");
   const view = plain(remote.api.wallView);
@@ -2257,13 +2280,13 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   assert.equal(remote.elementById("connection-role").textContent, "From Dune: Part Two");
 });
 
-const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
+const villeneuveWall = ({ fullGate = null } = {}) => (url) => {
   const u = String(url);
   if (u.startsWith("/api/v1/connections/") && u.includes("local=1")) {
     return w3aJsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], summary: "1 film" });
   }
   if (u.startsWith("/api/v1/connections/")) {
-    return w3aJsonReply({
+    const reply = () => w3aJsonReply({
       ...VILLENEUVE,
       items: [
         { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
@@ -2271,25 +2294,29 @@ const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
         { id: "movie:335984", kind: "movie", title: "Blade Runner 2049" },
       ],
       summary: "3 films",
-    }, { delayMs: fullDelayMs });
+    });
+    return fullGate ? fullGate.then(reply) : reply();
   }
   if (u.endsWith("/connections")) return w3aJsonReply([VILLENEUVE]);
   return w3aJsonReply({ id: "movie:335984", kind: "movie", title: "Blade Runner 2049" });
 };
 
 test("the canonical reorder reuses painted tiles and keeps scroll and keyboard focus", async () => {
-  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullDelayMs: 60 }) });
+  // The full answer stays held until the local paint has been inspected.
+  const { promise: fullGate, resolve: releaseFull } = Promise.withResolvers();
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullGate }) });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await w3aSettle(30);
   const grid = remote.elementById("connection-grid");
+  await w3aUntil("the local paint", () => grid.children.length > 0);
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:329865"]);
   const arrival = grid.children[0];
   const arrivalButton = arrival.children[0];
   arrivalButton.focus();
   const body = remote.elementById("connection-sheet").querySelector(".sheet-body");
   body.scrollTop = 240;
-  await w3aSettle(100);
+  releaseFull();
+  await w3aUntil("the canonical reorder", () => grid.children.length > 1);
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:693134", "movie:329865", "movie:335984"]);
   assert.equal(grid.children[1], arrival, "the painted Arrival tile is moved, not rebuilt");
   assert.equal(body.scrollTop, 240);
@@ -2357,7 +2384,8 @@ test("a work connection can be 'more like' a title: similar_to and kind work loa
     dom: true,
     fetchImpl: (url) => {
       calls.push(String(url));
-      return w3aJsonReply({ items: [{ id: "movie:438631", kind: "movie", title: "Dune" }], summary: "1 film" });
+      const summary = String(url).includes("local=1") ? null : "1 film";
+      return w3aJsonReply({ items: [{ id: "movie:438631", kind: "movie", title: "Dune" }], summary });
     },
   });
   const similar = { role: "similar_to", kind: "work", id: "movie:693134", name: "Dune: Part Two", titles: 8 };
@@ -2366,7 +2394,7 @@ test("a work connection can be 'more like' a title: similar_to and kind work loa
   assert.equal(more.kind, "work");
   assert.equal(more.caption, "MORE LIKE");
   remote.api.openConnection(more, { strip: [villeneuve, more], origin: DUNE_ORIGIN });
-  await w3aSettle();
+  await w3aUntil("the full wall", () => remote.elementById("connection-summary").textContent === "1 film");
   assert.equal(calls[0], "/api/v1/connections/work/movie%3A693134?role=similar_to&local=1");
   assert.equal(remote.elementById("connection-heading").textContent, "More like Dune: Part Two");
   assert.equal(remote.elementById("connection-grid").getAttribute("aria-label"), "Titles similar to Dune: Part Two");
@@ -2382,16 +2410,17 @@ test("a Connection Sheet poster opens Title Detail, and its crew chip hops back 
   const remote = loadRemoteHelpers({ dom: true, fetchImpl: (url) => { calls.push(String(url)); return wallFetch(url); } });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await w3aSettle(40);
   const wallSheet = remote.elementById("connection-sheet");
   const titleSheet = remote.elementById("title-sheet");
   const grid = remote.elementById("connection-grid");
+  await w3aUntil("the canonical wall", () => grid.children.length === 3);
   const blade = grid.children.find((li) => li.dataset.id === "movie:335984");
   blade.children[0].dispatch("click");
   // Detail, not playback: the living room keeps playing.
   assert.equal(titleSheet.open, true);
   assert.equal(wallSheet.open, true);
-  await w3aSettle(40);
+  await w3aUntil("the title's crew chips", () => remote.elementById("title-connections").children.length > 0);
+  await settle();
   assert.ok(calls.includes("/api/v1/media/movie%3A335984"), calls.join("\n"));
   assert.ok(!(remote.socket?.sent ?? []).some((m) => /play/.test(m?.type ?? m?.cmd ?? "")));
   // Title → Connection: the wall beneath comes forward with the new node.
@@ -2415,6 +2444,18 @@ test("clearing search also clears its Entity Hops", async () => {
   remote.api.runSearch();
   assert.deepEqual(plain(remote.api.searchView).hops, []);
   assert.equal(remote.elementById("search-hops").hidden, true);
+});
+
+test("a list whose source is down says so; a Brain that cannot be reached keeps its own message", async () => {
+  let reply = () => w3aJsonReply({ error: "list source failed", code: "UPSTREAM_ERROR" }, { status: 502 });
+  const remote = loadRemoteHelpers({ fetchImpl: () => reply() });
+  await remote.api.loadFeed("trakt_watched_movies");
+  assert.equal(remote.elementById("browse-status").textContent, "This list isn’t available right now.");
+  assert.equal(remote.elementById("browse-retry").hidden, false);
+  // A proxy's bare 502 means the Brain itself did not answer.
+  reply = () => w3aJsonReply({}, { status: 502 });
+  await remote.api.loadFeed("trakt_watched_movies");
+  assert.equal(remote.elementById("browse-status").textContent, "Couldn’t reach your Velvet Brain for this shelf.");
 });
 
 test("a tight Ends Before budget with no fits shows the calm Tonight copy and Under 95", async () => {
@@ -3157,6 +3198,63 @@ function profileFixture(extra = {}, options = {}) {
   };
   return { ...harness, roster: list, setRoom, connect, node: remote.elementById };
 }
+
+test("Diagnostics bind the viewer and discard pending responses on a room switch", async () => {
+  const requests = [];
+  const { connect, remote, node, setRoom } = profileFixture({
+    "GET /api/v1/diagnostics": (_body, _calls, init) => new Promise(resolve => {
+      requests.push({ headers: init.headers, finish: () => resolve([200, { slots: [], devices: [] }]) });
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  assert.equal(requests.at(-1).headers["X-Velvet-Device"], TV.device_id);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], ALEX.id);
+  requests.at(-1).finish();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  remote.api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  const previous = requests.at(-1);
+  setRoom(null);
+  assert.equal(node("diag-copy").disabled, true);
+  previous.finish();
+  await settle();
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(requests.at(-1).headers["X-Velvet-Profile"], EVERYONE.id);
+});
+
+test("A same-viewer policy revision clears Diagnostics and rejects the old probe", async () => {
+  const requests = [];
+  const { connect, remote, node, roster } = profileFixture({
+    "GET /api/v1/diagnostics": () => new Promise(resolve => {
+      requests.push(() => resolve([200, { slots: [], devices: [] }]));
+    }),
+  });
+  await connect(ALEX_AUDIENCE);
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  requests[0]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+  node("diag-probe").dispatch("click");
+  await settle();
+  assert.equal(requests.length, 2);
+  roster.profiles = roster.profiles.map(p => p.id === ALEX.id ? { ...p, policy_rev: 1 } : p);
+  remote.socket.receive({ type: "profiles_changed" });
+  await settle();
+  assert.equal(requests.length, 3);
+  assert.equal(node("diag-content").children.length, 0);
+  assert.equal(node("diag-copy").disabled, true);
+  requests[1]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, true);
+  assert.equal(node("diag-content").children.length, 0);
+  requests[2]();
+  await settle();
+  assert.equal(node("diag-copy").disabled, false);
+});
 
 test("Profiles bind the startup Throw once to the first room and discard late results on the next switch", async () => {
   const requests = [];
@@ -4226,6 +4324,69 @@ test("Release Radar keeps a Newly Ready full season on that season when Up Next 
   node("title-play").dispatch("click");
   assert.equal(plays(remote)[0].season, 2);
   assert.equal(plays(remote)[0].episode, 1);
+});
+
+test("the track chips show the language only and read the full track aloud", async () => {
+  const { remote, connect, setRoom, node } = profileFixture();
+  const buttons = {};
+  for (const id of ["audio-track-value", "subtitle-track-value"]) {
+    const attrs = new Map();
+    buttons[id] = attrs;
+    node(id).closest = () => ({ getAttribute: (k) => attrs.get(k) ?? null, setAttribute: (k, v) => attrs.set(k, v), removeAttribute: (k) => attrs.delete(k) });
+  }
+  await connect(null, { ...PLAYING, audio_track: "Hindi · DD+ 5.1 Atmos", subtitle_track: "English · SDH" });
+  assert.equal(node("audio-track-value").textContent, "Hindi");
+  assert.equal(node("subtitle-track-value").textContent, "English");
+  assert.equal(buttons["audio-track-value"].get("aria-label"), "Next audio track. Now Hindi · DD+ 5.1 Atmos");
+  assert.equal(buttons["subtitle-track-value"].get("aria-label"), "Next subtitle track. Now English · SDH");
+  setRoom(null, { ...PLAYING, audio_track: "Japanese", subtitle_track: null });
+  assert.equal(node("audio-track-value").textContent, "Japanese");
+  assert.equal(node("subtitle-track-value").hidden, true);
+  assert.equal(buttons["subtitle-track-value"].get("aria-label"), "Next subtitle track");
+  assert.ok(remote);
+});
+
+test("without a length from the TV the progress bar claims no position, and recovers when the length arrives", async () => {
+  const { connect, setRoom, node } = profileFixture();
+  const playing = { ...PLAYING, position_secs: 612, paused: true };
+  await connect(null, { ...playing, duration_secs: 0 });
+  assert.equal(node("scrub").value, "0", "the dot is not pinned to the far end");
+  assert.equal(node("scrub").disabled, true);
+  assert.equal(node("scrub-ruler").dataset.length, "unknown");
+  assert.equal(node("time-position").textContent, "10:12", "elapsed time still shows");
+  assert.equal(node("scrub").getAttribute("aria-valuetext"), "10:12");
+  setRoom(null, { ...playing, duration_secs: 1470 });
+  assert.equal(node("scrub").value, "612");
+  assert.equal(node("scrub").disabled, false);
+  assert.equal(node("scrub-ruler").dataset.length, undefined);
+  assert.equal(node("scrub").getAttribute("aria-valuetext"), "10:12 of 24:30");
+});
+
+test("a title opens without scrolling the page: only the season row moves, and a tight Play label keeps the episode", async () => {
+  const { connect, node, remote } = profileFixture({
+    "GET /api/v1/series/1399": () => [200, { ...GOT_DETAIL, seasons: [...GOT_DETAIL.seasons, { season_number: 2, episode_count: 3 }] }],
+    "GET /api/v1/series/1399/season/2": () => [200, { episodes: [{ season: 2, episode: 1, title: "New season" }] }],
+  });
+  await connect();
+  const label = node("title-play-label");
+  label.clientWidth = 120;
+  Object.defineProperty(label, "scrollWidth", { configurable: true, get: () => label.textContent.length * 8 });
+  remote.api.openTitle(remote.api.titleFromItem(GOT));
+  await settle();
+  const row = node("season-pills");
+  row.scrollLeft = 0;
+  row.getBoundingClientRect = () => ({ left: 0, right: 200 });
+  let pageScrolls = 0;
+  row.children.forEach((pill, i) => {
+    pill.scrollIntoView = () => { pageScrolls += 1; };
+    pill.getBoundingClientRect = () => ({ left: i * 180, right: i * 180 + 90 });
+  });
+  row.children[1].dispatch("click");
+  await settle();
+  assert.equal(row.scrollLeft, 70);
+  assert.equal(pageScrolls, 0);
+  assert.match(label.textContent, /^Resume on TV · S1 E2$/);
+  assert.match(node("title-play").getAttribute("aria-label"), /^Resume on Living Room · S01 · E02/);
 });
 
 test("Newly Ready starts the followed season on the same first unwatched episode as the TV", async () => {
@@ -5948,7 +6109,7 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   assert.ok(!/#48101a|#7b1e2e|#8f88e8|#8b7cff|#06050c/i.test(css), "no retired iris or v1 oxblood regression in styles.css");
   assert.ok(html.includes("wordmark-svg"), "wordmark-svg present in index.html");
   assert.ok(html.includes('id="idle-browse"'), "idle-browse CTA present inside now-idle");
-  assert.ok(html.includes("fonts/plus-jakarta-sans-variable.woff2"), "Plus Jakarta Sans preloaded in index.html");
+  assert.ok(html.includes("fonts/plus-jakarta-sans-regular.woff2"), "Plus Jakarta Sans preloaded in index.html");
   assert.ok(!html.includes("newsreader-regular.woff2"), "retired Newsreader preload removed from index.html");
 
   // Emil motion discipline: zero filter: brightness(), consolidated reduced-motion, keyboard-never-animates.
@@ -6321,9 +6482,12 @@ test("parseWebVtt parses NOTE velvet headers, cue settings, and drops reversed s
 });
 
 test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle, and stream windowed cues without flicker", async () => {
+  let finishSync;
+  const sync = new Promise((resolve) => { finishSync = resolve; });
   const EMBEDDED_SUBS = [
     {
       id: 0,
+      sync_id: "embedded-clock",
       label: "English",
       lang: "en",
       vtt_url: "/api/v1/watch/s1/subs/0.vtt?c=cap&v=1",
@@ -6381,11 +6545,14 @@ test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle
       const origFetch = r.sandbox.fetch;
       r.sandbox.fetch = async (url, init) => {
         const s = String(url);
+        if (s.includes("/subtitles/sync?id=embedded-clock")) return sync;
         if (s.includes("/subs/0.vtt")) {
           vttFetches.push(s);
           const fromMatch = /[?&]from=([0-9.]+)/.exec(s);
           const from = fromMatch ? Number(fromMatch[1]) : 0;
-          const body = from >= 80
+          const body = s.includes("timing=embedded-clock")
+            ? "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n00:00:06.000 --> 00:00:08.000\nCorrected\n"
+            : from >= 80
             ? "WEBVTT\nNOTE velvet from=90.000 until=240.000 complete=1\n\n00:02:10.000 --> 00:02:12.000 line:6%\nLater sign\n"
             : "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n00:00:05.000 --> 00:00:07.000\nFirst line\n";
           return { ok: true, status: 200, text: async () => body };
@@ -6451,8 +6618,21 @@ test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle
   assert.equal(scriptTrack.cues[1].snapToLines, false);
   assert.equal(scriptTrack.cues[1].line, 6);
 
+  finishSync(jsonReply(200, { state: "timed", variant: "embedded-clock" }));
+  await settle();
+  assert.equal(scriptTrack.cues.length, 1);
+  assert.equal(scriptTrack.cues[0].text, "Corrected");
+  assert.match(vttFetches.at(-1), /v=1&timing=embedded-clock/);
+  const toggle = remote.elementById("watch-subs-list").children[2];
+  assert.equal(optionDetail(toggle), "Timed to this file");
+  toggle.dispatch("click", { stopPropagation() {} });
+  await settle();
+  assert.match(vttFetches.at(-1), /original=1/);
+  assert.equal(scriptTrack.cues[0].text, "First line");
+  assert.equal(createdTracks, 1);
+
   // Switching track swaps cues cleanly on ready while reusing the same single TextTrack.
-  rows[2].dispatch("click", { stopPropagation() {} });
+  remote.elementById("watch-subs-list").children[3].dispatch("click", { stopPropagation() {} });
   await settle();
   assert.equal(createdTracks, 1, "still only one TextTrack created");
   assert.equal(api.watchState.subId, 1);
@@ -10386,7 +10566,9 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
           plugins: [],
           slots: [
             { slot: "tmdb", label: "TMDb", role: "catalog", configured: true, status: "ok" },
-            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount },
+            { slot: "trakt", label: "Trakt", role: "catalog", configured: true, status: "ok", account: diagAccount,
+              runtime_health: { state: "rate_limited", retry_after_secs: 32 },
+              subscription: { plan: "VIP", days_remaining: 6, quota_used_pct: 73 } },
           ],
           devices: [],
           recent_resolves: [],
@@ -10455,6 +10637,7 @@ test("Trakt Setup card shows app credentials when missing, upgrades Client-ID-on
   await settle();
   const diagText = allText(remote.elementById("diag-content"));
   assert.match(diagText, /@cinephile/);
+  assert.match(diagText, /rate limited · Retry in 32s · VIP · 6 days left · 73% used/);
 
   // 5) Sign out sends session_only: true so Client ID stays saved, and Replace on Client-ID-only opens manual entry.
   const secretPosts = [];
@@ -10711,12 +10894,54 @@ test("Preferences parity: Hide watched filters Browse walls but keeps History/Sa
   assert.equal(api.hideWatched, false);
 });
 
+test("Mode bar keeps a thin 2px selection indicator at every viewport size", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rules = [...css.matchAll(/\.modebar::before\s*\{([^}]*)\}/g)].map(([, body]) => body);
+  assert.ok(rules.length > 0, "Mode bar selection indicator must exist");
+  assert.match(rules[0], /(?:^|;)\s*top:\s*0\s*;/);
+  assert.match(rules[0], /(?:^|;)\s*height:\s*2px\s*;/);
+  for (const body of rules.slice(1)) {
+    assert.doesNotMatch(body, /(?:^|;)\s*(?:top|bottom|inset[\w-]*|(?:min-)?(?:height|block-size)):/,
+      "Responsive styles must not move or stretch the selection indicator over the active tab");
+  }
+});
+
+test("Switching viewer resets personal rails and reloads Browse when the page has no ready rail", async () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const pageIds = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map(([, id]) => id));
+  assert.equal(pageIds.has("continue-rail"), true);
+  assert.equal(pageIds.has("ready-rail"), false);
+  let browseHits = 0;
+  const { connect, remote, node, setRoom } = profileFixture({
+    "GET /api/v1/discovery": () => {
+      browseHits++;
+      return [200, { categories: [] }];
+    },
+  });
+  await connect(ALEX_AUDIENCE);
+  node("mode-browse").dispatch("click");
+  await settle();
+  const before = browseHits;
+  node("continue-rail").hidden = false;
+  // The fixture invents any element asked for; answer like the real page instead.
+  remote.sandbox.document.getElementById = (id) => (pageIds.has(id) ? node(id) : null);
+  setRoom(null);
+  await settle();
+  assert.equal(node("continue-rail").hidden, true);
+  assert.equal(browseHits, before + 1, "the new viewer's Browse must load after the reset");
+});
+
 test("Interface Lineage sweep: one-felt discipline, edge-to-edge pad, precision seek ruler, tuning band, and expanding swatch book", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
 
-  // One-Felt Rule: Play/Pause and Modebar never wear dyed felt textures.
-  assert.doesNotMatch(css, /\.round-button\.primary\s*\{[^}]*--felt-wool-tile/s, "Play/Pause disc must stay Basalt + Champagne, never felt");
+  // Play/Pause wears the same dyed felt as the Velvet Pad (BRAND-LANGUAGE.md 6.4) and stays a true circle; the Modebar never does.
+  const felt = (selector) => css.match(new RegExp(`${selector}\\s*\\{[^}]*background-image:([^;]*);`, "s"))?.[1].replace(/\s+/g, " ").trim();
+  assert.match(felt("\\.velvet-pad"), /--felt-wool-tile.*--dye-sheen.*--dye-with.*--dye-against/);
+  assert.equal(felt("\\.round-button\\.primary"), felt("\\.velvet-pad"), "Play/Pause is cut from the same felt as the pad");
+  for (const [, body] of css.matchAll(/\.round-button\.primary \{([^}]*)\}/g)) {
+    assert.equal(/(?<!-)width: (\d+px)/.exec(body)?.[1], /(?<!-)height: (\d+px)/.exec(body)?.[1], "Play/Pause stays round");
+  }
   assert.doesNotMatch(css, /\.modebar::before\s*\{[^}]*--dye-against/s, "Modebar indicator must stay Quiet Champagne filament, never dyed felt");
 
   // Two-Axis Precision Seek Ruler, Radio Tuning Band, and Expanding Fabric Swatch Book markup hooks exist.
@@ -10968,4 +11193,1693 @@ test("reception ledger, opt-in community reviews, spoiler curtain, and series fo
   assert.equal(remote.api.receptionView().reviewsEnabled, false);
   assert.equal(node("title-reviews-fold").hidden, true);
   assert.equal(node("setup-reviews").getAttribute("aria-checked"), "false");
+});
+
+const ADDON_LISTS = {
+  id: "lists", name: "Lists", origin: "https://lists.example.com", status: "ok",
+  catalogs: [
+    { key: "movie:top", name: "Top Movies", section: "movies", enabled: true, url: "https://secret.example.com" },
+    { key: "series:mdblist:12", name: "Hot Series", section: "tv", enabled: false },
+    { key: "anime:cours", name: "", section: "anime", enabled: false },
+    { key: "movie:top", name: "Duplicate", section: "movies", enabled: true },
+    { key: "movie:../../x", name: "Bad key", section: "movies", enabled: true },
+    { key: "channel:live", name: "Unknown section", section: "channels", enabled: true },
+    null,
+  ],
+};
+const SETUP_READY = {
+  needs_setup: false, setup_token_required: false, setup_unlocked: true, scraper_plugin_installed: true,
+  slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+};
+
+test("addon catalogs render as checkboxes, save the full pick, and roll back when the brain refuses", async () => {
+  let refuse = null;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { builtin_scrapers: true, max_addons: 16, addons: [
+      ADDON_LISTS,
+      { ...ADDON_LISTS, id: "host", name: "Host lists", managed_on_host: true },
+      { id: "aio", name: "AIOStreams", status: "ok" },
+    ] }),
+    "POST /api/v1/setup/addons": (body) => {
+      if (refuse) return refuse;
+      const catalogs = ADDON_LISTS.catalogs.filter(Boolean).map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) }));
+      return jsonReply(200, { id: body.id, persisted: true, addon: { ...ADDON_LISTS, status: "unchecked", catalogs } });
+    },
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  const [lists, host, aio] = byClass(section, "addon-card");
+  for (const node of [section, lists, host, aio]) node.isConnected = true; // the stub DOM never sets it
+  const boxes = (card) => findAll(card, (node) => node.type === "checkbox");
+  const state = (card) => plain(boxes(card).map((b) => [b.dataset.action, b.checked, b.disabled]));
+
+  assert.deepEqual(state(lists), [
+    ["catalog:movie:top", true, false],
+    ["catalog:series:mdblist:12", false, false],
+    ["catalog:anime:cours", false, false],
+  ]);
+  const text = textOf(lists);
+  for (const shown of ["Catalogs on Lists", "1 of 3", "Top Movies", "Hot Series", "anime:cours"]) {
+    assert.ok(text.includes(shown), shown);
+  }
+  assert.deepEqual(plain(byClass(lists, "addon-catalogs-heading").map((h) => h.textContent)), ["Movies", "Series", "Anime"]);
+  assert.equal(byClass(byClass(lists, "addon-catalogs")[0], "slot-tag").length, 0, "headings instead of a pill per row");
+  assert.doesNotMatch(text, /secret\.example|Duplicate|Bad key|Unknown section/);
+  assert.ok(boxes(host).length === 3 && boxes(host).every((b) => b.disabled), "host-managed picks are read-only");
+  assert.equal(boxes(aio).length, 0);
+
+  // Tick a second one: it shows at once, the whole pick is sent, and nothing locks while it saves.
+  const tick = (index, on) => {
+    const box = boxes(lists)[index];
+    box.checked = on;
+    box.dispatch("change");
+  };
+  const savingRows = () => plain(byClass(lists, "profile-library-item").map((row) => row.dataset.saving));
+  tick(1, true);
+  assert.ok(boxes(lists).every((b) => !b.disabled));
+  assert.deepEqual(savingRows(), ["false", "true", "false"], "only the ticked row says it is saving");
+  assert.match(textOf(lists), /2 of 3/);
+  await settle();
+  assert.deepEqual(savingRows(), ["false", "false", "false"]);
+  const posts = () => calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").map((c) => c.body);
+  assert.deepEqual(plain(posts()), [{ id: "lists", catalogs: ["movie:top", "series:mdblist:12"], validate: false }]);
+  assert.deepEqual(state(lists).map((row) => row.slice(1)), [[true, false], [true, false], [false, false]]);
+  assert.match(textOf(lists), /2 of 3/);
+  assert.match(textOf(lists), /Connected|Verified|Ready|OK/i, "saving shelves does not reset the addon's own status");
+
+  // Untick all: an explicit empty list, not "no choice".
+  tick(0, false);
+  await settle();
+  tick(1, false);
+  await settle();
+  assert.deepEqual(plain(posts().at(-1).catalogs), []);
+  assert.match(textOf(lists), /0 of 3/);
+
+  // Refused: the box un-ticks, and why is said right under the heading and in a toast.
+  refuse = jsonReply(500, { code: "INTERNAL", error: "could not update addons" });
+  const note = byClass(lists, "addon-catalogs-error")[0];
+  const scrolls = [];
+  note.scrollIntoView = (options) => scrolls.push(options);
+  tick(2, true);
+  assert.deepEqual(state(lists)[2], ["catalog:anime:cours", true, false]);
+  await settle();
+  assert.deepEqual(state(lists)[2], ["catalog:anime:cours", false, false]);
+  assert.match(textOf(note), /could not update addons/);
+  assert.equal(note.children[0].getAttribute("role"), "alert");
+  assert.ok(byClass(lists, "addon-catalogs")[0].contains(note));
+  assert.deepEqual(plain(scrolls), [{ block: "nearest" }]);
+  assert.match(remote.elementById("toast-text").textContent, /could not update addons/);
+  // The next tick clears it.
+  refuse = null;
+  tick(2, true);
+  assert.equal(textOf(note), "");
+  await settle();
+  tick(2, false);
+  await settle();
+
+  // A lapsed setup session asks for the token instead of printing an error on the card.
+  refuse = jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" });
+  tick(2, true);
+  await settle();
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.doesNotMatch(textOf(section), /setup token required/);
+});
+
+/** An addon section with `addons`, and saves that wait until the test answers them. */
+async function catalogCards(addons, routes = {}) {
+  const saves = [];
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    "GET /api/v1/setup/addons": () => jsonReply(200, { addons }),
+    "POST /api/v1/setup/addons": (body) => new Promise((answer) => {
+      const addon = addons.find((a) => a.id === body.id);
+      saves.push({
+        picked: plain(body.catalogs),
+        ok: () => answer(jsonReply(200, {
+          id: body.id, addon: { ...addon, catalogs: addon.catalogs.map((c) => ({ ...c, enabled: body.catalogs.includes(c.key) })) },
+        })),
+        fail: (status = 500) => answer(jsonReply(status, { code: "INTERNAL", error: "disk is full" })),
+      });
+    }),
+    ...routes,
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
+  const cards = byClass(section, "addon-card");
+  for (const card of cards) card.isConnected = true;
+  const box = (key) => findAll(section, (node) => node.dataset?.action === `catalog:${key}`)[0];
+  const tick = (key, on) => {
+    const node = box(key);
+    node.focus();
+    node.checked = on;
+    node.dispatch("change");
+    return node;
+  };
+  const on = () => plain(findAll(section, (node) => node.type === "checkbox" && node.checked).map((node) => node.dataset.action.slice(8)));
+  return { api, remote, calls, section, cards, saves, box, tick, on };
+}
+const catalogsNamed = (count, enabled = []) => Array.from({ length: count }, (_, i) => ({
+  key: `movie:c${i}`, name: `Catalog ${i}`, section: ["movies", "tv", "anime"][i % 3], enabled: enabled.includes(i),
+}));
+
+test("rapid catalog ticks are kept, sent as one follow-up save, and never lose focus", async () => {
+  const { remote, saves, tick, on } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(4) }]);
+  const first = tick("movie:c0", true);
+  assert.equal(saves.length, 1);
+  assert.equal(remote.focused(), first);
+  tick("movie:c1", true);
+  tick("movie:c2", true);
+  tick("movie:c1", false);
+  const last = tick("movie:c3", true);
+  assert.equal(saves.length, 1, "further ticks wait for the save under way");
+  assert.deepEqual(on().sort(), ["movie:c0", "movie:c2", "movie:c3"]);
+
+  saves[0].ok();
+  await settle();
+  assert.deepEqual(saves.map((s) => s.picked), [["movie:c0"], ["movie:c0", "movie:c2", "movie:c3"]]);
+  assert.equal(on().length, 3, "the first answer does not undo the newer ticks");
+  assert.equal(remote.focused(), last);
+  saves[1].ok();
+  await settle();
+  assert.equal(on().length, 3);
+  assert.equal(saves.length, 2);
+  assert.equal(remote.focused(), last);
+
+  // Put back while the save is on its way: the final pick is what the brain hears last.
+  tick("movie:c0", false);
+  tick("movie:c0", true);
+  saves[2].ok();
+  await settle();
+  assert.deepEqual(saves[3].picked, ["movie:c0", "movie:c2", "movie:c3"]);
+  // The brain fell over: back to what it last confirmed, which is the pick without c0.
+  saves[3].fail();
+  await settle();
+  assert.equal(on().length, 2);
+  assert.match(remote.elementById("toast-text").textContent, /disk is full/);
+});
+
+test("an addon list read before a pick was saved cannot undo it", async () => {
+  const addons = [{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3) }];
+  const reads = [];
+  let hold = false;
+  const { api, saves, tick, on, calls } = await catalogCards(addons, {
+    "GET /api/v1/setup/addons": () => {
+      const old = jsonReply(200, structuredClone({ addons }));
+      return hold ? new Promise((answer) => reads.push(() => answer(old))) : old;
+    },
+  });
+  const listings = () => calls.filter((c) => c.method === "GET" && c.url === "/api/v1/setup/addons").length;
+  const commit = () => {
+    addons[0].catalogs = addons[0].catalogs.map((c) => ({ ...c, enabled: saves.at(-1).picked.includes(c.key) }));
+    saves.at(-1).ok();
+  };
+
+  // Asked for before the tick, answered after the save.
+  hold = true;
+  api.loadAddons();
+  tick("movie:c0", true);
+  commit();
+  await settle();
+  hold = false;
+  const before = listings();
+  reads.shift()();
+  await settle();
+  assert.deepEqual(on(), ["movie:c0"]);
+  assert.equal(listings(), before + 1, "a current list is read instead");
+
+  // Asked for and answered while the save is on its way.
+  tick("movie:c1", true);
+  api.loadAddons();
+  await settle();
+  assert.equal(on().length, 2);
+  commit();
+  await settle();
+  assert.equal(on().length, 2);
+});
+
+test("a long catalog list folds, opens in place and stays open while it is edited", async () => {
+  const { section, cards, saves, tick } = await catalogCards([
+    { id: "big", name: "Big", status: "ok", catalogs: catalogsNamed(12, [1, 4, 7]) },
+    { id: "all", name: "All on", status: "ok", catalogs: catalogsNamed(12, [...Array(12).keys()]) },
+    { id: "none", name: "None on", status: "ok", catalogs: catalogsNamed(7) },
+    { id: "small", name: "Small", status: "ok", catalogs: catalogsNamed(6) },
+  ]);
+  const shown = (card) => plain(byClass(card, "profile-library-item").filter((row) => !row.hidden).map((row) => row.children[1].textContent));
+  const headings = (card) => plain(byClass(card, "addon-catalogs-group").filter((g) => !g.hidden).map((g) => g.children[0].textContent));
+  const toggle = (card) => findAll(card, (node) => node.dataset?.action === "catalogs-toggle")[0];
+  const [big, all, none, small] = cards;
+  assert.deepEqual(shown(big), ["Catalog 1", "Catalog 4", "Catalog 7"], "the ones that are on");
+  assert.deepEqual(headings(big), ["Series"], "no heading without rows");
+  assert.equal(shown(all).length, 6);
+  assert.equal(shown(none).length, 3);
+  assert.equal(shown(small).length, 6);
+  assert.equal(toggle(small), undefined);
+  assert.equal(toggle(big).textContent, "Show all 12 catalogs");
+  assert.equal(toggle(big).getAttribute("aria-expanded"), "false");
+
+  // Folded, a catalog that is switched off stays where it is until the list is folded again.
+  tick("movie:c1", false);
+  assert.equal(shown(big).length, 3);
+  saves.at(-1).ok();
+  await settle();
+  assert.equal(shown(big).length, 3);
+
+  const button = toggle(big);
+  button.focus();
+  button.dispatch("click");
+  assert.equal(shown(big).length, 12);
+  assert.deepEqual(headings(big), ["Movies", "Series", "Anime"]);
+  assert.equal(toggle(big).textContent, "Show fewer");
+  assert.equal(toggle(big).getAttribute("aria-expanded"), "true");
+  tick("movie:c0", true);
+  assert.equal(shown(big).length, 12, "open while saving");
+  saves.at(-1).ok();
+  await settle();
+  assert.equal(shown(big).length, 12, "and after");
+  toggle(big).dispatch("click");
+  assert.deepEqual(shown(big), ["Catalog 0", "Catalog 4", "Catalog 7"]);
+  // Verify and Remove come right after the list.
+  assert.deepEqual(plain(findAll(big, (n) => ["verify", "remove"].includes(n.dataset?.action)).map((n) => textOf(n).trim())), ["Verify", "Remove"]);
+  assert.equal(byClass(section, "addon-catalog-name")[0].title, "Catalog 0");
+});
+
+test("checking an addon that lost its catalogs clears its picks", async () => {
+  let reply = { valid: true, status: "ok" };
+  const { section, on } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3, [0]) }], {
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, { id: "lists", ...reply }),
+  });
+  const verify = async () => {
+    findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+    await settle();
+  };
+  await verify();
+  assert.deepEqual(on(), ["movie:c0"], "a brain that says nothing about catalogs changes nothing");
+  reply = { valid: false, status: "unreachable", catalogs: [] };
+  await verify();
+  assert.deepEqual(on(), ["movie:c0"], "nor does a failed check");
+  reply = { valid: true, status: "ok", catalogs: [] };
+  await verify();
+  assert.equal(byClass(section, "addon-catalogs").length, 0);
+});
+
+test("a save that lands after a check does not bring back catalogs the addon dropped", async () => {
+  let catalogs = [];
+  const { section, saves, tick, box, on, calls } = await catalogCards([{ id: "lists", name: "Lists", status: "ok", catalogs: catalogsNamed(3, [0]) }], {
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, { id: "lists", valid: true, status: "ok", catalogs }),
+  });
+  const verify = async () => {
+    findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+    await settle();
+  };
+
+  // One catalog is left: the late answer still counts as the pick, but not as the list.
+  tick("movie:c1", true);
+  tick("movie:c2", true);
+  catalogs = catalogsNamed(2, [0]);
+  await verify();
+  assert.equal(box("movie:c2"), undefined);
+  saves[0].ok();
+  await settle();
+  assert.equal(box("movie:c2"), undefined);
+  assert.deepEqual(on().sort(), ["movie:c0", "movie:c1"]);
+  assert.equal(saves.length, 1, "a tick on a catalog that is gone is not sent");
+
+  // None are left, whether the save works out or not.
+  for (const finish of ["ok", "fail"]) {
+    catalogs = catalogsNamed(2, [0, 1]);
+    await verify();
+    tick("movie:c1", false);
+    catalogs = [];
+    await verify();
+    assert.equal(byClass(section, "addon-catalogs").length, 0);
+    saves.at(-1)[finish]();
+    await settle();
+    assert.equal(byClass(section, "addon-catalogs").length, 0, finish);
+  }
+  assert.equal(calls.filter((c) => c.method === "POST" && c.url === "/api/v1/setup/addons").length, 3);
+});
+
+test("switching off the open shelf brings the shelf that takes over into view", async () => {
+  const shelf = (id, label) => ({ id, label, section: "movies", group: "list" });
+  const GEMS = shelf("hidden_gems", "Hidden Gems");
+  const TOP = shelf("addoncat:lists:movie:top", "Lists: The Top Two Hundred and Fifty Movies of All Time");
+  const LAST = shelf("addoncat:lists:movie:last", "Last");
+  let categories = [GEMS, TOP, LAST];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      if (url === "/api/v1/discovery") return jsonReply(200, { categories });
+      return jsonReply(200, { items: [], rails: [], has_more: false, categories: [] });
+    },
+  });
+  const { api } = remote;
+  const row = remote.elementById("shelf-chips");
+  // 200px wide, every chip 100px, laid out from the current scroll position.
+  let scroll = 0;
+  Object.defineProperty(row, "scrollLeft", { get: () => scroll, set: (x) => { scroll = x; } });
+  row.getBoundingClientRect = () => ({ left: 0, width: 200 });
+  const place = row.replaceChildren;
+  row.replaceChildren = (...chips) => {
+    place(...chips);
+    chips.forEach((chip, i) => { chip.getBoundingClientRect = () => ({ left: i * 100 - scroll, width: 100 }); });
+  };
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists").dispatch("click");
+  const checked = () => row.children.find((c) => c.getAttribute("aria-checked") === "true");
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, -50, "centered (a browser clamps this to 0)");
+
+  const top = row.children[1];
+  assert.equal(top.title, TOP.label);
+  assert.equal(top.getAttribute("aria-label"), TOP.label);
+  row.children[2].dispatch("click");
+  await settle();
+  scroll = 170; // where the viewer left the row
+
+  // A shelf left of the open one goes away and comes back: the open one stays put on screen.
+  const left = () => checked().getBoundingClientRect().left;
+  assert.equal(left(), 30);
+  categories = [GEMS, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Last");
+  assert.equal(left(), 30);
+  assert.equal(scroll, 70);
+  categories = [GEMS, TOP, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(left(), 30);
+  assert.equal(scroll, 170);
+
+  // One right of it does not move the row at all.
+  row.children[0].dispatch("click");
+  await settle();
+  scroll = 10;
+  categories = [GEMS, LAST];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, 10);
+  row.children[1].dispatch("click");
+  await settle();
+
+  // The open one goes away: whatever is open now is under the needle.
+  categories = [GEMS, TOP];
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(checked().textContent, "Hidden Gems");
+  assert.equal(scroll, -50);
+});
+
+test("IMDb-only titles from an addon open, list their episodes and go on under the TMDb id", async () => {
+  const calls = [];
+  const episode = (season, number, title) => ({ season, episode: number, title });
+  const seasons = [{ season_number: 1, episode_count: 2 }, { season_number: 2, episode_count: 1 }];
+  const answers = {
+    "/api/v1/series/tt0944947": {
+      item: { id: "series:1399", kind: "series", title: "Thrones", ids: { tmdb: 1399, imdb: "tt0944947" } },
+      seasons, active_season: 1, episodes: [episode(1, 1, "Winter"), episode(1, 2, "Kingsroad")],
+      next_up: { season: 1, episode: 1 },
+    },
+    "/api/v1/series/1399/season/2": { episodes: [episode(2, 1, "North")] },
+    // No TMDb: the brain keeps the IMDb id.
+    "/api/v1/series/tt0000001": {
+      item: { id: "series:tt0000001", kind: "series", title: "Rare", ids: { tmdb: null, imdb: "tt0000001" } },
+      seasons, active_season: 1, episodes: [episode(1, 1, "One")],
+    },
+    "/api/v1/series/tt0000001/season/2": { episodes: [episode(2, 1, "Two")] },
+    "/api/v1/media/movie%3Att0133093": { id: "movie:603", kind: "movie", title: "Matrix", ids: { tmdb: 603, imdb: "tt0133093" } },
+  };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      calls.push(String(url));
+      if (url === "/api/v1/series/tt0000002") return jsonReply(404, { code: "NO_EPISODE_LIST", error: "no episode list for this show" });
+      return Object.hasOwn(answers, url) ? jsonReply(200, answers[url]) : jsonReply(404, {});
+    },
+  });
+  const { api } = remote;
+  const node = (id) => remote.elementById(id);
+  const open = async (id, kind, title) => {
+    api.openTitle(api.titleFromItem({ id, kind, title }));
+    await settle(20);
+  };
+  const listed = () => textOf(node("episode-list"));
+  const pickSeason = async (index) => {
+    node("season-pills").children[index].dispatch("click");
+    await settle(20);
+  };
+
+  await open("series:tt0944947", "series", "Thrones");
+  assert.equal(node("title-episodes").hidden, false);
+  assert.match(listed(), /Winter.*Kingsroad/s);
+  await pickSeason(1);
+  assert.match(listed(), /North/);
+  assert.ok(calls.includes("/api/v1/series/1399/season/2"), "the brain's id from here on");
+
+  await open("series:tt0000001", "series", "Rare");
+  assert.match(listed(), /One/);
+  await pickSeason(1);
+  assert.match(listed(), /Two/);
+
+  // An anime card without a franchise spine lists the show's seasons.
+  await open("anime:tt0944947", "anime", "Thrones");
+  assert.ok(calls.includes("/api/v1/works/by-media/anime%3Att0944947"));
+  assert.match(listed(), /Winter/);
+
+  // Nothing lists this one: say what would help, and offer to try again.
+  await open("series:tt0000002", "series", "Nobody");
+  assert.equal(node("title-episodes").hidden, false);
+  assert.match(node("episodes-status").textContent, /TMDb key/);
+  assert.equal(node("episodes-retry").hidden, false);
+
+  await open("movie:tt0133093", "movie", "Matrix");
+  assert.equal(api.mergeTitle({ mediaId: "movie:tt0133093" }, { id: "movie:603", kind: "movie" }).mediaId, "movie:603");
+  assert.equal(api.mergeTitle({ mediaId: "anime:5" }, { id: "series:5", kind: "series" }).mediaId, "anime:5");
+  assert.equal(node("title-trailer").hidden, false, "it has a TMDb id now");
+});
+
+test("a just-added or just-verified addon shows its catalogs without reloading the addon list", async () => {
+  let listings = 0;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, SETUP_READY),
+    // Only the first listing ever answers: the rest has to come from the replies themselves.
+    "GET /api/v1/setup/addons": () => (listings++
+      ? new Promise(() => {})
+      : jsonReply(200, { addons: [{ id: "aio", name: "AIOStreams", status: "unchecked" }] })),
+    "POST /api/v1/setup/addons": () => jsonReply(200, { id: "lists", addon: ADDON_LISTS, persisted: true, validated: true }),
+    "POST /api/v1/setup/addons/validate": () => jsonReply(200, {
+      id: "aio", valid: true, status: "ok", catalogs: [{ key: "movie:new", name: "New", section: "movies", enabled: false }],
+    }),
+  });
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  section.isConnected = true;
+  const boxes = () => findAll(section, (node) => node.type === "checkbox" && node.dataset.action?.startsWith("catalog:")).map((b) => b.dataset.action);
+  assert.deepEqual(plain(boxes()), []);
+  findAll(section, (node) => node.dataset?.action === "verify")[0].dispatch("click");
+  await settle();
+  assert.deepEqual(plain(boxes()), ["catalog:movie:new"]);
+
+  findAll(section, (node) => node.textContent === "Add addon")[0].dispatch("click");
+  findAll(section, (node) => node.id === "addon-url")[0].value = "https://lists.example.com/manifest.json";
+  byClass(section, "secret-form")[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.deepEqual(plain(boxes()), ["catalog:movie:new", "catalog:movie:top", "catalog:series:mdblist:12", "catalog:anime:cours"]);
+  assert.equal(calls.filter((c) => c.method === "POST").length, 2);
+});
+
+test("Browse keeps addon shelves beside the native anime catalog and picks up shelves that warm late", async () => {
+  const shelf = (id, label, section) => ({ id, label, section, group: "list" });
+  const TOP = shelf("addoncat:lists:movie:top", "Top Movies", "movies");
+  const COURS = shelf("addoncat:lists:anime:cours", "Cours", "anime");
+  const legacy = shelf("popular_anime", "Legacy Anime", "anime");
+  const films = shelf("lens:films", "Films", "anime");
+  const gems = shelf("hidden_gems", "Hidden Gems", "movies");
+  let main = { categories: [gems, legacy], addon_catalogs_warming: true };
+  let anime = { categories: [films] };
+  const calls = [];
+  const retries = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    globals: {
+      setTimeout(run, ms) {
+        if (ms === 2500) return void retries.push(run);
+        return setTimeout(run, ms);
+      },
+    },
+    fetchImpl: async (url, init = {}) => {
+      const p = String(url);
+      calls.push(p);
+      if (p === "/api/v1/discovery") return main ? jsonReply(200, main) : jsonReply(503, {});
+      if (p === "/api/v1/anime/discovery") return jsonReply(200, anime);
+      if (p === "/api/v1/setup/status") return jsonReply(200, SETUP_READY);
+      if (p === "/api/v1/setup/addons") {
+        return init.method === "POST" ? jsonReply(200, { id: "lists", addon: ADDON_LISTS }) : jsonReply(200, { addons: [ADDON_LISTS] });
+      }
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const { api } = remote;
+  const count = (path) => calls.filter((p) => p.startsWith(path)).length;
+  const lists = () => {
+    const group = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists");
+    if (!group) return null;
+    if (group.getAttribute("aria-checked") !== "true") group.dispatch("click");
+    return plain(remote.elementById("shelf-chips").children.map((c) => c.textContent));
+  };
+
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  assert.deepEqual(lists(), ["Hidden Gems"]);
+  await settle();
+  const feeds = count("/api/v1/feed/");
+  assert.equal(retries.length, 1, "a warming brain is asked again");
+
+  // The manifest is in: the shelf joins the row, and the open grid is left alone.
+  main = { categories: [gems, legacy, TOP, COURS] };
+  retries.shift()();
+  await settle();
+  assert.deepEqual(plain(remote.elementById("shelf-chips").children.map((c) => c.textContent)), ["Hidden Gems", "Top Movies"]);
+  assert.equal(count("/api/v1/feed/"), feeds);
+  assert.equal(count("/api/v1/home"), 1);
+  assert.equal(retries.length, 0, "nothing left to wait for");
+
+  // A native anime catalog replaces the legacy shelves, but never an addon's.
+  api.selectSection("anime");
+  assert.deepEqual(lists(), ["Films", "Cours"]);
+  anime = { categories: [films, COURS] };
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  const box = findAll(section, (node) => node.dataset?.action === "catalog:movie:top")[0];
+  const before = count("/api/v1/discovery");
+  main = { categories: [gems, legacy, COURS] };
+  box.checked = false;
+  box.dispatch("change");
+  await settle();
+  assert.equal(count("/api/v1/discovery"), before + 1, "saving a pick refreshes Browse");
+  assert.deepEqual(lists(), ["Films", "Cours"], "listed once");
+  api.selectSection("movies");
+  assert.deepEqual(lists(), ["Hidden Gems"]);
+
+  // An empty anime catalog means "keep the legacy ones".
+  anime = { categories: [] };
+  api.invalidateBrowseShelves();
+  await settle();
+  api.selectSection("anime");
+  assert.deepEqual(lists(), ["Legacy Anime", "Cours"]);
+
+  // A brain that is briefly away does not blank what is on screen; the next visit asks again.
+  main = null;
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.deepEqual(lists(), ["Legacy Anime", "Cours"]);
+  assert.equal(api.browseView().loaded, false);
+
+  // While on the remote nothing is fetched until Browse opens.
+  main = { categories: [gems, legacy, TOP], addon_catalogs_warming: true };
+  remote.elementById("mode-remote").dispatch("click");
+  const idle = count("/api/v1/discovery");
+  api.invalidateBrowseShelves();
+  await settle();
+  assert.equal(count("/api/v1/discovery"), idle);
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  assert.equal(count("/api/v1/discovery"), idle + 1);
+  for (let i = 0; i < 5 && retries.length; i++) {
+    retries.shift()();
+    await settle();
+  }
+  assert.equal(count("/api/v1/discovery"), idle + 4, "retries are bounded");
+
+  // Every later visit checks again. Nothing new, or no answer: the open grid stays.
+  const revisit = async () => {
+    remote.elementById("mode-remote").dispatch("click");
+    remote.elementById("mode-browse").dispatch("click");
+    await settle();
+  };
+  main = { categories: [gems, legacy, TOP] };
+  await revisit();
+  api.selectSection("movies");
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies"]);
+  await settle();
+  const shown = count("/api/v1/feed/");
+  main = null;
+  await revisit();
+  main = { categories: [gems, legacy, TOP] };
+  await revisit();
+  assert.equal(count("/api/v1/feed/"), shown, "an unchanged list does not reload the open shelf");
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies"]);
+
+  // An addon that was set up on another screen shows up without reloading the page.
+  const NEW = shelf("addoncat:other:movie:new", "New", "movies");
+  main = { categories: [gems, legacy, TOP, NEW] };
+  await revisit();
+  assert.deepEqual(lists(), ["Hidden Gems", "Top Movies", "New"]);
+  assert.equal(count("/api/v1/feed/"), shown);
+});
+
+test("a Browse check whose anime catalog fails keeps the native anime shelves and the open grid", async () => {
+  const shelf = (id, label, section = "anime") => ({ id, label, section, group: "list" });
+  const FILMS = shelf("lens:films", "Films");
+  const COURS = shelf("addoncat:lists:anime:cours", "Cours");
+  const NEW = shelf("addoncat:lists:anime:new", "New");
+  const legacy = shelf("popular_anime", "Legacy Anime");
+  const gems = shelf("hidden_gems", "Hidden Gems", "movies");
+  let main = { categories: [gems, legacy, COURS] };
+  let anime = { categories: [FILMS, COURS] };
+  const calls = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      calls.push(p);
+      if (p === "/api/v1/discovery") return jsonReply(200, main);
+      if (p === "/api/v1/anime/discovery") return anime ? jsonReply(200, anime) : jsonReply(503, {});
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const { api } = remote;
+  const feeds = () => calls.filter((p) => p.startsWith("/api/v1/feed/")).length;
+  const chips = () => plain(remote.elementById("shelf-chips").children.map((c) => c.textContent));
+  const revisit = async () => {
+    remote.elementById("mode-remote").dispatch("click");
+    remote.elementById("mode-browse").dispatch("click");
+    await settle();
+  };
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  api.selectSection("anime");
+  remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists").dispatch("click");
+  await settle();
+  assert.deepEqual(chips(), ["Films", "Cours"]);
+  const open = feeds();
+
+  anime = null;
+  await revisit();
+  assert.deepEqual(plain(api.browseView().shelves), ["hidden_gems", "lens:films", "addoncat:lists:anime:cours"]);
+  assert.deepEqual(chips(), ["Films", "Cours"]);
+
+  // The addon's own shelves still follow the main catalog.
+  main = { categories: [gems, legacy, COURS, NEW] };
+  await revisit();
+  assert.deepEqual(chips(), ["Films", "Cours", "New"]);
+  main = { categories: [gems, legacy] };
+  await revisit();
+  assert.deepEqual(chips(), ["Films"]);
+  assert.equal(feeds(), open, "the open grid was left alone");
+
+  // Only an answer replaces them.
+  anime = { categories: [] };
+  await revisit();
+  assert.deepEqual(chips(), ["Legacy Anime"]);
+});
+
+test("a Browse check that answers late never undoes a newer list", async () => {
+  const shelf = (id) => ({ id, label: id, group: "list", section: "movies" });
+  let hold = null;
+  let main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:old")] };
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      if (p === "/api/v1/discovery") {
+        const reply = jsonReply(200, main);
+        await hold;
+        return reply;
+      }
+      if (p === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
+      return jsonReply(200, { items: [], rails: [], has_more: false });
+    },
+  });
+  const shelves = () => plain(remote.api.browseView().shelves);
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  // The visit reads the old list, then the addon's shelves change.
+  let release;
+  hold = new Promise((resolve) => { release = resolve; });
+  main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:stale")] };
+  remote.elementById("mode-remote").dispatch("click");
+  remote.elementById("mode-browse").dispatch("click");
+  await settle();
+  hold = null;
+  main = { categories: [shelf("trending_movies"), shelf("addoncat:lists:movie:new")] };
+  remote.api.invalidateBrowseShelves();
+  await settle();
+  assert.deepEqual(shelves(), ["trending_movies", "addoncat:lists:movie:new"]);
+  release();
+  await settle();
+  assert.deepEqual(shelves(), ["trending_movies", "addoncat:lists:movie:new"]);
+});
+
+test("AIOManager import previews, scrubs API key, warns on overlap, imports selected, and handles 410 expiry", async () => {
+  let addons = [];
+  let expireImport = false;
+  let rejectKey = false;
+  const { api, remote, calls } = sourcesRemote({
+    "GET /api/v1/setup/status": () => jsonReply(200, {
+      needs_setup: addons.length === 0,
+      setup_token_required: false,
+      setup_unlocked: true,
+      playback_addon_configured: addons.some((a) => a.playback_links),
+      scraper_plugin_installed: true,
+      slots: [{ slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true }],
+    }),
+    "GET /api/v1/setup/addons": () => jsonReply(200, {
+      builtin_scrapers: true,
+      max_addons: 16,
+      addons,
+    }),
+    "POST /api/v1/setup/addons/aiomanager/preview": () => {
+      if (rejectKey) {
+        return jsonReply(422, { code: "AIOMANAGER_KEY_REJECTED", error: "AIOManager rejected the API key" });
+      }
+      return jsonReply(200, {
+        import_id: "b".repeat(64),
+        expires_in_secs: 600,
+        source_origin: "https://aio.example.com",
+        total_remote: 3,
+        truncated: false,
+        configured_addons: 0,
+        max_addons: 16,
+        remaining_slots: 16,
+        items: [
+          {
+            key: 0,
+            name: "Cinemeta",
+            origin: "https://v3-cinemeta.strem.io",
+            has_streams: false,
+            has_subtitles: false,
+            enabled: true,
+            importable: false,
+            default_selected: false,
+            skip_reason: "unsupported_resources",
+          },
+          {
+            key: 1,
+            name: "AIOStreams",
+            suggested_id: "aiostreams",
+            origin: "https://streams.example.com",
+            has_streams: true,
+            has_subtitles: false,
+            enabled: true,
+            importable: true,
+            default_selected: true,
+            overlaps_plugin: "torrentio",
+          },
+          {
+            key: 3,
+            name: "MDBList",
+            origin: "https://mdblist.example.com",
+            has_streams: false,
+            has_subtitles: false,
+            has_catalogs: true,
+            enabled: true,
+            importable: true,
+            default_selected: false,
+          },
+          {
+            key: 2,
+            name: "LAN Comet",
+            origin: "http://192.168.1.50:8000",
+            has_streams: true,
+            has_subtitles: false,
+            enabled: true,
+            importable: false,
+            default_selected: false,
+            skip_reason: "private_network_required",
+          },
+        ],
+      });
+    },
+    "POST /api/v1/setup/addons/aiomanager/import": (body) => {
+      if (expireImport) {
+        return jsonReply(410, { code: "ADDON_IMPORT_EXPIRED", error: "this AIOManager preview has expired" });
+      }
+      const imported = {
+        id: "aiostreams",
+        name: "AIOStreams",
+        origin: "https://streams.example.com",
+        status: "ok",
+        playback_links: true,
+      };
+      addons = [imported];
+      return jsonReply(200, {
+        imported_count: body.keys.length,
+        skipped_count: 0,
+        failed_count: 0,
+        persisted: true,
+        results: [{ key: 1, name: "AIOStreams", outcome: "imported", addon: imported }],
+        addons,
+      });
+    },
+  }, { token: "a".repeat(64) });
+
+  api.openSetupSheet("setup");
+  await settle();
+  const section = findAll(remote.elementById("setup-groups"), (node) => node.id === "addon-section")[0];
+  findAll(section, (node) => node.dataset?.action === "import-aiomanager")[0].dispatch("click");
+
+  const urlInput = findAll(section, (node) => node.id === "aiomanager-url")[0];
+  const keyInput = findAll(section, (node) => node.id === "aiomanager-key")[0];
+  assert.equal(keyInput.type, "password");
+
+  // 1. Upstream 422 rejected API key clears key input without relocking Brain setup.
+  const collectText = (root) => findAll(root, () => true).map((n) => n.textContent || "").join(" ");
+  rejectKey = true;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "WRONG_KEY_1234";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(keyInput.value, "", "rejected key must be scrubbed");
+  assert.equal(api.setupView.unlocked, true, "upstream 422 must not lock Brain setup");
+  assert.match(collectText(section), /AIOManager rejected the API key/);
+
+  // 2. Valid preview scrubs both inputs, renders overlap warning + skipped breakdown.
+  rejectKey = false;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "SECRET_HYDRA_KEY_999";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(urlInput.value, "", "URL scrubbed after preview");
+  assert.equal(keyInput.value, "", "API key scrubbed after preview");
+  const previewText = collectText(section);
+  assert.match(previewText, /AIOStreams/);
+  assert.match(previewText, /Velvet’s scraper plugins are also enabled/);
+  assert.match(previewText, /Skipped \(2\)/);
+  const [streams, shelves] = byClass(section, "aio-import-row");
+  assert.doesNotMatch(collectText(streams), /shelves/);
+  assert.match(collectText(shelves), /MDBList.*Adds shelves to Browse only\. Unselected by default\./);
+  assert.match(previewText, /--allow-private-network/);
+
+  // 3. 410 expired preview returns to form without hiding Stream Sources.
+  expireImport = true;
+  findAll(section, (node) => /Import selected/.test(node.textContent || ""))[0].dispatch("click");
+  await settle();
+  assert.equal(section.hidden, false, "410 expired preview must never hide Stream Sources");
+  assert.match(collectText(section), /preview has expired/);
+
+  // 4. Re-fetch and import succeeds and adds the new card.
+  expireImport = false;
+  urlInput.value = "https://aio.example.com";
+  keyInput.value = "SECRET_HYDRA_KEY_999";
+  byClass(section, "aio-import-panel")[0].children[0].dispatch("submit", { preventDefault() {} });
+  await settle();
+  findAll(section, (node) => /Import selected/.test(node.textContent || ""))[0].dispatch("click");
+  await settle();
+  const importCall = calls.findLast((c) => c.url === "/api/v1/setup/addons/aiomanager/import");
+  assert.deepEqual(importCall.body.keys, [1]);
+  assert.match(collectText(section), /1 addon imported/);
+  assert.equal(addons.length, 1);
+});
+
+test("Library-only browse auto-lands on Library, preserves A-Z sort across tabs, and hides duplicate library chips in Lists", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const p = String(url);
+      calls.push(p);
+      if (p.endsWith("/api/v1/discovery")) {
+        return jsonReply(200, {
+          categories: [
+            { id: "library:movies", label: "My Library", group: "list", section: "movies" },
+            { id: "library:tv", label: "My Library", group: "list", section: "tv" },
+            { id: "trending_movies", label: "Trending Now", group: "list", section: "movies" },
+            { id: "hidden_gems", label: "Hidden Gems", group: "list", section: "movies" },
+          ],
+          library: { enabled: true, library_only: true, sections: ["movies", "tv"] },
+        });
+      }
+      if (p.endsWith("/api/v1/anime/discovery")) return jsonReply(200, { categories: [] });
+      if (p.endsWith("/api/v1/home")) return jsonReply(200, { rails: [] });
+      if (p.includes("/api/v1/feed/library%3Aall%3Aaz") || p.includes("/api/v1/feed/library:all:az")) {
+        return jsonReply(200, {
+          feed: "library:all:az",
+          title: "My Library",
+          section: "library",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      if (p.includes("/api/v1/feed/library%3Amovies%3Aaz") || p.includes("/api/v1/feed/library:movies:az")) {
+        return jsonReply(200, {
+          feed: "library:movies:az",
+          title: "My Movies",
+          section: "movies",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      if (p.includes("/api/v1/feed/library%3Aall") || p.includes("/api/v1/feed/library:all")) {
+        return jsonReply(200, {
+          feed: "library:all",
+          title: "My Library",
+          section: "library",
+          page: 1,
+          has_more: false,
+          items: [{ id: "movie:438631", kind: "movie", title: "Dune", year: 2021, watched: true }],
+        });
+      }
+      return jsonReply(200, { items: [], has_more: false });
+    },
+  });
+
+  // Wire the browse section radios in the stub DOM (matching index.html).
+  const seg = remote.elementById("browse-sections");
+  const makeRadio = (section, id) => {
+    const btn = id ? remote.elementById(id) : remote.sandbox.document.createElement("button");
+    btn.dataset.section = section;
+    btn.setAttribute("role", "radio");
+    btn.setAttribute("aria-checked", section === "movies" ? "true" : "false");
+    btn.tabIndex = section === "movies" ? 0 : -1;
+    btn.hidden = section === "wrestling" || section === "library";
+    btn.addEventListener("click", () => remote.api.selectSection(section, { user: true }));
+    return btn;
+  };
+  seg.children = [
+    makeRadio("movies"),
+    makeRadio("tv"),
+    makeRadio("anime"),
+    makeRadio("wrestling", "browse-section-wrestling"),
+    makeRadio("saved", "browse-section-saved"),
+    makeRadio("library", "browse-section-library"),
+  ];
+
+  // Switch to Browse mode: library_only brain auto-lands on Library and loads library:all.
+  remote.elementById("mode-browse").dispatch("click");
+  await settle(25);
+  const libBtn = remote.elementById("browse-section-library");
+  assert.equal(libBtn.hidden, false);
+  assert.equal(libBtn.getAttribute("aria-checked"), "true");
+  assert.ok(calls.some((u) => u.includes("library%3Aall?") || u.includes("library:all?")), calls.join("\n"));
+
+  // Hide watched never hides watched titles inside Library.
+  remote.elementById("pref-hide-watched").dispatch("click");
+  await settle(25);
+  assert.equal(remote.elementById("browse-grid").children.length, 1);
+
+  // Shelf groups prune empty Anime -> All, Movies, Series.
+  const groupLabels = remote.elementById("shelf-groups").children.map((c) => c.textContent);
+  assert.deepEqual(groupLabels, ["All", "Movies", "Series"]);
+
+  // Flip sort to A-Z on All, then switch to Movies -> A-Z persists onto library:movies:az.
+  const azChip = remote.elementById("shelf-chips").children.find((c) => c.textContent === "A–Z");
+  assert.ok(azChip);
+  azChip.dispatch("click");
+  await settle(25);
+  assert.ok(calls.some((u) => u.includes("library%3Aall%3Aaz") || u.includes("library:all:az")), calls.join("\n"));
+
+  const moviesGroup = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Movies");
+  moviesGroup.dispatch("click");
+  await settle(25);
+  assert.ok(calls.some((u) => u.includes("library%3Amovies%3Aaz") || u.includes("library:movies:az")), calls.join("\n"));
+
+  // Switching to Movies section hides duplicate `library:movies` from Lists while keeping ordinary lists.
+  const moviesSectionBtn = [...remote.elementById("browse-sections").children].find((b) => b.dataset.section === "movies");
+  moviesSectionBtn.dispatch("click");
+  await settle(25);
+  const listsGroup = remote.elementById("shelf-groups").children.find((c) => c.textContent === "Lists");
+  assert.ok(listsGroup, "Lists group must exist for ordinary lists");
+  listsGroup.dispatch("click");
+  await settle(25);
+  const listChipIds = remote.elementById("shelf-chips").children.map((c) => c.dataset.id);
+  assert.ok(listChipIds.includes("hidden_gems"), "ordinary list chip must remain visible");
+  assert.ok(!listChipIds.some((id) => (id || "").startsWith("library:")), "duplicate library:* chip must be hidden");
+});
+
+/** Watch Here on an event playlist with one subtitle, whose windows and timing a test controls. */
+async function timedSubtitle({ respond = () => 200, note = () => "from=0.000 until=300.000 complete=0", sync = () => ({ state: "timed", variant: "clock" }) } = {}) {
+  const revision = (v, extra = {}) => ({
+    lane: "remux",
+    playlist: "event",
+    subtitles: [{
+      id: 0, sync_id: "lease", label: "English", lang: "en", origin: "embedded", role: "full", progressive: true,
+      vtt_url: `/api/v1/watch/s1/subs/0.vtt?c=cap${v}&v=${v}`, playlist_url: "", ...extra,
+    }],
+    auto_subtitle: 0,
+    offset_secs: v === 1 ? 0 : 100,
+  });
+  const info = revision(1);
+  const routes = pickerRoutes({ session: { ...revision(1), start_secs: 0, duration_secs: 7200 }, info });
+  const windows = [];
+  const cues = [];
+  const harness = await catchPicker(routes, {
+    navigator: PIXEL,
+    globals: { VTTCue: class { constructor(startTime, endTime, text) { Object.assign(this, { startTime, endTime, text }); } } },
+  }, ({ remote }) => {
+    const fetch = remote.sandbox.fetch;
+    remote.sandbox.fetch = async (url, init) => {
+      const at = new URL(url, "http://127.0.0.1:7420");
+      if (at.pathname.endsWith("/subtitles/sync")) return jsonReply(200, sync(at.searchParams.get("id")));
+      if (!at.pathname.endsWith("/subs/0.vtt")) return fetch(url, init);
+      const q = at.searchParams;
+      const timing = q.get("timing") || (q.get("original") ? "original" : "plain");
+      windows.push(timing);
+      const status = await respond(timing);
+      const text = `WEBVTT\nNOTE velvet ${note(timing)}\n\n00:02:00.000 --> 00:02:02.000\n${timing}\n`;
+      return { ok: status === 200, status, text: async () => text };
+    };
+    const video = remote.elementById("watch-video");
+    const list = [];
+    Object.defineProperty(video, "textTracks", { configurable: true, value: list });
+    video.addTextTrack = () => {
+      const track = { mode: "disabled", cues, addCue: (c) => cues.push(c), removeCue: (c) => cues.splice(cues.indexOf(c), 1) };
+      list.push(track);
+      return track;
+    };
+  });
+  await settle();
+  const { api } = harness.remote;
+  const resumed = async (extra) => {
+    const next = revision(2, extra);
+    Object.assign(info, next);
+    api.watchState.session.offset_secs = next.offset_secs;
+    await api.refreshSessionInfo(api.watchState.session);
+    await settle();
+  };
+  const row = async (match) => {
+    harness.remote.elementById("watch-subs").dispatch("click");
+    await settle();
+    const found = harness.remote.elementById("watch-subs-list").children.find((r) => match.test(optionLabel(r)));
+    found.dispatch("click", { stopPropagation() {} });
+    await settle();
+  };
+  return { ...harness, api, windows, cues, resumed, row };
+}
+
+test("a resumed event playlist moves the captions with it, without loading them again", async () => {
+  const { api, windows, cues, resumed } = await timedSubtitle();
+  assert.equal(cues[0].text, "clock");
+  assert.equal(cues[0].startTime, 120);
+  const before = windows.length;
+  // `/resume` answers with a new revision, a new token and a new zero.
+  await resumed();
+  assert.equal(cues[0].startTime, 20);
+  assert.equal(cues[0].text, "clock");
+  assert.equal(windows.length, before);
+  assert.equal(api.watchState.subtitleClock.original, false);
+
+  // Cues that do need replacing are moved first: the old zero is already gone.
+  let release;
+  const slow = await timedSubtitle({ respond: (timing) => (timing === "next" ? new Promise((r) => { release = r; }) : 200), sync: (id) => ({ state: "timed", variant: id === "lease" ? "clock" : "next" }) });
+  await slow.resumed({ sync_id: "lease-2" });
+  assert.equal(slow.cues[0].startTime, 20);
+  release(200);
+  await settle();
+  assert.equal(slow.cues[0].text, "next");
+});
+
+test("a window still loading when the playlist restarts is asked for again under the new revision", async () => {
+  let first = true;
+  const stuck = await timedSubtitle({
+    sync: () => ({ state: "unavailable" }),
+    respond: () => (first ? ((first = false), new Promise(() => {})) : 200),
+  });
+  assert.deepEqual([stuck.windows.length, stuck.cues.length], [1, 0]);
+  await stuck.resumed();
+  assert.equal(stuck.windows.length, 2);
+  assert.equal(stuck.cues[0].startTime, 20);
+});
+
+test("a timing change that fails to load is tried again and never half applied", async () => {
+  let up = false;
+  const { api, windows, cues } = await timedSubtitle({ respond: (timing) => (timing === "clock" && !up ? 502 : 200) });
+  const state = api.watchState.subState;
+  assert.equal(cues[0].text, "plain");
+  assert.deepEqual(windows, ["plain", "clock"]);
+  api.pokeSubtitles();
+  await settle();
+  assert.equal(windows.length, 2, "not hammered");
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(windows, ["plain", "clock", "clock"]);
+  assert.ok(state.retryAt > Date.now() + 3000, "waits longer each time");
+  up = true;
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(cues.map((c) => c.text), ["clock"]);
+  api.pokeSubtitles();
+  await settle();
+  assert.equal(windows.length, 4);
+});
+
+test("a window that covers nothing where the viewer is never replaces the captions there", async () => {
+  // Nothing read yet, then an answer for another part of the film, then the real one.
+  const notes = ["from=0.000 until=0.000 complete=0", "from=600.000 until=900.000 complete=0", "from=0.000 until=300.000 complete=0"];
+  let served = 0;
+  const { api, windows, cues } = await timedSubtitle({
+    note: (timing) => (timing === "clock" ? notes[served] : notes[2]),
+  });
+  const state = api.watchState.subState;
+  for (; served < 2; served += 1) {
+    if (served) {
+      state.retryAt = 0;
+      api.pokeSubtitles();
+      await settle();
+    }
+    assert.deepEqual(cues.map((c) => c.text), ["plain"]);
+    assert.notEqual(state.url, state.wanted, "still to be replaced");
+    assert.ok(state.retryAt > Date.now(), "and asked for again later");
+  }
+  state.retryAt = 0;
+  api.pokeSubtitles();
+  await settle();
+  assert.deepEqual(cues.map((c) => c.text), ["clock"]);
+  assert.equal(state.url, state.wanted);
+  assert.deepEqual(windows, ["plain", "clock", "clock", "clock"]);
+});
+
+test("a window that ends just before the viewer never replaces the captions there", async () => {
+  // [the answer, the playhead, whether it covers it]. A window is half-open, and a complete one never ends.
+  const cases = [
+    ["from=0.000 until=120.000 complete=0", 120.25, false],
+    ["from=0.000 until=120.000 complete=0", 120, false],
+    ["from=120.500 until=240.000 complete=0", 120.25, false],
+    ["from=0.000 until=120.000 complete=0", 119.75, true],
+    ["from=120.000 until=240.000 complete=0", 120, true],
+    ["from=0.000 until=120.000 complete=1", 120.25, true],
+  ];
+  for (const [answer, now, covers] of cases) {
+    const why = `${answer} at ${now}`;
+    let up = false;
+    let clock = answer;
+    const { api, remote, cues } = await timedSubtitle({
+      respond: (timing) => (timing === "clock" && !up ? 502 : 200),
+      note: (timing) => (timing === "clock" ? clock : "from=0.000 until=300.000 complete=0"),
+    });
+    const state = api.watchState.subState;
+    const ask = async () => {
+      state.retryAt = 0;
+      api.pokeSubtitles();
+      await settle();
+    };
+    assert.deepEqual(cues.map((c) => c.text), ["plain"]);
+    remote.elementById("watch-video").currentTime = now;
+    up = true;
+    await ask();
+    assert.deepEqual(cues.map((c) => c.text), [covers ? "clock" : "plain"], why);
+    assert.equal(state.url === state.wanted, covers, why);
+    if (!covers) {
+      assert.ok(state.retryAt > Date.now(), `${why}: asked for again later`);
+      clock = "from=60.000 until=180.000 complete=0";
+      await ask();
+      assert.deepEqual(cues.map((c) => c.text), ["clock"], why);
+    }
+  }
+});
+
+test("Original timing is remembered for the subtitle through Off and a new lease", async () => {
+  const { api, windows, cues, resumed, row } = await timedSubtitle({ sync: (id) => ({ state: "timed", variant: id }) });
+  await row(/Original timing/);
+  assert.equal(windows.at(-1), "original");
+  await row(/^Off/);
+  assert.equal(cues.length, 0);
+  assert.equal(api.watchState.subtitleClock, null);
+  await row(/^English/);
+  assert.equal(windows.at(-1), "original");
+  assert.equal(cues[0].text, "original");
+  assert.equal(api.watchState.subtitleClock.original, true);
+  await resumed({ sync_id: "lease-2" });
+  assert.equal(windows.at(-1), "original");
+  assert.equal(windows.includes("lease-2"), false);
+  await row(/Time to this file/);
+  assert.equal(windows.at(-1), "lease-2");
+  assert.equal(cues[0].text, "lease-2");
+});
+
+test("desktop layout: the header keeps the room pill clear of the centred capsule, the remote grid keeps its header row, and the seek ruler spans the Watch Here deck", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.top:has\(\.room-bar:not\(\[hidden\]\)\) \.room-row \{ grid-column: 1 \/ -1; grid-row: 2; justify-self: start; \}/);
+  // The capsule is drawn over the page and ends 67px down: an active pull to refresh floats below it.
+  assert.match(css, /\.ptr-indicator \{\s*position: fixed;[^}]*top: calc\(env\(safe-area-inset-top, 0px\) \+ 76px\);/);
+  assert.match(css, /\.app\[data-here="true"\] \.watch-body > \.seek-ruler-band \{ grid-column: 1 \/ -1; \}/);
+  assert.match(css, /:has\(#watch-ready:not\(\[hidden\]\)\) \.now \{\s*grid-column: 1 \/ -1;/);
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.doesNotMatch(js, /\$\(`\$\{type\}-rail`\)\.hidden = true;/, "reset must tolerate rails the page no longer has");
+});
+
+test("ui polish: bottom toast placement, reviews desktop drawer, WebKit modal flex-basis, alert styling, and diagnostics toolbar wrap", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.toast \{[^}]*inset: auto auto calc\(env\(safe-area-inset-bottom, 0px\) \+ var\(--modebar\) \+ 12px\) 50%;/s);
+  assert.match(css, /\.sheet-body \{[^}]*flex: 1 1 auto;/s, "WebKit centered modals require auto flex-basis so dialog bodies do not collapse");
+  assert.match(css, /\.diag-toolbar \{[^}]*flex-wrap: nowrap;/s, "diagnostics toolbar must stay on a single row at every width");
+  assert.match(css, /\.diag-copy-icon \{[^}]*width: 44px;/s, "Copy JSON must be a compact 44px square icon button");
+  assert.match(css, /\.search-status\[role="alert"\] \{[^}]*color: var\(--error\);/s, "pairing and lights-out alerts must use error styling");
+  assert.match(css, /\.reviews-sheet,\s*\.setup-sheet \{/s, "reviews sheet must render as a right-edge drawer on desktop");
+  assert.match(css, /\.watch-sheet-label \{[^}]*color: var\(--muted\);/s, "watch sheet section labels must use readable muted text color");
+});
+
+test("openSheet promotes an already-open toast above a new modal and restores focus to the opener on close", async () => {
+  const remote = await titleRemote({});
+  const toastNode = remote.elementById("toast");
+  let promoted = 0;
+  let popoverOpen = false;
+  toastNode.showPopover = () => { popoverOpen = true; promoted++; };
+  toastNode.hidePopover = () => { popoverOpen = false; };
+  toastNode.matches = (sel) => sel === ":popover-open" && popoverOpen;
+
+  const opener = remote.elementById("open-setup");
+  opener.isConnected = true;
+  opener.focus();
+
+  // Show a toast first, then open the Settings sheet via #open-setup.
+  toastNode.showPopover();
+  assert.equal(promoted, 1);
+  opener.dispatch("click");
+  await settle();
+  const setupSheet = remote.elementById("setup-sheet");
+  assert.equal(setupSheet.open, true);
+  assert.equal(promoted, 2, "openSheet must re-promote an active toast above the newly opened modal");
+
+  // Also verify focus restoration on close with a real dialog in the DOM.
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.match(js, /sheetOpeners\.set\(dialog, active\)/);
+  assert.match(js, /opener\.focus\(\{ preventScroll: true \}\)/);
+});
+
+test("TV-matched subtitle overlay: stage-scaled sizing, safe-area positioning, cue normalization, and single-row diagnostics", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  assert.match(css, /\.watch-sub-layer \{[^}]*container-type: size;/s, "subtitle overlay must scale with stage height via cqh");
+  assert.match(css, /--sub-size: clamp\(12\.5px, min\(4\.26cqh, 4\.6cqw\), 64px\);/, "default subtitle size must match TV 46/1080 ratio, capped by width on an upright full screen");
+  assert.match(css, /max-width: min\(109\.26cqh, 100%\);/, "subtitle max-width must match TV 1180/1080 ratio");
+  assert.match(css, /\.watch-stage\[data-fs-hud="true"\] \.watch-sub-layer \{ --sub-bottom: max\(19\.63cqh, 138px\);/, "subtitles must lift to TV OSD_OPEN safe rect, and clear a phone's scrubber, when fullscreen HUD is open");
+  assert.match(css, /\.watch-stage:not\(\[data-native-fs="true"\]\) \.watch-video::cue \{[^}]*opacity: 0 !important;/s, "native ::cue must be hidden when Velvet overlay is active");
+  assert.match(html, /id="watch-sub-size-pills"/, "subtitle sheet must mirror TV caption size controls");
+  assert.match(html, /id="watch-sub-offset-minus"/, "subtitle sheet must offer timing offset controls");
+  assert.match(html, /id="watch-skip-pill"/, "player stage must include Skip Intro pill");
+  assert.match(html, /id="watch-fs-truth"/, "fullscreen HUD must display quality Print");
+  assert.match(html, /id="diag-copy"[^>]*aria-label="Copy JSON"[^>]*title="Copy JSON"/, "Copy JSON must be an accessible icon button");
+  assert.match(js, /function buildSubtitleCueElement\(/, "subtitle cues must be normalized via safe DOM builder");
+  assert.match(js, /watch-stage"\)\?\.addEventListener\("pointermove"/, "desktop mouse movement in fullscreen must wake the HUD");
+});
+
+test("subtitle overlay DOM elements and Skip Intro / Retry controls are wired in Watch Here", async () => {
+  const remote = await titleRemote({});
+  assert.ok(remote.elementById("watch-sub-layer"), "watch-sub-layer exists in DOM");
+  assert.ok(remote.elementById("watch-sub-top"), "watch-sub-top band exists in DOM");
+  assert.ok(remote.elementById("watch-sub-bottom"), "watch-sub-bottom band exists in DOM");
+  assert.ok(remote.elementById("watch-skip-pill"), "watch-skip-pill exists in DOM");
+  assert.ok(remote.elementById("watch-retry-btn"), "watch-retry-btn exists in DOM");
+  assert.ok(remote.elementById("watch-sub-size-pills"), "watch-sub-size-pills exists in DOM");
+  assert.ok(remote.elementById("watch-sub-offset-val"), "watch-sub-offset-val exists in DOM");
+});
+
+test("subtitle appearance pills keep their buttons and focus when one is chosen, and arrow keys move the choice", async () => {
+  const { remote } = await catchPicker(pickerRoutes());
+  try {
+    const box = remote.elementById("watch-sub-size-pills");
+    box.querySelectorAll = () => box.children;
+    remote.elementById("watch-subs").dispatch("click");
+    await settle();
+    const pills = [...box.children];
+    const state = () => box.children.map((pill) => `${pill.textContent}:${pill.getAttribute("aria-checked")}:${pill.tabIndex}`);
+    assert.deepEqual(state(), ["Small:false:-1", "Default:true:0", "Large:false:-1"]);
+
+    pills[2].focus();
+    pills[2].dispatch("click", { stopPropagation() {} });
+    assert.deepEqual(state(), ["Small:false:-1", "Default:false:-1", "Large:true:0"], "the pills show the choice at once");
+    assert.ok(box.children.every((pill, i) => pill === pills[i]), "the row is updated in place");
+    assert.equal(remote.focused(), pills[2], "focus stays on the chosen pill");
+
+    pills[2].click = () => pills[2].dispatch("click", { stopPropagation() {} });
+    pills[1].click = () => pills[1].dispatch("click", { stopPropagation() {} });
+    let prevented = false;
+    box.dispatch("keydown", { key: "ArrowLeft", preventDefault() { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(remote.focused(), pills[1]);
+    assert.deepEqual(state(), ["Small:false:-1", "Default:true:0", "Large:false:-1"]);
+  } finally {
+    remote.elementById("watch-stop").dispatch("click");
+    await settle();
+  }
+});
+
+test("toasts: plain ones let taps through, Watch Here ones sit at the top, and each leaves the way it came", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.toast:popover-open \{ pointer-events: none; \}/);
+  assert.match(css, /\.toast:popover-open:has\(\.toast-action:not\(\[hidden\]\)\) \{ pointer-events: auto; \}/);
+  assert.match(css, /@starting-style \{ \.toast:popover-open \{ opacity: 0; transform: translateY\(var\(--toast-exit\)\); \} \}/);
+  assert.match(css, /~ \.toast \{\s*--toast-exit: -8px;\s*inset: calc\(env\(safe-area-inset-top, 0px\) \+ 14px\) auto auto 50%;/);
+  assert.match(css, /~ \.toast \{\s*inset: calc\(env\(safe-area-inset-top, 0px\) \+ 76px\) auto auto 50%;/, "desktop: below the mode bar capsule");
+
+  for (const [exit, away] of [["8px", 1], ["-8px", -1]]) {
+    const { elementById } = loadRemoteHelpers({ globals: { getComputedStyle: () => ({ getPropertyValue: () => exit }) } });
+    const node = elementById("toast");
+    const swipe = (dy) => {
+      node.dataset.empty = "false";
+      const at = (y, timeStamp) => ({ pointerId: 1, isPrimary: true, button: 0, clientY: y, timeStamp, target: node });
+      node.dispatch("pointerdown", at(300, 0));
+      node.dispatch("pointermove", at(300 + dy, 400));
+      node.dispatch("pointerup", at(300 + dy, 400));
+      return node.dataset.empty;
+    };
+    assert.equal(swipe(-40 * away), "false", `${exit}: a swipe back into the screen keeps it`);
+    assert.equal(swipe(40 * away), "true", `${exit}: a swipe out dismisses it`);
+  }
+});
+
+/** The code points a WOFF2 font maps, from its Windows BMP (format 4) cmap. */
+function woff2CodePoints(file) {
+  const font = fs.readFileSync(file);
+  let at = 48;
+  const base128 = () => {
+    let value = 0;
+    for (;;) {
+      const byte = font[at++];
+      value = value * 128 + (byte & 0x7f);
+      if (!(byte & 0x80)) return value;
+    }
+  };
+  let offset = 0;
+  let cmapAt = -1;
+  for (let i = 0; i < font.readUInt16BE(12); i++) {
+    const flags = font[at++];
+    const tag = flags & 0x3f;
+    if (tag === 63) at += 4;
+    const length = base128();
+    // glyf (10) and loca (11) are transformed at version 0, every other table at any version but 0.
+    const transformed = (tag === 10 || tag === 11) === (flags >> 6 === 0);
+    const stored = transformed ? base128() : length;
+    if (tag === 0) cmapAt = offset;
+    offset += stored;
+  }
+  const cmap = brotliDecompressSync(font.subarray(at, at + font.readUInt32BE(20))).subarray(cmapAt);
+  const points = new Set();
+  for (let i = 0; i < cmap.readUInt16BE(2); i++) {
+    const table = cmap.subarray(cmap.readUInt32BE(8 + i * 8));
+    if (table.readUInt16BE(0) !== 4) continue;
+    const size = table.readUInt16BE(6);
+    for (let seg = 0; seg < size; seg += 2) {
+      const end = table.readUInt16BE(14 + seg);
+      for (let code = table.readUInt16BE(16 + size + seg); code <= end && code < 0xffff; code++) points.add(code);
+    }
+  }
+  return points;
+}
+
+test("the static Plus Jakarta Sans and JetBrains Mono cuts carry the minus sign and arrows the controls use", () => {
+  for (const cut of ["plus-jakarta-sans-regular", "plus-jakarta-sans-semibold", "plus-jakarta-sans-bold", "jetbrains-mono-medium"]) {
+    const points = woff2CodePoints(path.join(HERE, `fonts/${cut}.woff2`));
+    for (const char of "A0−↑↓") assert.ok(points.has(char.codePointAt(0)), `${cut} has no ${char}`);
+    assert.equal(points.has(0x4e00), false, `${cut}: the reader tells missing characters apart`);
+  }
+});
+
+test("TV typography and placement parity: static TV font cuts, zero faux-bold weights, and Cinema OSD order", () => {
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const css = fs.readFileSync(new URL("./styles.css", import.meta.url), "utf8");
+
+  for (const fontFile of [
+    "fonts/fraunces-soft-semibold.woff2",
+    "fonts/plus-jakarta-sans-regular.woff2",
+    "fonts/plus-jakarta-sans-semibold.woff2",
+    "fonts/plus-jakarta-sans-bold.woff2",
+    "fonts/jetbrains-mono-medium.woff2",
+  ]) {
+    assert.ok(css.includes(fontFile), "styles.css loads TV font " + fontFile);
+    assert.ok(fs.existsSync(new URL("./" + fontFile, import.meta.url)), "font file exists: " + fontFile);
+  }
+  assert.ok(html.includes("fonts/fraunces-soft-semibold.woff2"), "Fraunces Soft SemiBold preloaded");
+  assert.ok(html.includes("fonts/jetbrains-mono-medium.woff2"), "JetBrains Mono Medium preloaded");
+  assert.match(css, /font-synthesis-weight:\s*none;/, "faux-bold disabled for static TV cuts");
+  assert.ok(!/font:\s*(400|500|700)\s+[^;]+var\(--font-display\)/.test(css), "every display rule maps to Fraunces 600");
+  assert.ok(!/font:\s*(400|600|700)\s+[^;]+var\(--font-mono\)/.test(css), "every mono rule maps to JetBrains Mono 500");
+
+  const timesIdx = html.indexOf('class="watch-fs-times"');
+  const scrubIdx = html.indexOf('id="watch-fs-scrub"');
+  const rowIdx = html.indexOf('class="watch-fs-row"');
+  assert.ok(timesIdx > 0 && timesIdx < scrubIdx && scrubIdx < rowIdx, "OSD order: times -> scrub -> controls");
+});
+
+test("desktop Remote and Browse keep the same horizontal layout across tabs", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const normalize = value => value.replace(/\s+/g, " ").trim();
+  const rules = [];
+  const stack = [];
+  let start = 0;
+  for (let i = 0; i < css.length; i++) {
+    if (css[i] === "{") {
+      stack.push(normalize(css.slice(start, i)));
+      start = i + 1;
+    } else if (css[i] === "}") {
+      const selector = stack.pop();
+      const body = normalize(css.slice(start, i));
+      if (body && !selector.startsWith("@")) rules.push({ selector, body, media: stack.join(" ") });
+      start = i + 1;
+    }
+  }
+  const value = (selector, property) => {
+    let result;
+    for (const rule of rules) {
+      if (!rule.selector.split(",").map(s => s.trim()).includes(selector)) continue;
+      if (!["", "@media (min-width: 768px) and (min-height: 540px)", "@media (min-width: 900px) and (min-height: 540px)"].includes(rule.media)) continue;
+      for (const declaration of rule.body.split(";")) {
+        const colon = declaration.indexOf(":");
+        if (colon > 0 && declaration.slice(0, colon).trim() === property) result = declaration.slice(colon + 1).trim();
+      }
+    }
+    return result;
+  };
+  const remote = '.app[data-mode="remote"]:not([data-here="true"])';
+  const browse = '.app[data-mode="browse"]';
+  assert.equal(value(remote, "max-width"), "1200px");
+  assert.equal(value(remote, "max-width"), value(browse, "max-width"));
+  assert.equal(value(remote, "padding"), undefined);
+  assert.equal(value(browse, "padding"), undefined);
+  assert.equal(value("html", "scrollbar-gutter"), "stable");
+});
+
+test("the mode bar is never hidden, so Browse stays one tap away in a sideways Watch Here", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.doesNotMatch(css, /\.modebar(?:\[[^\]]*\])? \{[^}]*(?:display: none|visibility: hidden)/);
+});
+
+test("Retry after a stalled growing playlist asks the Brain for a new one, and is offered again when that stalls too", async (t) => {
+  let up = true;
+  const base = { ...SESSION, lane: "remux", playlist: "event", url: "/api/v1/watch/s1/index.m3u8", mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"' };
+  const { remote, video, sent, mse, clock } = await catchRemux(t, {
+    playlist: "event", start: 100, count: 1,
+    overrides: {
+      "POST /api/v1/watch/s1/resume": (body) => (up ? [200, { ...base, start_secs: body.position_secs, offset_secs: body.position_secs }] : [502, { error: "down" }]),
+    },
+  });
+  const retry = remote.elementById("watch-retry-btn");
+  const hold = remote.elementById("watch-hold");
+  await clock.advance(28000);
+  await clock.advance(28000);
+  assert.match(hold.textContent, /Playback stalled here/);
+  assert.equal(retry.hidden, false);
+  assert.equal(sent("/resume").length, 1, "only the automatic recovery so far");
+
+  // The Brain is down: the request goes out, fails, and Retry comes back.
+  up = false;
+  retry.dispatch("click");
+  assert.equal(retry.hidden, true, "one tap, one attempt");
+  await settle();
+  assert.deepEqual(sent("/resume").map((r) => r.body), [{ position_secs: 100 }, { position_secs: 100 }]);
+  assert.match(hold.textContent, /Playback stalled here/);
+  assert.equal(retry.hidden, false);
+
+  // It answers again: a new player starts where the old one stopped, and plays.
+  up = true;
+  const players = mse.sources.length;
+  retry.dispatch("click");
+  await settle();
+  assert.equal(sent("/resume").length, 3);
+  assert.equal(mse.sources.length, players + 1);
+  mse.sources.at(-1).open();
+  video.dispatch("loadedmetadata");
+  await clock.advance(0);
+  video.dispatch("playing");
+  assert.equal(video.paused, false);
+  assert.equal(hold.textContent, "");
+  assert.equal(retry.hidden, true);
+  assert.equal(remote.api.watchState.lane.kind, "mse");
+});
+
+test("Retry on a complete playlist or a plain file loads it again from the same moment", async (t) => {
+  const vod = await catchRemux(t, { start: 40, rangeFor: fixtureRange });
+  await vod.clock.advance(28000);
+  await vod.clock.advance(28000);
+  assert.equal(vod.remote.elementById("watch-retry-btn").hidden, false);
+  const loads = vod.sent("/index.m3u8").length;
+  vod.remote.elementById("watch-retry-btn").dispatch("click");
+  await vod.clock.advance(0);
+  assert.equal(vod.sent("/index.m3u8").length, loads + 1);
+  assert.equal(vod.sent("/resume").length, 0, "a complete playlist needs no new one");
+  assert.equal(vod.remote.api.watchState.pendingSeek, 40);
+
+  const { remote, video } = await caught();
+  const sources = [];
+  let src = video.src;
+  Object.defineProperty(video, "src", { configurable: true, get: () => src, set: (next) => { src = next; sources.push(next); } });
+  video.currentTime = 4400;
+  video.dispatch("error"); // the automatic recovery
+  assert.equal(sources.length, 1);
+  video.dispatch("error");
+  const retry = remote.elementById("watch-retry-btn");
+  assert.equal(retry.hidden, false);
+  assert.equal(remote.elementById("watch").dataset.state, "handoff");
+  retry.dispatch("click");
+  assert.equal(sources.length, 2);
+  assert.match(sources[1], /\/api\/v1\/watch\/s1\/file/);
+  assert.equal(retry.hidden, true);
+  video.dispatch("loadedmetadata");
+  assert.equal(video.currentTime, 4400);
+  await settle();
+  video.dispatch("playing");
+  assert.equal(remote.elementById("watch").dataset.state, "playing");
+  assert.equal(remote.elementById("watch-hold").textContent, "");
+  video.dispatch("error");
+  video.dispatch("error");
+  assert.equal(retry.hidden, false, "a second failure offers Retry again");
+});
+
+test("Skip Intro reads the Brain's episode marks in milliseconds and follows the viewer's skip setting", async () => {
+  const marks = { segments: [
+    { kind: "recap", source: "intro_db", start_ms: 10000, end_ms: 40500 },
+    { kind: "intro", source: "chapter", start_ms: 60000, end_ms: 150250 },
+    { kind: "credits", source: "intro_db", start_ms: 7000000, end_ms: 7400000 },
+    { kind: "intro", source: "user", start_ms: null, end_ms: 90000 },
+  ] };
+  const start = async (mode, session = {}) => {
+    const route = "GET /api/v1/series/1399/season/1/episode/1/segments";
+    const watching = { ...SESSION, ...session };
+    const harness = watchRemote(catchRoutes({
+      "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", state: "confirmed", watch: watching }],
+      "GET /api/v1/watch/s1": () => [200, watching],
+      [route]: () => [200, marks],
+    }));
+    const { remote, video } = harness;
+    if (mode) remote.api.applyPlaybackPrefs({ skip_segments: mode });
+    await remote.api.connect();
+    remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+    await settle();
+    remote.elementById("catch-here").dispatch("click");
+    await settle();
+    video.dispatch("loadedmetadata");
+    video.dispatch("playing");
+    await settle();
+    const at = (seconds) => { video.currentTime = seconds; video.dispatch("timeupdate"); return video.currentTime; };
+    return { ...harness, at, pill: remote.elementById("watch-skip-pill"), label: remote.elementById("watch-skip-label"), asked: harness.calls.filter((c) => c.path.includes("/segments")) };
+  };
+
+  const ask = await start();
+  assert.deepEqual(ask.asked.map((c) => c.path), ["/api/v1/series/1399/season/1/episode/1/segments?actual_duration_ms=7440000"]);
+  assert.equal(ask.at(5), 5);
+  assert.equal(ask.pill.hidden, true);
+  assert.equal(ask.at(20), 20, "asking never moves the picture");
+  assert.equal(ask.pill.hidden, false);
+  assert.equal(ask.label.textContent, "Skip recap");
+  ask.at(70);
+  assert.equal(ask.label.textContent, "Skip intro");
+  ask.pill.dispatch("click");
+  assert.equal(ask.video.currentTime, 150.25);
+  assert.equal(ask.pill.hidden, true);
+  assert.equal(ask.at(7100), 7100);
+  assert.equal(ask.pill.hidden, true, "credits are not an intro");
+
+  const intros = await start("auto_intros");
+  assert.equal(intros.at(20), 20, "a recap is left to the viewer");
+  assert.equal(intros.pill.hidden, false);
+  intros.video.paused = true;
+  assert.equal(intros.at(61), 61, "never while paused");
+  intros.video.paused = false;
+  assert.equal(intros.at(61), 150.25);
+  assert.equal(intros.at(70), 70, "going back into it is a choice");
+  assert.equal(intros.pill.hidden, false);
+
+  const all = await start("auto_all");
+  assert.equal(all.at(20), 40.5);
+  assert.equal(all.at(61), 150.25);
+
+  const off = await start("off");
+  assert.equal(off.asked.length, 0);
+  assert.equal(off.at(70), 70);
+  assert.equal(off.pill.hidden, true);
+
+  const film = await start("auto_all", { media_id: "movie:603", season: undefined, episode: undefined });
+  assert.equal(film.asked.length, 0);
+});
+
+test("captions on a paused picture change with their timing at once, and with the browser's own cue changes", async () => {
+  const { remote, video, row, api } = await timedSubtitle();
+  const { document } = remote.sandbox;
+  const create = document.createElement;
+  document.createElement = (tag) => {
+    const node = create(tag);
+    let own = "";
+    Object.defineProperty(node, "textContent", {
+      get: () => own || node.children.map((child) => child.textContent).join(""),
+      set: (text) => { own = text; },
+    });
+    return node;
+  };
+  const shown = () => remote.elementById("watch-sub-bottom").children.map((cue) => cue.textContent);
+  video.paused = true;
+  video.currentTime = 121;
+  video.dispatch("timeupdate");
+  assert.deepEqual(shown(), ["clock"]);
+  // No timeupdate from here on: the picture is paused.
+  await row(/Original timing/);
+  assert.deepEqual(shown(), ["original"]);
+  await row(/Time to this file/);
+  assert.deepEqual(shown(), ["clock"]);
+
+  const listeners = {};
+  const track = { mode: "disabled", cues: [], addCue() {}, removeCue() {}, addEventListener: (type, run) => { listeners[type] = run; } };
+  video.addTextTrack = () => track;
+  api.watchState.subTrack = null;
+  await row(/^Off/);
+  assert.deepEqual(shown(), []);
+  await row(/^English/);
+  video.currentTime = 200;
+  listeners.cuechange();
+  assert.deepEqual(shown(), []);
+  video.currentTime = 121;
+  listeners.cuechange();
+  assert.deepEqual(shown(), ["clock"]);
+});
+
+test("the provider check button resets both of its labels, and the short one on phones is a real name", async () => {
+  const probes = [];
+  const { connect, remote, node } = profileFixture({
+    "GET /api/v1/diagnostics": (_body, calls) => (calls.at(-1).path.includes("probe=1")
+      ? new Promise((resolve) => { probes.push(resolve); })
+      : [200, { slots: [], devices: [] }]),
+  });
+  const labels = () => [node("diag-probe-label").textContent, node("diag-probe-label-short").textContent, node("diag-probe").disabled];
+  const idle = ["Run live provider checks", "Run checks", false];
+  const busy = ["Checking providers…", "Checking…", true];
+  await connect();
+  remote.api.openSetupSheet("diagnostics");
+  await settle();
+  for (const reply of [[200, { slots: [], devices: [] }], [500, { error: "no" }]]) {
+    node("diag-probe").dispatch("click");
+    assert.deepEqual(labels(), busy);
+    await settle();
+    probes.pop()(reply);
+    await settle();
+    assert.deepEqual(labels(), idle, `after a ${reply[0]}`);
+  }
+  // Reopening the tab replaces a check still in flight.
+  node("diag-probe").dispatch("click");
+  await settle();
+  remote.api.setActiveSetupTab("diagnostics", { load: true });
+  assert.deepEqual(labels(), idle);
+  await settle();
+  probes.pop()([200, { slots: [], devices: [] }]);
+  await settle();
+  assert.deepEqual(labels(), idle);
+
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const button = /<button[^>]*id="diag-probe"[\s\S]*?<\/button>/.exec(html)[0];
+  for (const [span] of button.matchAll(/<span[^>]*>/g)) assert.doesNotMatch(span, /aria-hidden/, "whichever label shows names the button");
+});
+
+test("an Up Next episode opens with its Play label already fitted, before any detail arrives", async () => {
+  const { connect, node, remote } = profileFixture({ "GET /api/v1/series/1399": () => new Promise(() => {}) });
+  await connect();
+  const label = node("title-play-label");
+  const open = () => node("title-sheet").open;
+  // A closed dialog has no layout: both widths read 0.
+  Object.defineProperty(label, "clientWidth", { configurable: true, get: () => (open() ? 160 : 0) });
+  Object.defineProperty(label, "scrollWidth", { configurable: true, get: () => (open() ? label.textContent.length * 8 : 0) });
+  remote.api.openTitle(remote.api.titleFromItem(GOT), { season: 1, episode: 2 });
+  assert.equal(label.textContent, "Play on TV · S1 E2");
+  assert.match(node("title-play").getAttribute("aria-label"), /^Play on Living Room · S01 · E02/);
 });

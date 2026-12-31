@@ -382,6 +382,14 @@ async fn load_tmdb_context(
     }
 }
 
+/// Every episode Cinemeta lists for a show, in its (IMDb) numbering.
+pub(crate) async fn cinemeta_episodes(
+    state: &Arc<BrainState>,
+    imdb_id: &str,
+) -> Option<Vec<CinemetaEpisode>> {
+    fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb_id).await
+}
+
 pub(crate) async fn fetch_cinemeta_from(
     state: &Arc<BrainState>,
     base_url: &str,
