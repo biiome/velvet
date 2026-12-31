@@ -2600,13 +2600,13 @@ fn evaluate_movie_release(
             return today.signed_duration_since(theatrical).num_days()
                 >= DIGITAL_RELEASE_FALLBACK_DAYS;
         }
-        return year.is_some_and(|y| i32::from(y) < today.year());
+        return year.is_none_or(|y| i32::from(y) < today.year());
     }
     if has_tmdb {
         if let Some(p) = premiere {
             return today.signed_duration_since(p).num_days() >= DIGITAL_RELEASE_FALLBACK_DAYS;
         }
-        return year.is_some_and(|y| i32::from(y) < today.year());
+        return year.is_none_or(|y| i32::from(y) < today.year());
     }
     true
 }
