@@ -4566,7 +4566,8 @@ impl BrainState {
             });
         velvet_ranker::rank_candidates_v2_for_profile(&mut candidates, device, &room, &signals);
         if let Some(mut order) = orig_order {
-            restore_addon_stream_order(&mut candidates, &mut order);
+            let prefer_4k = device.device_class.is_tv() && device.max_height >= 2160;
+            restore_addon_stream_order(&mut candidates, &mut order, prefer_4k);
         }
         // On LAN phone resolves, clarify over-link vetoes so Choose Source doesn't blame
         // the home network ("Too heavy for this connection") when the cap is phone-sized.
@@ -5683,17 +5684,19 @@ const FOREIGN_ONLY_LANGUAGE_PENALTY: i32 = 650;
 fn restore_addon_stream_order(
     candidates: &mut [StreamCandidate],
     orig_order: &mut HashMap<(String, Option<u32>), VecDeque<usize>>,
+    prefer_4k: bool,
 ) {
     let mut keyed: Vec<(u8, usize, usize)> = candidates
         .iter()
         .enumerate()
         .map(|(cur_idx, c)| {
+            let is_4k = prefer_4k && c.parsed.resolution >= 2160;
             let tier = if c.veto == 0 && c.score > 0 && c.cached {
-                0
+                if is_4k { 0 } else { 1 }
             } else if c.veto == 0 && c.score > 0 {
-                1
+                if is_4k { 2 } else { 3 }
             } else {
-                2
+                4
             };
             let orig_idx = orig_order
                 .get_mut(&(c.id.clone(), c.file_idx))
@@ -6833,12 +6836,19 @@ mod tests {
             .await
             .unwrap(),
         );
-        let device = DeviceProfile {
+        let tv_4k = DeviceProfile {
             max_width: 3840,
             max_height: 2160,
             supports_av1: false,
             supports_hevc: true,
-            ..DeviceProfile::fire_tv_aftdct31("tv")
+            ..DeviceProfile::fire_tv_aftdct31("tv-4k")
+        };
+        let tv_1080 = DeviceProfile {
+            max_width: 1920,
+            max_height: 1080,
+            supports_av1: false,
+            supports_hevc: true,
+            ..DeviceProfile::fire_tv_aftdct31("tv-1080")
         };
         let addon_cand = |hex: &str, title: &str, cached: bool| -> StreamCandidate {
             let mut c = candidate(title, Some(title), 0, cached);
@@ -6849,16 +6859,16 @@ mod tests {
             c
         };
 
-        // 1. Series: AIOStreams returns 1080p first, then 2160p, then uncached, and an
-        //    unsupported AV1 stream at #0 -> AV1 is vetoed to the bottom, and the first
-        //    playable cached AIOStreams stream (1080p) stays #0 ahead of 2160p.
+        // 1. 4K TV: picks the first playable cached 4K stream in AIOStreams' order
+        //    (skipping an unsupported AV1 4K stream), keeping 4K streams in AIOStreams
+        //    order ahead of 1080p streams, uncached streams, and vetoed streams.
         let series_req = v2_request(MediaKind::Series, "The Blacklist", Some(1), Some(5));
-        let ranked = brain
+        let ranked_4k = brain
             .rank_with_goose_v2(
                 vec![
                     addon_cand(
                         "00000000000000000000000000000001",
-                        "The.Blacklist.S01E05.1080p.WEB-DL.AV1-GRP.mkv",
+                        "The.Blacklist.S01E05.2160p.WEB-DL.AV1-GRP.mkv",
                         true,
                     ),
                     addon_cand(
@@ -6868,6 +6878,11 @@ mod tests {
                     ),
                     addon_cand(
                         "00000000000000000000000000000003",
+                        "The.Blacklist.S01E05.The.Courier.No.85.2160p.AMZN.WEB-DL.DDP5.1.H.265-XEBEC.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000006",
                         "The.Blacklist.S01E05.2160p.WEB-DL.2xRus.Eng.TrollUHD-ULTRAHDCLUB.mkv",
                         true,
                     ),
@@ -6884,35 +6899,65 @@ mod tests {
                     ),
                 ],
                 &series_req,
-                &device,
+                &tv_4k,
                 Some("en"),
                 (2700, true),
                 (Some(1), Some(5)),
             )
             .await;
-        let ids: Vec<&str> = ranked.iter().map(|c| c.id.as_str()).collect();
+        let ids_4k: Vec<&str> = ranked_4k.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
-            ids,
+            ids_4k,
             vec![
-                "aiostreams:play:00000000000000000000000000000002",
                 "aiostreams:play:00000000000000000000000000000003",
+                "aiostreams:play:00000000000000000000000000000006",
+                "aiostreams:play:00000000000000000000000000000002",
                 "aiostreams:play:00000000000000000000000000000005",
                 "aiostreams:play:00000000000000000000000000000004",
                 "aiostreams:play:00000000000000000000000000000001",
             ]
         );
-        assert!(ranked[0].cached && ranked[0].score > 0 && ranked[0].veto == 0);
-        assert_eq!(ranked[4].veto, velvet_ranker::VETO_CODEC_UNSUPPORTED);
+        assert!(ranked_4k[0].cached && ranked_4k[0].score > 0 && ranked_4k[0].veto == 0);
+        assert_eq!(ranked_4k[5].veto, velvet_ranker::VETO_CODEC_UNSUPPORTED);
+
+        // 1b. 1080p TV: keeps AIOStreams' 1080p stream #0 and vetoes 4K streams.
+        let ranked_1080 = brain
+            .rank_with_goose_v2(
+                vec![
+                    addon_cand(
+                        "00000000000000000000000000000007",
+                        "The.Blacklist.S01E05.1080p.NF.WEB-DL.DDP5.1.H.264-NTb.mkv",
+                        true,
+                    ),
+                    addon_cand(
+                        "00000000000000000000000000000008",
+                        "The.Blacklist.S01E05.2160p.AMZN.WEB-DL.DDP5.1.H.265-XEBEC.mkv",
+                        true,
+                    ),
+                ],
+                &series_req,
+                &tv_1080,
+                Some("en"),
+                (2700, true),
+                (Some(1), Some(5)),
+            )
+            .await;
+        assert_eq!(
+            ranked_1080[0].id,
+            "aiostreams:play:00000000000000000000000000000007"
+        );
+        assert_eq!(ranked_1080[1].veto, velvet_ranker::VETO_OVER_RESOLUTION);
 
         // 2. Movie: an alternate/foreign-titled #1 pick from AIOStreams is NOT dropped by
-        //    the English movie title token filter and stays #0.
+        //    the English movie title token filter and stays #0 when no 4K stream exists
+        //    (and on a 4K TV, a 4K alternate-titled stream wins ahead of 1080p).
         let movie_req = v2_request(MediaKind::Movie, "Parasite", None, None);
         let movie_ranked = brain
             .rank_with_goose_v2(
                 vec![
                     addon_cand(
                         "00000000000000000000000000000010",
-                        "Gisaengchung.2019.1080p.BluRay.x264-GRP.mkv",
+                        "Gisaengchung.2019.2160p.UHD.BluRay.x265-GRP.mkv",
                         true,
                     ),
                     addon_cand(
@@ -6922,7 +6967,7 @@ mod tests {
                     ),
                 ],
                 &movie_req,
-                &device,
+                &tv_4k,
                 Some("ko"),
                 (7920, true),
                 (None, None),
@@ -6951,7 +6996,7 @@ mod tests {
                     ),
                 ],
                 &series_req,
-                &device,
+                &tv_4k,
                 Some("en"),
                 (2700, true),
                 (Some(1), Some(5)),

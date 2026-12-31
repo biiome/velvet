@@ -67,7 +67,7 @@ When `builtin_scrapers` is disabled and a custom Stremio addon (such as AIOStrea
   - In `rank_with_goose_v2_signals`, activates automatically when `!self.plugins.builtin_scrapers_enabled() && self.plugins.active_addon_count() > 0`.
   - Still runs `velvet_ranker::rank_candidates_v2_for_profile` so every stream receives full UI metadata (`parsed`, `provenance`, `print`, `optical_badge`, `why`) and hardware compatibility vetoes (unsupported codec, Hi10p, DV FEL, over-resolution, over-bitrate, CAM, 3D, AVI).
   - Keeps addon streams intact through the English movie title-token filter and trusts the addon's episode matcher (avoiding false `VETO_IDENTITY_AMBIGUOUS` vetoes on playback links).
-  - `restore_addon_stream_order` immediately restores input order partitioned into three tiers: feasible cached streams (first one becomes `auto_play`) → feasible uncached streams → hardware-vetoed streams (at bottom with `veto_line` intact). Owned local/adapter files still precede remote streams when present.
+  - `restore_addon_stream_order` immediately restores input order: on 4K TVs (`device_class.is_tv() && max_height >= 2160`), feasible cached 4K streams (`resolution >= 2160`) come first in exact addon order followed by feasible cached non-4K streams in addon order (so the first playable 4K stream becomes `auto_play`, with clean fallback when no 4K exists); on 1080p TVs and browsers, feasible cached streams stay in exact addon order. Uncached and hardware-vetoed streams follow at the bottom with `veto_line` intact. Owned local/adapter files still precede remote streams when present.
 
 ### D. Fork-Scoped Self-Updater & GitHub Actions Pi Release
 
@@ -129,7 +129,7 @@ systemctl --user status velvet-brain.service --no-pager
 
 1. **REMUX filter:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` for a popular 4K movie should return `0` REMUX candidates; `POST /api/v1/streams/play` with a REMUX candidate should return HTTP `422` (`REMUX_DISABLED`).
 2. **Digital-release filter:** `GET http://127.0.0.1:7420/api/v1/home` should not list upcoming or theatrical-only movies in `warm-movies`.
-3. **AIOStreams order preservation:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` with `builtin_scrapers = false` and AIOStreams active should keep AIOStreams' exact stream order for feasible cached streams and pick AIOStreams' first playable cached stream as `auto_play`.
+3. **AIOStreams order preservation:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` with `builtin_scrapers = false` and AIOStreams active should pick AIOStreams' first playable cached 4K stream on 4K TVs (`max_height >= 2160`, falling back to non-4K in addon order when no 4K exists) and AIOStreams' first playable cached stream on 1080p TVs.
 
 ### TV Provisioning Notes
 
