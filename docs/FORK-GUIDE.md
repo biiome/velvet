@@ -131,6 +131,7 @@ systemctl --user status velvet-brain.service --no-pager
 
 1. **REMUX filter:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` for a popular 4K movie should return `0` REMUX candidates; `POST /api/v1/streams/play` with a REMUX candidate should return HTTP `422` (`REMUX_DISABLED`).
 2. **Digital-release filter:** `GET http://127.0.0.1:7420/api/v1/home` should not list upcoming or theatrical-only movies in `warm-movies`.
+3. **Original-audio ranking:** `POST http://127.0.0.1:7420/api/v1/streams/resolve` should select clean original-language streams across English (*The Blacklist*), Hindi (*Jawan*, *DDLJ*), and Korean (*Parasite*) titles — demoting `2xRus.Eng` / `3xRus.Eng` / `MULTi VFF` repacks below clean native releases and vetoing foreign-only dubs (`3Rus`, `2xRus`, `NewStudio`, `BLUEBIRD`, `VOSTFR`).
 
 ### TV Provisioning Notes
 
@@ -175,8 +176,8 @@ git fetch upstream --tags
 git checkout -b upgrade/vX.Y.Z
 git rebase upstream/master   # or: git rebase vX.Y.Z
 ```
-- Resolve any merge conflicts while preserving both fork features (REMUX blocking + digital-release filtering).
-- If `rust-toolchain.toml` bumped the Rust version, make sure the build PC installs the new pinned toolchain (`rustup target add aarch64-unknown-linux-gnu`) before cross-compiling.
+- Resolve any merge conflicts while preserving all fork features (REMUX blocking, digital-release filtering, and original-audio ranking / foreign-dub filtering).
+- If `rust-toolchain.toml` bumped the Rust version, make sure the build PC installs the new pinned toolchain (`rustup target add aarch64-unknown-linux-gnu`) before cross-compiling (or offload the ARM64 build to GitHub Actions via `gh workflow run pi-release.yml -R biiome/velvet --ref master`).
 
 ### 4. Verify Contracts, Hygiene, and Tests
 - On Pi: run `cargo fmt --check`, `python3 scripts/check-contracts.py`, and `bash scripts/check-hygiene.sh`.
@@ -189,7 +190,7 @@ Download `velvet-plugins.tar.gz` and `SHA256SUMS.txt` from the matching `getvelv
 1. Atomically swap `~/.local/bin/velvet-brain` and run `systemctl --user restart velvet-brain.service`.
 2. Run `velvet-brain doctor --probe --json` and verify:
    - `brain_reachable: true`, `config_ok: true`, updated `version`, `TMDb` & `TorBox` slots `status: "ok"`.
-   - Live REMUX filter & digital-release filter smoke tests pass.
+   - Live REMUX filter, digital-release filter, and original-audio ranking smoke tests pass.
 3. Update TV APKs (`velvet-tv.apk` from the matching release) when desired, and verify connected TVs in `doctor --json`.
 4. Merge/fast-forward `upgrade/vX.Y.Z` into `master` and push to `origin` (`biiome/velvet`) — use `--force-with-lease` only if you rebased already-pushed fork commits; otherwise prefer a normal merge commit on `master` to avoid rewriting published history.
 
