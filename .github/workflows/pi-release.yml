@@ -79,6 +79,16 @@ jobs:
           echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
           echo "Resolved tag=${RAW_TAG}, version=${VERSION}, publish=${PUBLISH}"
 
+      - name: Install build & test tools (ffmpeg)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+          ffmpeg -hide_banner -version | head -n 1
+
       - name: Install Rust toolchain from rust-toolchain.toml
         shell: bash
         run: |
@@ -95,10 +105,12 @@ jobs:
       - name: Run velvet-brain unit tests
         shell: bash
         env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
           VELVET_SKIP_PLUGINS: "1"
         run: |
           set -euo pipefail
-          cargo test -p velvet-brain --locked --lib
+          cargo test -p velvet-brain --locked --lib -- --test-threads=4
 
       - name: Build release velvet-brain (aarch64)
         shell: bash
