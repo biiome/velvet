@@ -59,7 +59,19 @@ Movies that have not yet been released digitally (future releases or theatrical-
   - `search` (all search paths) and `recall` (local-only cache check so theatrical-only titles never flash before `/api/v1/search` merges).
   - `filter_discovery` (`/api/v1/discovery` lens pages, active for both restricted and unrestricted profiles).
 
-### C. Fork-Scoped Self-Updater & GitHub Actions Pi Release
+### C. Original-Audio Stream Ranking & Foreign-Dub Filtering
+
+Ensures playback always prefers the title's original audio language (e.g. English for *The Blacklist*, Hindi for Bollywood films, Korean for Korean titles, Russian for Russian titles) and never auto-plays Russian or other foreign-dubbed releases.
+
+- **Release-name language classification ([`crates/velvet-brain/src/lib.rs`](../crates/velvet-brain/src/lib.rs)):**
+  - `classify_release_language` (`ReleaseLangFit::Clean` / `ForeignTaggedMulti` / `ForeignOnly`) resolves the desired audio language from `audio_mode`, explicit `preferred_audio_lang`, and TMDb/Trakt `original_language`.
+  - Recognizes counted/prefixed multi-track tags (`2xRus`, `3xRus`, `3Rus`, `2xUkr`, `14xRUS`), Russian dubbing studios and CIS tracker repacks (`NewStudio`, `LostFilm`, `Baibako`, `ULTRAHDCLUB`, `BLUEBIRD`, `RGzsRutracker`, `ExKinoRay`, etc.), Cyrillic script on non-Cyrillic titles, and expanded regional languages (`Telugu`, `Tamil`, `Korean`, `Hungarian`, `Czech`, `VOSTFR`, etc.) while skipping title words (e.g. *"Russian Doll"*) and subtitle tags (`Eng.Subs`, `Sub.Eng`, `ESub`).
+  - In `rank_with_goose_v2_signals`:
+    - Clean original/untagged releases keep `lang_fit = 2`.
+    - Foreign-tagged multi-audio repacks (`2xRus.Eng.TrollUHD-ULTRAHDCLUB`, `3xRus.Eng`, `HUN.ENG`, `MULTi VFF`) and understood non-original dubs (e.g. English dub on a Hindi/Korean title) are demoted to `lang_fit = 1` so clean native releases win regardless of audio codec tie-breaks.
+    - Foreign-only dubs (`3Rus`, `2xRus`, `NewStudio`, `BLUEBIRD`, `VOSTFR`, `Telugu` on a Hindi film) get `lang_fit = 0` and `lang_unfit = true` (`VETO_NO_TARGET_SUB_OR_AUDIO`) for remote candidates so they are never auto-played.
+
+### D. Fork-Scoped Self-Updater & GitHub Actions Pi Release
 
 - **Updater target ([`crates/velvet-brain/src/update_check.rs`](../crates/velvet-brain/src/update_check.rs)):** `GITHUB_OWNER` is set to `"biiome"` so `velvet-brain update` and background update checks target `biiome/velvet` releases instead of upstream `getvelvet/velvet`.
 - **Automated ARM64 CI releases ([`.github/workflows/pi-release.yml`](../.github/workflows/pi-release.yml)):** Runs on `ubuntu-24.04-arm`, executes `velvet-brain` library tests, builds the release binary with `VELVET_BUILD_VERSION`, packages `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` + `SHA256SUMS.txt`, and publishes a GitHub Release on `biiome/velvet` (triggered via `pi-vX.Y.Z` tags or manual `workflow_dispatch`).

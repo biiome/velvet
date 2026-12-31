@@ -4351,15 +4351,17 @@ impl BrainState {
                         wrestling_target.as_ref(),
                     ),
                 };
-                let foreign = is_foreign_only_release(
+                let release_lang = classify_release_language(
                     &c.raw_title,
                     c.filename.as_deref(),
                     kind,
+                    room.audio_mode,
                     &wanted_lang,
                     audio_lang.as_deref(),
                     native_lang.as_deref(),
                     &title_tokens,
                 );
+                let foreign = release_lang == ReleaseLangFit::ForeignOnly;
                 let canon_hash = c.info_hash.as_deref().and_then(|h| {
                     local::local_uid(h)
                         .map(str::to_owned)
@@ -4447,6 +4449,8 @@ impl BrainState {
                                 (0, !is_owned && fact_is_specific)
                             } else if foreign {
                                 (0, false)
+                            } else if release_lang == ReleaseLangFit::ForeignTaggedMulti {
+                                (1, false)
                             } else {
                                 (2, false)
                             }
@@ -4479,12 +4483,18 @@ impl BrainState {
                                 (2, false)
                             } else if foreign {
                                 (0, false)
+                            } else if release_lang == ReleaseLangFit::ForeignTaggedMulti {
+                                (1, false)
                             } else {
                                 (2, false)
                             }
                         }
                     },
-                    None => (if foreign { 0 } else { 2 }, false),
+                    None => match release_lang {
+                        ReleaseLangFit::Clean => (2, false),
+                        ReleaseLangFit::ForeignTaggedMulti => (1, false),
+                        ReleaseLangFit::ForeignOnly => (0, !is_owned),
+                    },
                 };
                 let lang_unfit = lang_unfit
                     || (fact_is_specific
@@ -5740,37 +5750,168 @@ pub fn refine_ranked_candidates_with_languages(
     candidates
 }
 
-fn is_foreign_only_release(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseLangFit {
+    /// Clean original/preferred release, untagged release, or neutral multi-audio
+    /// release with no foreign-dub/repack markers.
+    Clean,
+    /// Multi-audio repack with explicit foreign-language/tracker markers alongside
+    /// the desired language or `MULTI`/`DUAL` (e.g. `2xRus.Eng.TrollUHD-ULTRAHDCLUB`,
+    /// `3xRus.Eng`, `HUN.ENG`, `MULTi.VFF`), or an understood non-original dub
+    /// (e.g. English dub of a Hindi/Korean title when Original audio is wanted).
+    ForeignTaggedMulti,
+    /// Explicitly tagged with non-desired foreign language(s), dubbing studio, or
+    /// foreign tracker only, without advertising the desired audio language.
+    ForeignOnly,
+}
+
+fn contains_cyrillic(text: &str) -> bool {
+    text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+}
+
+fn is_cyrillic_language(code: &str) -> bool {
+    matches!(code, "ru" | "uk" | "bg" | "sr" | "be" | "mk" | "kk")
+}
+
+/// Strip leading multi-track count prefixes like `2xrus`, `3xrus`, `3rus`, `14xrus`,
+/// `2xeng`, `2xukr` when the remaining suffix is at least 3 ASCII letters.
+fn strip_lang_count_prefix(tok: &str) -> &str {
+    let bytes = tok.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && i < 2 && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return tok;
+    }
+    if i < bytes.len() && bytes[i] == b'x' {
+        i += 1;
+    }
+    let rest = &tok[i..];
+    if rest.len() >= 3 && rest.bytes().all(|b| b.is_ascii_alphabetic()) {
+        rest
+    } else {
+        tok
+    }
+}
+
+fn is_sub_marker_token(tok: &str) -> bool {
+    matches!(tok, "sub" | "subs" | "subtitle" | "subtitles" | "subbed")
+}
+
+/// Map a normalized release-name token to an ISO 639-1 language code.
+/// Returns `(code, is_regional_release_marker)` where `is_regional_release_marker`
+/// identifies tags that always signal a regional/foreign release (dub studios,
+/// regional subtitle burns, trackers) rather than a generic language code that
+/// can appear in `Eng.Subs` / `Sub.Eng`.
+fn token_lang_code(tok: &str, kind: MediaKind) -> Option<(&'static str, bool)> {
+    let base = strip_lang_count_prefix(tok);
+    match base {
+        // Explicit regional release markers / subtitle burns
+        "chs" | "cht" | "big5" => Some(("zh", true)),
+        "vff" | "vfq" | "vfi" | "vf2" | "vfb" | "truefrench" | "subfrench" | "vostfr" => {
+            Some(("fr", true))
+        }
+        "dlger" | "gerdub" | "subger" => Some(("de", true)),
+        "subita" | "itadub" => Some(("it", true)),
+        "subesp" | "espdub" | "latino" | "castellano" => Some(("es", true)),
+        "dublado" | "ptbr" => Some(("pt", true)),
+        "lektor" | "napisy" => Some(("pl", true)),
+        "czdub" => Some(("cs", true)),
+        "rusdub" | "dubrus" | "subrus" => Some(("ru", true)),
+        // Russian dubbing studios & Russian tracker repack groups
+        "lostfilm" | "newstudio" | "baibako" | "alexfilm" | "jaskier" | "coldfilm" | "kerob"
+        | "hdrezka" | "amedia" | "novafilm" | "kurajbambey" | "kurbambey" | "redheadsound"
+        | "viruseproject" | "ideafilm" | "sunshineteam" | "anidub" | "anilibria" | "studioband"
+        | "shiza" | "kinopub" | "filiza" | "novamedia" | "soundfilm" | "rufilm" | "kudryavtsev"
+        | "serbin" | "gavrilov" | "volodarsky" | "russia" | "ultrahdclub" | "hdclub"
+        | "bluebird" | "rutracker" | "rgzsrutracker" | "kinozal" | "rutor" | "nnmclub"
+        | "selezen" | "megapeer" | "scarabey" | "exkinoray" | "dalemake" | "ash61" => {
+            Some(("ru", true))
+        }
+        // Generic language names & unambiguous 3-letter codes (skipped in `Sub`/`Subs` context)
+        "eng" | "english" => Some(("en", false)),
+        "chinese" | "mandarin" | "cantonese" | "chi" | "zho" => Some(("zh", false)),
+        "french" | "fre" | "fra" => Some(("fr", false)),
+        "german" | "ger" | "deu" => Some(("de", false)),
+        "italian" | "ita" => Some(("it", false)),
+        "spanish" | "esp" | "spa" => Some(("es", false)),
+        "portuguese" | "portugues" => Some(("pt", false)),
+        "russian" | "rus" => Some(("ru", false)),
+        "ukrainian" | "ukr" => Some(("uk", false)),
+        "polish" | "pol" => Some(("pl", false)),
+        "hindi" | "hin" => Some(("hi", false)),
+        "tamil" | "tam" => Some(("ta", false)),
+        "telugu" | "tel" => Some(("te", false)),
+        "malayalam" => Some(("ml", false)),
+        "kannada" => Some(("kn", false)),
+        "punjabi" | "panjabi" => Some(("pa", false)),
+        "bengali" | "bangla" => Some(("bn", false)),
+        "marathi" => Some(("mr", false)),
+        "gujarati" => Some(("gu", false)),
+        "korean" | "kor" => Some(("ko", false)),
+        "japanese" | "jpn" | "jap" if kind != MediaKind::Anime => Some(("ja", false)),
+        "hungarian" | "hun" => Some(("hu", false)),
+        "czech" | "cze" | "ces" | "cz" => Some(("cs", false)),
+        "turkish" | "tur" | "turkce" => Some(("tr", false)),
+        "arabic" | "ara" => Some(("ar", false)),
+        "dutch" | "nld" | "dut" | "flemish" | "vlaams" => Some(("nl", false)),
+        "swedish" | "swe" => Some(("sv", false)),
+        "danish" => Some(("da", false)),
+        "norwegian" => Some(("no", false)),
+        "finnish" => Some(("fi", false)),
+        "romanian" => Some(("ro", false)),
+        "greek" => Some(("el", false)),
+        "hebrew" | "heb" => Some(("he", false)),
+        "thai" => Some(("th", false)),
+        "vietnamese" => Some(("vi", false)),
+        "indonesian" => Some(("id", false)),
+        "persian" | "farsi" => Some(("fa", false)),
+        "bulgarian" => Some(("bg", false)),
+        "serbian" => Some(("sr", false)),
+        "croatian" => Some(("hr", false)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_release_language(
     raw_title: &str,
     filename: Option<&str>,
     kind: MediaKind,
+    audio_mode: velvet_ranker::AudioMode,
     wanted_lang: &str,
     preferred_audio_lang: Option<&str>,
     original_lang: Option<&str>,
     title_tokens: &HashSet<String>,
-) -> bool {
+) -> ReleaseLangFit {
+    use velvet_ranker::AudioMode;
+
     let combined = match filename {
         Some(f) => format!("{raw_title} {f}"),
         None => raw_title.to_string(),
     };
-    if combined.contains("[MULTI]") {
-        return false;
-    }
 
-    let mut tagged_langs: Vec<&'static str> = Vec::new();
-    let mut has_multi = false;
+    let mut meta_langs: Vec<&'static str> = Vec::new();
+    let mut explicit_langs: Vec<&'static str> = Vec::new();
+    let mut has_multi = combined.contains("[MULTI]");
 
-    // 1. Structured `[LANG:zh,en]` tags preserved by `plugins/common/stremio.mbt`.
-    if let Some(start) = combined.find("[LANG:")
-        && let Some(end) = combined[start + 6..].find(']')
+    // 1. Structured `[LANG:zh,en]` tags preserved by `plugins/common/stremio.mbt`
+    // and `velvet-plugins/src/addons.rs`. Strip them before tokenizing the release
+    // name so metadata-only tags stay distinguishable from filename/repack tags.
+    let mut stripped = combined.clone();
+    while let Some(start) = stripped.find("[LANG:")
+        && let Some(rel_end) = stripped[start + 6..].find(']')
     {
-        for part in combined[start + 6..start + 6 + end].split(',') {
+        let end = start + 6 + rel_end;
+        for part in stripped[start + 6..end].split(',') {
             if let Some(code) = static_lang_code(part.trim())
-                && !tagged_langs.contains(&code)
+                && !meta_langs.contains(&code)
             {
-                tagged_langs.push(code);
+                meta_langs.push(code);
             }
         }
+        stripped.replace_range(start..=end, " ");
     }
 
     // 2. Unicode flag emojis / CJK subtitle markers directly in text.
@@ -5791,6 +5932,7 @@ fn is_foreign_only_release(
         ("粤语", "zh"),
         ("双语", "zh"),
         ("🇷🇺", "ru"),
+        ("🇺🇦", "uk"),
         ("🇫🇷", "fr"),
         ("🇪🇸", "es"),
         ("🇲🇽", "es"),
@@ -5804,13 +5946,15 @@ fn is_foreign_only_release(
         ("🇮🇳", "hi"),
     ];
     for &(needle, code) in flag_markers {
-        if combined.contains(needle) && !tagged_langs.contains(&code) {
-            tagged_langs.push(code);
+        if stripped.contains(needle) && !explicit_langs.contains(&code) {
+            explicit_langs.push(code);
         }
     }
 
-    // 3. Release-name tokens (skipping any word that belongs to the movie title itself).
-    let tokens: Vec<String> = release_tokens(&combined).collect();
+    // 3. Release-name tokens (skipping any word that belongs to the title itself).
+    let tokens: Vec<String> = release_tokens(&stripped).collect();
+    let is_generic_lang =
+        |t: &str| !title_tokens.contains(t) && matches!(token_lang_code(t, kind), Some((_, false)));
     for (idx, tok) in tokens.iter().enumerate() {
         if title_tokens.contains(tok) {
             continue;
@@ -5829,50 +5973,121 @@ fn is_foreign_only_release(
             let prev_is_number = idx > 0
                 && !tokens[idx - 1].is_empty()
                 && tokens[idx - 1].bytes().all(|b| b.is_ascii_digit());
-            if !prev_is_number && !tagged_langs.contains(&"zh") {
-                tagged_langs.push("zh");
+            if !prev_is_number && !explicit_langs.contains(&"zh") {
+                explicit_langs.push("zh");
             }
             continue;
         }
-        let code = match tok.as_str() {
-            "eng" | "english" => Some("en"),
-            "chs" | "cht" | "big5" | "chinese" | "mandarin" | "cantonese" | "chi" | "zho" => {
-                Some("zh")
-            }
-            "vff" | "vfq" | "vfi" | "truefrench" | "subfrench" | "french" => Some("fr"),
-            "german" | "ger" | "deu" => Some("de"),
-            "italian" | "ita" => Some("it"),
-            "spanish" | "latino" | "castellano" | "esp" => Some("es"),
-            "russian" | "rus" => Some("ru"),
-            "polish" | "pol" => Some("pl"),
-            "hindi" | "hin" => Some("hi"),
-            "japanese" | "jpn" if kind != MediaKind::Anime => Some("ja"),
-            _ => None,
+        let Some((code, is_regional_marker)) = token_lang_code(tok, kind) else {
+            continue;
         };
-        if let Some(c) = code
-            && !tagged_langs.contains(&c)
-        {
-            tagged_langs.push(c);
+        if !is_regional_marker {
+            // Skip subtitle-only language tags like `Eng.Subs`, `English.Sub`, `Sub.Eng`,
+            // `Sub (Rus, Eng)` so original-audio releases with English subtitles are never
+            // mistaken for dubs.
+            let next_is_sub = tokens.get(idx + 1).is_some_and(|t| is_sub_marker_token(t))
+                || (tokens.get(idx + 1).is_some_and(|t| is_generic_lang(t))
+                    && tokens.get(idx + 2).is_some_and(|t| is_sub_marker_token(t)));
+            let prev_is_sub = (idx >= 1 && is_sub_marker_token(&tokens[idx - 1]))
+                || (idx >= 2
+                    && is_generic_lang(&tokens[idx - 1])
+                    && is_sub_marker_token(&tokens[idx - 2]));
+            if next_is_sub || prev_is_sub {
+                continue;
+            }
+        }
+        if !explicit_langs.contains(&code) {
+            explicit_langs.push(code);
         }
     }
 
-    if has_multi || tagged_langs.is_empty() {
-        return false;
-    }
-    if kind == MediaKind::Anime && tagged_langs.iter().all(|&c| c == "ja") {
-        return false;
-    }
-    if let Some(native) = original_lang
-        && tagged_langs.iter().all(|&c| c == native)
+    // 4. Cyrillic script in a non-Cyrillic title identifies a Russian/CIS tracker release.
+    let title_has_cyrillic = title_tokens.iter().any(|t| contains_cyrillic(t));
+    if !title_has_cyrillic
+        && contains_cyrillic(&stripped)
+        && !explicit_langs.iter().any(|&c| is_cyrillic_language(c))
     {
-        return false;
+        explicit_langs.push("ru");
     }
-    if let Some(audio) = preferred_audio_lang
-        && tagged_langs.contains(&audio)
-    {
-        return false;
+
+    let mut all_langs = explicit_langs.clone();
+    for &code in &meta_langs {
+        if !all_langs.contains(&code) {
+            all_langs.push(code);
+        }
     }
-    !tagged_langs.contains(&wanted_lang)
+    if all_langs.is_empty() {
+        return ReleaseLangFit::Clean;
+    }
+
+    let desired_audio = match audio_mode {
+        AudioMode::Dub | AudioMode::DualPreferred => preferred_audio_lang.unwrap_or(wanted_lang),
+        AudioMode::Original | AudioMode::Sub => preferred_audio_lang
+            .or(original_lang)
+            .or_else(|| (kind == MediaKind::Anime).then_some("ja"))
+            .unwrap_or(wanted_lang),
+    };
+
+    let has_desired = all_langs.contains(&desired_audio);
+    let has_foreign_explicit = explicit_langs.iter().any(|&c| c != desired_audio);
+    let has_foreign_meta = meta_langs.iter().any(|&c| c != desired_audio);
+    let has_any_foreign = has_foreign_explicit || has_foreign_meta;
+
+    if !has_any_foreign {
+        return ReleaseLangFit::Clean;
+    }
+
+    if has_desired {
+        if has_foreign_explicit {
+            return ReleaseLangFit::ForeignTaggedMulti;
+        }
+        // International multi-track discs (4+ languages with the desired language first
+        // and no foreign tokens in the filename itself) stay clean; regional 2-3 language
+        // pairs (e.g. `[LANG:en,ru]`, `[LANG:en,it]`) are demoted below clean native prints.
+        if meta_langs.len() >= 4 && meta_langs.first() == Some(&desired_audio) {
+            return ReleaseLangFit::Clean;
+        }
+        return ReleaseLangFit::ForeignTaggedMulti;
+    }
+
+    if has_multi {
+        return ReleaseLangFit::ForeignTaggedMulti;
+    }
+
+    // An explicit dub in the viewer's understood subtitle language (e.g. English dub
+    // of a Hindi/Korean/Japanese title when Original audio is preferred) is demoted
+    // below original-language releases without being hard-vetoed.
+    if desired_audio != wanted_lang && all_langs.iter().all(|&c| c == wanted_lang) {
+        return ReleaseLangFit::ForeignTaggedMulti;
+    }
+
+    ReleaseLangFit::ForeignOnly
+}
+
+fn is_foreign_only_release(
+    raw_title: &str,
+    filename: Option<&str>,
+    kind: MediaKind,
+    wanted_lang: &str,
+    preferred_audio_lang: Option<&str>,
+    original_lang: Option<&str>,
+    title_tokens: &HashSet<String>,
+) -> bool {
+    let default_mode = if kind == MediaKind::Anime {
+        velvet_ranker::AudioMode::Sub
+    } else {
+        velvet_ranker::AudioMode::Original
+    };
+    classify_release_language(
+        raw_title,
+        filename,
+        kind,
+        default_mode,
+        wanted_lang,
+        preferred_audio_lang,
+        original_lang,
+        title_tokens,
+    ) == ReleaseLangFit::ForeignOnly
 }
 
 /// Wrestling cards never sit in `continue-movies` / `continue-tv` (on or
@@ -6017,6 +6232,7 @@ fn static_lang_code(code: &str) -> Option<&'static str> {
         "ja" => Some("ja"),
         "ko" => Some("ko"),
         "ru" => Some("ru"),
+        "uk" => Some("uk"),
         "fr" => Some("fr"),
         "es" => Some("es"),
         "it" => Some("it"),
@@ -6024,6 +6240,33 @@ fn static_lang_code(code: &str) -> Option<&'static str> {
         "pt" => Some("pt"),
         "pl" => Some("pl"),
         "hi" => Some("hi"),
+        "ta" => Some("ta"),
+        "te" => Some("te"),
+        "ml" => Some("ml"),
+        "kn" => Some("kn"),
+        "pa" => Some("pa"),
+        "bn" => Some("bn"),
+        "mr" => Some("mr"),
+        "gu" => Some("gu"),
+        "hu" => Some("hu"),
+        "cs" => Some("cs"),
+        "tr" => Some("tr"),
+        "ar" => Some("ar"),
+        "nl" => Some("nl"),
+        "sv" => Some("sv"),
+        "da" => Some("da"),
+        "no" => Some("no"),
+        "fi" => Some("fi"),
+        "ro" => Some("ro"),
+        "el" => Some("el"),
+        "he" => Some("he"),
+        "th" => Some("th"),
+        "vi" => Some("vi"),
+        "id" => Some("id"),
+        "fa" => Some("fa"),
+        "bg" => Some("bg"),
+        "sr" => Some("sr"),
+        "hr" => Some("hr"),
         _ => None,
     }
 }
@@ -6747,6 +6990,275 @@ mod tests {
             Some("ko"),
         );
         assert_eq!(kr_film[0].score, 1850);
+    }
+
+    #[tokio::test]
+    async fn original_audio_ranking_demotes_foreign_repacks_and_vetoes_foreign_only_dubs() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-orig-lang-rank-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                velvet_plugins::SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        // Stereo PCM TV (mirrors real household TVs where unknown audio outranks DDP5.1/DTS-HD
+        // inside the Goose audio tie-breaker unless lang_fit separates foreign repacks first).
+        let device = DeviceProfile {
+            audio_output: velvet_proto::AudioOutputProfile::StereoPcm,
+            max_width: 3840,
+            max_height: 2160,
+            ..DeviceProfile::fire_tv_aftdct31("tv")
+        };
+
+        // 1. English TV show ("The Blacklist"): clean English 4K releases beat 2xRus.Eng
+        //    ULTRAHDCLUB repacks, and Russian-only NewStudio is vetoed.
+        let blacklist_req = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("en".into()),
+            ..v2_request(MediaKind::Series, "The Blacklist", Some(1), Some(5))
+        };
+        let blacklist = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate(
+                        "rus_repack",
+                        "The.Blacklist.S01E05.2160p.WEB-DL.2xRus.Eng.TrollUHD-ULTRAHDCLUB.mkv",
+                        'a',
+                        15_780_000_000,
+                    ),
+                    v2_candidate(
+                        "clean_xebec",
+                        "The.Blacklist.S01E05.The.Courier.No.85.2160p.AMZN.WEB-DL.DDP5.1.H.265-XEBEC.mkv",
+                        'b',
+                        4_920_000_000,
+                    ),
+                    v2_candidate(
+                        "hun_repack",
+                        "The.Blacklist.S01E05.The.Courier.1080p.WEB-DL.H264.HUN.ENG-DART.mkv",
+                        'c',
+                        1_810_000_000,
+                    ),
+                    v2_candidate(
+                        "newstudio",
+                        "The.Blacklist.s01e05.WEBDL.1080p.NewStudio.mkv",
+                        'd',
+                        1_810_000_000,
+                    ),
+                ],
+                &blacklist_req,
+                &device,
+                Some("en"),
+                (2700, true),
+                (Some(1), Some(5)),
+            )
+            .await;
+        let bl = |id: &str| blacklist.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(blacklist[0].id, "clean_xebec");
+        assert_eq!(bl("clean_xebec").veto, 0);
+        assert_eq!(bl("rus_repack").veto, 0);
+        assert!(bl("clean_xebec").score > bl("rus_repack").score);
+        assert!(bl("clean_xebec").score > bl("hun_repack").score);
+        assert_eq!(
+            bl("newstudio").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+        );
+
+        // 2. Bollywood movie ("Jawan", original_language = "hi"): Hindi WEB-DL beats
+        //    Russian 3Rus dub (vetoed), Telugu dub (vetoed), Cyrillic+Original repack,
+        //    and English-only dub, while Hindi + Eng.Subs stays clean.
+        let jawan_req = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("hi".into()),
+            ..v2_request(MediaKind::Movie, "Jawan", None, None)
+        };
+        let jawan = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate(
+                        "three_rus",
+                        "Jawan Extended Cut 2023 NF WEB-DL 2160p 3Rus.mkv",
+                        'a',
+                        25_820_000_000,
+                    ),
+                    v2_candidate(
+                        "hindi_4k",
+                        "Jawan.Extended.Cut.2023.Hindi.2160p.NF.WEB-DL.DD+5.1.H.265-TheBiscuitMan.mkv",
+                        'b',
+                        22_370_000_000,
+                    ),
+                    v2_candidate(
+                        "hindi_eng_subs",
+                        "Jawan.2023.1080p.WEB-DL.DDP5.1.Eng.Subs-GRP.mkv",
+                        'c',
+                        7_000_000_000,
+                    ),
+                    v2_candidate(
+                        "eng_dub",
+                        "Jawan.2023.2160p.NF.WEB-DL.English.Dub.H.265-GRP.mkv",
+                        'd',
+                        20_000_000_000,
+                    ),
+                    v2_candidate(
+                        "telugu_dub",
+                        "Jawan (2023) 1080p Telugu TRUE WEB-DL - AVC - ESub.mkv",
+                        'e',
+                        3_150_000_000,
+                    ),
+                    v2_candidate(
+                        "cyrillic_orig",
+                        "Солдат / Jawan [2023, WEB-DL 1080p] Dub (The Kitchen Russia) + Sub (Rus, Eng) + Original (Hin)",
+                        'f',
+                        3_890_000_000,
+                    ),
+                ],
+                &jawan_req,
+                &device,
+                Some("hi"),
+                (10_200, true),
+                (None, None),
+            )
+            .await;
+        let jw = |id: &str| jawan.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(jawan[0].id, "hindi_4k");
+        assert_eq!(jw("hindi_eng_subs").veto, 0);
+        assert!(jw("hindi_eng_subs").score > jw("eng_dub").score);
+        assert!(jw("hindi_4k").score > jw("cyrillic_orig").score);
+        assert_eq!(
+            jw("eng_dub").veto,
+            0,
+            "English dub stays playable as fallback without hard veto"
+        );
+        assert_eq!(
+            jw("three_rus").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+        );
+        assert_eq!(
+            jw("telugu_dub").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+        );
+
+        // 3. Korean movie ("Parasite", original_language = "ko"): clean UHD BluRay beats
+        //    Russian BLUEBIRD tracker, French VOSTFR, and MULTi VFF repacks.
+        let parasite_req = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("ko".into()),
+            ..v2_request(MediaKind::Movie, "Parasite", None, None)
+        };
+        let parasite = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate(
+                        "bluebird",
+                        "PARASITE_2019_WEBRip_2160p_HDR_BLUEBIRD.mkv",
+                        'a',
+                        34_040_000_000,
+                    ),
+                    v2_candidate(
+                        "clean_uhd",
+                        "Parasite.2019.2160p.UHD.BluRay.X265-IAMABLE.mkv",
+                        'b',
+                        38_430_000_000,
+                    ),
+                    v2_candidate(
+                        "vostfr",
+                        "Parasite.2019.VOSTFR.FANSUB.1080p.WEBRip.x264.AAC2.0-SSS.mkv",
+                        'c',
+                        2_410_000_000,
+                    ),
+                    v2_candidate(
+                        "multi_vff",
+                        "Parasite.2019.MULTi.VFF.2160p.HDR.x265-ASKO.mkv",
+                        'd',
+                        12_000_000_000,
+                    ),
+                ],
+                &parasite_req,
+                &device,
+                Some("ko"),
+                (7920, true),
+                (None, None),
+            )
+            .await;
+        let pr = |id: &str| parasite.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(parasite[0].id, "clean_uhd");
+        assert!(pr("clean_uhd").score > pr("multi_vff").score);
+        assert_eq!(
+            pr("bluebird").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+        );
+        assert_eq!(
+            pr("vostfr").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO
+        );
+
+        // 4. Russian original ("Come and See", original_language = "ru"): Russian/Cyrillic
+        //    original stays clean while unrelated French dub is vetoed.
+        let ru_title: HashSet<String> = release_tokens("Come and See").collect();
+        assert_eq!(
+            classify_release_language(
+                "Иди и смотри / Come.and.See.1985.1080p.BluRay.RUS.mkv",
+                None,
+                MediaKind::Movie,
+                velvet_ranker::AudioMode::Original,
+                "en",
+                None,
+                Some("ru"),
+                &ru_title,
+            ),
+            ReleaseLangFit::Clean
+        );
+        assert_eq!(
+            classify_release_language(
+                "Come.and.See.1985.1080p.BluRay.FRENCH.mkv",
+                None,
+                MediaKind::Movie,
+                velvet_ranker::AudioMode::Original,
+                "en",
+                None,
+                Some("ru"),
+                &ru_title,
+            ),
+            ReleaseLangFit::ForeignOnly
+        );
+
+        // 5. Title words ("Russian Doll") are never mistaken for foreign-language tags,
+        //    while an actual 2xRus dub of "Russian Doll" is still caught.
+        let rd_title: HashSet<String> = release_tokens("Russian Doll").collect();
+        assert_eq!(
+            classify_release_language(
+                "Russian.Doll.S01E01.1080p.NF.WEB-DL.DDP5.1.x264-NTb.mkv",
+                None,
+                MediaKind::Series,
+                velvet_ranker::AudioMode::Original,
+                "en",
+                None,
+                Some("en"),
+                &rd_title,
+            ),
+            ReleaseLangFit::Clean
+        );
+        assert_eq!(
+            classify_release_language(
+                "Russian.Doll.S01E01.1080p.WEBDL.2xRus.mkv",
+                None,
+                MediaKind::Series,
+                velvet_ranker::AudioMode::Original,
+                "en",
+                None,
+                Some("en"),
+                &rd_title,
+            ),
+            ReleaseLangFit::ForeignOnly
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn item(id: &str, kind: MediaKind) -> MediaItem {
