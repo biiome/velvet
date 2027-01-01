@@ -173,7 +173,7 @@ Download `velvet-plugins.tar.gz` and `SHA256SUMS.txt` from the matching `getvelv
 2. Run `velvet-brain doctor --probe --json` and verify:
    - `brain_reachable: true`, `config_ok: true`, updated `version`, `TMDb` & `TorBox` slots `status: "ok"`.
    - Live digital-release filter, AIOStreams order preservation, and plugins smoke tests pass.
-3. Update TV APKs (`velvet-tv.apk` from the matching release) when desired, and verify connected TVs in `doctor --json`.
+3. **Automatically update reachable TV APKs** (`velvet-tv.apk` from the matching upstream `getvelvet/velvet` release, verified against `SHA256SUMS.txt`) on all ADB-reachable household TVs without asking first (`adb install -r` + silent `ACTION_PROVISION` broadcast), and verify connected TVs in `doctor --json`. If a TV is asleep/offline (e.g., Bedroom TV), note it concisely.
 4. Merge/fast-forward `upgrade/vX.Y.Z` into `master` and push to `origin` (`biiome/velvet`) — use `--force-with-lease` only if you rebased already-pushed fork commits; otherwise prefer a normal merge commit on `master` to avoid rewriting published history.
 
 ### 7. Rollback Procedure
